@@ -50,3 +50,12 @@ as untrusted and rejects unregistered bindings, commands, and malformed XML.
 The tests run the real Pi SDK against a local OpenAI-compatible model fixture
 and the MCP SDK against a local read tool. The fixture's conversation and
 tool calls require no paid provider or production credentials.
+
+## Package the device demo
+
+`npm run build:fixture` creates `dist/fixture-agent.mjs`, a standalone
+artifact for the deterministic demo. The build checks that model and MCP
+libraries are absent. The NodeDeck [systemd unit](deploy/homeview-agent.service)
+runs the fixture release from `/opt/homeview-agent/current` using the Node
+binary in the active HomeView release. It reads its local bearer token from a
+systemd credential. HomeView pulls the fixture unit in as an optional dependency.

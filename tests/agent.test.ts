@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import { agentServer } from '../src/server.js';
+import { agentServer } from '../src/http.js';
 import { fixtureRunner } from '../src/fixture.js';
 import { piRunner } from '../src/pi.js';
 

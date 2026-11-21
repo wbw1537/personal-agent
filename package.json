@@ -10,7 +10,8 @@
     "start": "node dist/server.js",
     "build": "tsc",
     "check": "tsc --noEmit",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "build:fixture": "node scripts/build-fixture.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.6.0",
@@ -21,6 +22,7 @@
   },
   "devDependencies": {
     "@types/node": "22.19.19",
+    "esbuild": "0.27.7",
     "tsx": "4.22.4",
     "typescript": "5.9.3"
   }
