@@ -59,3 +59,19 @@ libraries are absent. The NodeDeck [systemd unit](deploy/homeview-agent.service)
 runs the fixture release from `/opt/homeview-agent/current` using the Node
 binary in the active HomeView release. It reads its local bearer token from a
 systemd credential. HomeView pulls the fixture unit in as an optional dependency.
+
+## Local model smoke test
+
+On Fedora, a disposable CPU-only llama.cpp server running Qwen3-1.7B Q4_K_M
+was tested through the real Pi SDK and the HomeView browser. With a directed
+request, Pi emitted a strict Live XML scene and the browser rendered the
+bound fixture CO₂ reading in 11.9 s. A less specific request failed to
+produce a validated scene within the turn deadline. The model container used
+about 1.73 GiB at the final sample with a 3-CPU and 2-GiB cap. Treat this as
+a compatibility check for the OpenAI-style endpoint.
+
+The container was pinned to llama.cpp digest
+`sha256:ae28f5c2046de51dfd00c9116a36fe44b5e8703ef730d0aea69082781eecb1f7`.
+Its model was [Qwen3-1.7B Q4_K_M](https://huggingface.co/ggml-org/Qwen3-1.7B-GGUF/blob/daeb8e2d528a760970442092f6bf1e55c3b659eb/Qwen3-1.7B-Q4_K_M.gguf)
+with SHA-256 `d2387ca2dbfee2ffabce7120d3770dadca0b293052bc2f0e138fdc940d9bc7b5`.
+The temporary local server used a 4096-token context with reasoning disabled.
