@@ -113,8 +113,19 @@ under `/opt/homelab/compose/homeview-agent` and `/opt/homelab/data/homeview-agen
 CR-20261122-008 and A1 connected NodeDeck to this image using dedicated TLS
 trust and the service bearer. The deployed Surface sends text turns with
 empty provider snapshots. Chromium verified a Chinese reply and a targeted
-Live XML card resolved on the initiating Surface. Production audio endpoints
-and production MCP reads are separate rollout stages.
+Live XML card resolved on the initiating Surface.
+
+CR-20261122-009 enabled the dedicated Windmill MCP credential for
+`probe_http_target(target="navidrome")`. A live Pi turn used the tool and
+received HTTP 200 in 6 ms. NodeDeck continues resolving its own bindings.
+
+CR-20261122-010 activated both loopback audio endpoints on source
+`c00faa83c207aeff35f216e2794a5599f9b8ee02`. The
+[Debian voice overlay](deploy/debian-voice.compose.yml) joins the independent
+Voice Gateway's internal network while retaining the default network for
+the model and MCP. Production smoke checks returned a Mandarin transcript
+and 24 kHz WAV, and real text still worked with the Gateway stopped.
+The existing NodeDeck ingress serves text turns.
 
 ## Package the device demo
 
