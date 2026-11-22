@@ -1,9 +1,8 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { turnInput, type Runner } from './contract.js';
+import { credential } from './credentials.js';
 
 const hash = (value: string) => createHash('sha256').update(value).digest();
 function json(res: ServerResponse, status: number, data: unknown) {
@@ -59,10 +58,10 @@ export function agentServer(run: Runner, token: string) {
 export async function startAgent(run: Runner, mode: string) {
   const port = Number(process.env.HOMEVIEW_AGENT_PORT ?? 4180);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid Agent port');
-  const directory = process.env.CREDENTIALS_DIRECTORY;
-  const token = process.env.HOMEVIEW_AGENT_TOKEN ?? (directory
-    ? (await readFile(join(directory, 'homeview-agent-token'), 'utf8')).trim() : undefined);
+  const bind = process.env.HOMEVIEW_AGENT_BIND ?? '127.0.0.1';
+  if (bind !== '127.0.0.1' && bind !== '0.0.0.0') throw new Error('Invalid Agent bind address');
+  const token = await credential(process.env, 'HOMEVIEW_AGENT_TOKEN', 'homeview-agent-token');
   if (!token) throw new Error('Configure the dedicated Agent token');
   const server = agentServer(run, token);
-  server.listen(port, '127.0.0.1', () => console.log('HomeView Agent ready (' + mode + ')'));
+  server.listen(port, bind, () => console.log('HomeView Agent ready (' + mode + ')'));
 }

@@ -1,8 +1,9 @@
-# HomeView Agent
+# Personal Agent
 
-An independent local service for the HomeView Surface. It accepts a versioned
-turn, runs the Pi SDK, and returns text, optional speech, and optional Live XML.
-The Surface owns display, XML validation, device state, and persistence.
+An independent, Pi SDK-backed personal interaction service. It accepts a
+versioned chat or HomeView turn and returns text, optional short speech and
+optional Live XML. HomeView owns device state, XML validation, display and
+Scene persistence. See [architecture and acceptance](ARCHITECTURE.md).
 
 ## Run
 
@@ -24,6 +25,9 @@ and pass the same secret to the Surface Runtime. The Agent serves
   `HOMEVIEW_PI_API_KEY`. These use Pi's bundled model catalog. To test an
   OpenAI-compatible provider, set `HOMEVIEW_PI_PROVIDER=homeview-compatible`
   and `HOMEVIEW_PI_BASE_URL` to its HTTPS API base or a loopback HTTP base.
+- For the Debian pilot, Pi 1.6.0 includes `deepseek` / `deepseek-flash` in
+  its catalog. `HOMEVIEW_PI_SESSION_DIR` enables restart-safe Pi transcripts
+  in a private, absolute directory owned by the service.
 - Optional Windmill reads use `HOMEVIEW_MCP_WINDMILL_URL` and
   `HOMEVIEW_MCP_WINDMILL_TOKEN`. The tool calls only
   `probe_http_target(target="navidrome")`.
@@ -33,16 +37,17 @@ and pass the same secret to the Surface Runtime. The Agent serves
 
 The loop exposes `get_surface_state`, `present_scene`, and `speak` plus any
 explicitly configured read tools. Project extensions, skills, shell tools and
-ambient Pi credentials are outside this service. Session IDs maintain
-bounded in-memory conversation context. Requests have a deadline and can be
-cancelled by disconnecting. Concurrent requests on one session receive a
-busy response.
+ambient Pi credentials are outside this service. Without a session directory,
+conversation context is bounded and held in memory. The standalone `chat`
+request keeps `speak` and any scoped MCP reads and omits Surface tools.
+Requests have a deadline and can be cancelled by disconnecting. Concurrent
+requests on one session receive a busy response.
 
 ## Protocol
 
 `POST /v1/turn` accepts Bearer authentication and JSON with `version: 1`,
-`sessionId`, `text`, `request` (`temporary` or `preview`), and bounded
-`state`. The response includes `version: 1`, `text`, optional `speech`,
+`sessionId`, `text`, `request` (`chat`, `temporary` or `preview`), and optional
+bounded `state`. The response includes `version: 1`, `text`, optional `speech`,
 and optional `scene: { xml, ttlSeconds? }`. The Surface treats scene output
 as untrusted and rejects unregistered bindings, commands, and malformed XML.
 `GET /healthz` indicates process readiness on the loopback address.
@@ -50,6 +55,32 @@ as untrusted and rejects unregistered bindings, commands, and malformed XML.
 The tests run the real Pi SDK against a local OpenAI-compatible model fixture
 and the MCP SDK against a local read tool. The fixture's conversation and
 tool calls require no paid provider or production credentials.
+
+## Package the Debian service
+
+The [Dockerfile](Dockerfile) builds the real Pi entrypoint. The
+[Debian Compose template](deploy/debian-notification.compose.yml) publishes
+only host loopback `127.0.0.1:4180`. Use the exact tested image and provision
+the two bind directories before applying the template. The process runs as
+UID/GID 10001. Its session parent must be writable only by that identity.
+The credential directory is read-only in the container. Mount only the
+service's own credential files and grant the process read access to them.
+
+With `CREDENTIALS_DIRECTORY`, the process reads `homeview-agent-token` and
+`homeview-pi-api-key`. When the corresponding MCP connector is configured,
+it can read `homeview-mcp-windmill-token` or `homeview-mcp-ha-token`.
+Environment-based credentials still work for local testing. The sample
+Compose configuration activates no MCP connector by default. A NodeDeck
+connection requires a separately authorized private HTTPS route. Deployments,
+credential provisioning and runtime routes follow Homelab change control.
+
+The Fedora pilot passed three Agent tests, including a Pi transcript reopen
+and independent sessions against local model fixtures. The runtime image
+booted its Pi entrypoint under UID 10001 with a read-only root filesystem.
+The health check returned 200 and a turn without the service token returned
+401. A mocked DeepSeek request verified the native model ID, non-thinking
+mode and a 3,000-token output cap. Live DeepSeek, Debian and production MCP
+checks are separate from these local results.
 
 ## Package the device demo
 

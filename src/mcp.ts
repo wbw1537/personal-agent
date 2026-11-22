@@ -2,6 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import Type from 'typebox';
+import { credential } from './credentials.js';
 
 type Endpoint = { url: URL; token: string; name: string; args: Record<string, string> };
 
@@ -35,16 +36,20 @@ async function readTool(target: Endpoint, signal?: AbortSignal) {
   }
 }
 
-export function mcpTools(env: NodeJS.ProcessEnv) {
+export async function mcpTools(env: NodeJS.ProcessEnv) {
   const entries: { name: string; description: string; target: Endpoint }[] = [];
-  if (env.HOMEVIEW_MCP_WINDMILL_URL && env.HOMEVIEW_MCP_WINDMILL_TOKEN) {
+  const windmillToken = env.HOMEVIEW_MCP_WINDMILL_URL
+    && await credential(env, 'HOMEVIEW_MCP_WINDMILL_TOKEN', 'homeview-mcp-windmill-token');
+  if (env.HOMEVIEW_MCP_WINDMILL_URL && windmillToken) {
     entries.push({ name: 'read_navidrome_health', description: 'Read the fixed Navidrome HTTP health observation.',
-      target: endpoint(env.HOMEVIEW_MCP_WINDMILL_URL, env.HOMEVIEW_MCP_WINDMILL_TOKEN,
+      target: endpoint(env.HOMEVIEW_MCP_WINDMILL_URL, windmillToken,
         'probe_http_target', { target: 'navidrome' }) });
   }
-  if (env.HOMEVIEW_MCP_HA_URL && env.HOMEVIEW_MCP_HA_TOKEN && env.HOMEVIEW_MCP_HA_AREA) {
+  const haToken = env.HOMEVIEW_MCP_HA_URL && env.HOMEVIEW_MCP_HA_AREA
+    && await credential(env, 'HOMEVIEW_MCP_HA_TOKEN', 'homeview-mcp-ha-token');
+  if (env.HOMEVIEW_MCP_HA_URL && haToken && env.HOMEVIEW_MCP_HA_AREA) {
     entries.push({ name: 'read_approved_ha_area', description: 'Read live context for the operator-approved Home Assistant area.',
-      target: endpoint(env.HOMEVIEW_MCP_HA_URL, env.HOMEVIEW_MCP_HA_TOKEN,
+      target: endpoint(env.HOMEVIEW_MCP_HA_URL, haToken,
         'GetLiveContext', { area: env.HOMEVIEW_MCP_HA_AREA }) });
   }
   return entries.map(({ name, description, target }) => defineTool({

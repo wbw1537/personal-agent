@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
+import { turnInput } from '../src/contract.js';
 import { agentServer } from '../src/http.js';
 import { fixtureRunner } from '../src/fixture.js';
 import { piRunner } from '../src/pi.js';
@@ -84,4 +88,39 @@ test('real Pi SDK executes only approved tools against local model and MCP fixtu
   assert.equal(called, 1);
   assert.equal(result.text, '房间空气卡片已提交。');
   assert.match(result.scene?.xml ?? '', /model_card/);
+});
+
+test('plain chat restores the same conversation without exposing Surface tools', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'homeview-agent-session-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const chat = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const { tools, messages } = JSON.parse(body);
+    assert.deepEqual(tools.map((tool: { function: { name: string } }) => tool.function.name), ['speak']);
+    const content = messages.some((message: { role: string; content: unknown }) =>
+      message.role === 'user' && JSON.stringify(message.content).includes('demo-cerulean'))
+      ? 'Found the synthetic marker.' : 'The synthetic marker is absent.';
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const [delta, finish_reason] of [[{ role: 'assistant', content }, null], [{}, 'stop']]) {
+      res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1,
+        model: 'fixture', choices: [{ index: 0, delta, finish_reason }] }) + '\n\n');
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  const port = await listen(chat);
+  t.after(() => chat.close());
+  const env = { HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'fixture',
+    HOMEVIEW_PI_API_KEY: 'fixture-model-key', HOMEVIEW_PI_BASE_URL: 'http://127.0.0.1:' + port + '/v1',
+    HOMEVIEW_PI_SESSION_DIR: directory };
+  const ask = (sessionId: string, text: string) => turnInput.parse({ version: 1, sessionId, request: 'chat', text });
+  const first = await piRunner(env);
+  await first(ask('owner-a', 'Remember the synthetic marker demo-cerulean.'), AbortSignal.timeout(5000));
+  assert.equal((await readdir(directory)).filter(name => name.endsWith('.jsonl')).length, 1);
+
+  const reopened = await piRunner(env);
+  assert.equal((await reopened(ask('owner-a', 'What was the marker?'), AbortSignal.timeout(5000))).text,
+    'Found the synthetic marker.');
+  assert.equal((await reopened(ask('owner-b', 'What was the marker?'), AbortSignal.timeout(5000))).text,
+    'The synthetic marker is absent.');
 });

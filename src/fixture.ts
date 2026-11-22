@@ -2,6 +2,7 @@ import type { Runner } from './contract.js';
 
 export const fixtureRunner: Runner = async (turn, signal) => {
   signal.throwIfAborted();
+  if (turn.request === 'chat') return { version: 1, text: 'Fixture answer.' };
   return {
     version: 1, text: 'Fixture answer. The card uses live Surface bindings.',
     speech: 'Here are the living room air readings.',

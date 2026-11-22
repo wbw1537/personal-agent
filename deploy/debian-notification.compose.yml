@@ -1,0 +1,41 @@
+services:
+  personal-agent:
+    image: ${HOMEVIEW_AGENT_IMAGE:?Set the tested release image}
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:4180:4180"
+    environment:
+      HOMEVIEW_AGENT_BIND: 0.0.0.0
+      HOMEVIEW_AGENT_MODE: pi
+      HOMEVIEW_PI_PROVIDER: deepseek
+      HOMEVIEW_PI_MODEL: ${HOMEVIEW_PI_MODEL:-deepseek-flash}
+      HOMEVIEW_PI_SESSION_DIR: /var/lib/homeview-agent/sessions
+      HOMEVIEW_MCP_WINDMILL_URL: ${HOMEVIEW_MCP_WINDMILL_URL:-}
+      CREDENTIALS_DIRECTORY: /run/agent-secrets
+    volumes:
+      - type: bind
+        source: ${HOMEVIEW_AGENT_STATE_PATH:-/opt/homelab/data/homeview-agent}
+        target: /var/lib/homeview-agent
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOMEVIEW_AGENT_SECRETS_PATH:-/etc/homelab/homeview-agent}
+        target: /run/agent-secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4180/healthz').then(r=>{if(!r.ok)process.exitCode=1}).catch(()=>{process.exitCode=1})"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

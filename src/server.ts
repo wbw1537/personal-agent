@@ -1,6 +1,8 @@
 import { fixtureRunner } from './fixture.js';
 import { startAgent } from './http.js';
 
+process.umask(0o077);
+
 try {
   const mode = process.env.HOMEVIEW_AGENT_MODE ?? 'pi';
   if (mode !== 'pi' && mode !== 'fixture') throw new Error('Invalid Agent mode');
