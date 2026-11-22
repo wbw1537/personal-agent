@@ -10,7 +10,7 @@ import { fixtureRunner } from '../src/fixture.js';
 import { piRunner } from '../src/pi.js';
 
 const token = 'fixture-internal-token-test-only';
-const turn = { version: 1, sessionId: 'desk-main', text: '书房空气怎么样？', request: 'preview', state: {} } as const;
+const turn = { version: 1, sessionId: 'desk-main', text: '客厅空气怎么样？', request: 'preview', state: {} } as const;
 async function listen(server: ReturnType<typeof createServer>, port = 0) {
   server.listen(port, '127.0.0.1');
   await once(server, 'listening');
