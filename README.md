@@ -78,9 +78,15 @@ The Fedora pilot passed three Agent tests, including a Pi transcript reopen
 and independent sessions against local model fixtures. The runtime image
 booted its Pi entrypoint under UID 10001 with a read-only root filesystem.
 The health check returned 200 and a turn without the service token returned
-401. A mocked DeepSeek request verified the native model ID, non-thinking
-mode and a 3,000-token output cap. Live DeepSeek, Debian and production MCP
-checks are separate from these local results.
+401. A mocked request verified the native DeepSeek model ID, non-thinking
+mode and a 3,000-token output cap.
+
+On 2026-11-22, three synthetic turns sent through the Pi SDK to the public
+DeepSeek Flash endpoint passed. A Chinese chat turn and `speak` tool took
+1.77 s, a same-session follow-up took 0.45 s, and a generated temporary Live
+XML card took 1.34 s including response retrieval and validation. All five
+model HTTP requests returned 200. The checks used invented text and no
+live tool data. Debian and production MCP acceptance are pending.
 
 ## Package the device demo
 
