@@ -86,7 +86,18 @@ DeepSeek Flash endpoint passed. A Chinese chat turn and `speak` tool took
 1.77 s, a same-session follow-up took 0.45 s, and a generated temporary Live
 XML card took 1.34 s including response retrieval and validation. All five
 model HTTP requests returned 200. The checks used invented text and no
-live tool data. Debian and production MCP acceptance are pending.
+live tool data.
+
+CR-20261122-006 deployed the real Pi pilot on `debian-notification` at
+`127.0.0.1:4180`, on source `d93ca67f4a345fc2ab18de1d7a08e4e2230f0bc7`
+and OCI image `sha256:c5d18cb328894f627c31276587a74af7e025b269e9abc7a718738bd802df8c14`.
+The service passed readiness, 401 without a bearer, real DeepSeek chat
+and `speak` in 1.882 s, then recalled its synthetic session after a
+container restart in 0.808 s. An independent session passed in 0.597 s.
+Both private JSONL files had mode 0600. The Compose project and state live
+under `/opt/homelab/compose/homeview-agent` and `/opt/homelab/data/homeview-agent`.
+The next integration gates are authenticated NodeDeck access and an
+authorized production MCP read.
 
 ## Package the device demo
 
