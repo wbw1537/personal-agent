@@ -83,9 +83,10 @@ With `CREDENTIALS_DIRECTORY`, the process reads `homeview-agent-token` and
 `homeview-pi-api-key`. When the corresponding MCP connector is configured,
 it can read `homeview-mcp-windmill-token` or `homeview-mcp-ha-token`.
 Environment-based credentials still work for local testing. The sample
-Compose configuration activates no MCP connector by default. A NodeDeck
-connection requires a separately authorized private HTTPS route. Deployments,
-credential provisioning and runtime routes follow Homelab change control.
+Compose configuration activates no MCP connector by default. The
+[private Nginx route](deploy/debian-private-nginx.conf) serves the NodeDeck
+text pilot. Deployments, credential provisioning and runtime routes
+follow Homelab change control.
 
 The Fedora pilot passed three Agent tests, including a Pi transcript reopen
 and independent sessions against local model fixtures. The runtime image
@@ -109,8 +110,11 @@ and `speak` in 1.882 s, then recalled its synthetic session after a
 container restart in 0.808 s. An independent session passed in 0.597 s.
 Both private JSONL files had mode 0600. The Compose project and state live
 under `/opt/homelab/compose/homeview-agent` and `/opt/homelab/data/homeview-agent`.
-The next integration gates are authenticated NodeDeck access and an
-authorized production MCP read.
+CR-20261122-008 and A1 connected NodeDeck to this image using dedicated TLS
+trust and the service bearer. The deployed Surface sends text turns with
+empty provider snapshots. Chromium verified a Chinese reply and a targeted
+Live XML card resolved on the initiating Surface. Production audio endpoints
+and production MCP reads are separate rollout stages.
 
 ## Package the device demo
 
