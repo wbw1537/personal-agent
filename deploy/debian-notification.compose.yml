@@ -16,6 +16,7 @@ services:
       HOMEVIEW_PI_MODEL: ${HOMEVIEW_PI_MODEL:-deepseek-flash}
       HOMEVIEW_PI_SESSION_DIR: /var/lib/homeview-agent/sessions
       HOMEVIEW_MCP_WINDMILL_URL: ${HOMEVIEW_MCP_WINDMILL_URL:-}
+      HOMEVIEW_VOICE_GATEWAY_URL: ${HOMEVIEW_VOICE_GATEWAY_URL:-}
       CREDENTIALS_DIRECTORY: /run/agent-secrets
     volumes:
       - type: bind

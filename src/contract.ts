@@ -4,6 +4,10 @@ export const turnInput = z.strictObject({
   version: z.literal(1), sessionId: z.string().regex(/^[a-z0-9-]{1,80}$/),
   text: z.string().trim().min(1).max(2000),
   request: z.enum(['chat', 'temporary', 'preview']),
+  originSurfaceId: z.string().regex(/^[a-z0-9-]{1,80}$/).optional(),
+  inputMode: z.enum(['text', 'speech']).optional(),
+  replyModes: z.array(z.enum(['text', 'speech'])).min(1).max(2)
+    .refine(modes => new Set(modes).size === modes.length).optional(),
   state: z.record(z.string().regex(/^(?:air|media)\.[a-z_0-9]+$/).max(60),
     z.strictObject({
       value: z.union([z.number(), z.string().max(400), z.array(z.number()).max(120)]),

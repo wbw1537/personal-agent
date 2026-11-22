@@ -52,6 +52,19 @@ and optional `scene: { xml, ttlSeconds? }`. The Surface treats scene output
 as untrusted and rejects unregistered bindings, commands, and malformed XML.
 `GET /healthz` indicates process readiness on the loopback address.
 
+Clients on this service revision can provide `originSurfaceId`, `inputMode`
+and `replyModes` per turn. The inline Pi hook supplies delivery context only
+for that turn. When `replyModes` explicitly excludes speech, the active
+tool list omits `speak`. Older callers can omit the fields.
+
+Set `HOMEVIEW_VOICE_GATEWAY_URL` to the internal Voice Gateway origin and
+provide its dedicated `HOMEVIEW_VOICE_GATEWAY_TOKEN` or mounted credential
+`homeview-voice-gateway-token`. The existing Agent client bearer protects
+`POST /v1/audio/transcriptions` and `POST /v1/audio/speech`. These stateless
+routes use a separate request budget and proxy the gateway's JSON, text,
+MP3 or WAV subset. Missing or unhealthy upstream speech leaves `/v1/turn`
+available.
+
 The tests run the real Pi SDK against a local OpenAI-compatible model fixture
 and the MCP SDK against a local read tool. The fixture's conversation and
 tool calls require no paid provider or production credentials.

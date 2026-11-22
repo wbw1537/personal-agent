@@ -11,7 +11,7 @@ flowchart LR
     Agent --> MCP[Approved HA and Windmill MCP tools]
     Agent -. future delegation .-> Executor[Authorized task executor]
     Agent -->|text, speech intent, Scene| Client
-    Client -->|STT and TTS| Voice[Voice Gateway on Debian]
+    Agent -->|STT and TTS HTTP routes| Voice[Voice Gateway on Debian]
     Voice --> Providers[Configured speech engines]
 ```
 
@@ -24,10 +24,11 @@ flowchart LR
 - **Surface Runtime** owns live signals, the presentation destination,
   validated XML, the scene registry and device commands. A shared Agent
   session does not change which Surface receives its own response.
-- **Voice Gateway** owns provider selection, voice mapping and credentials.
-  It exposes two OpenAI-compatible audio routes. A client sends sound for
-  transcription or the Agent's short speech text for synthesis. Playback
-  and stop belong to the client.
+- **Voice Gateway** owns provider selection, voice mapping and upstream
+  credentials. Clients send audio or short speech text to the two
+  OpenAI-compatible routes on the Agent HTTP service. The routes forward
+  to the private gateway without entering the Pi loop. Playback and stop
+  belong to the client.
 - **External executors** can own long-running jobs. A future delegation
   tool returns a job ID, lets the conversation continue, and sends the
   result back into the user's context when available.

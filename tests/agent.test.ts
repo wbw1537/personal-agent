@@ -9,6 +9,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import { turnInput } from '../src/contract.js';
+import { audioFromEnv } from '../src/audio.js';
 import { agentServer } from '../src/http.js';
 import { fixtureRunner } from '../src/fixture.js';
 import { piRunner } from '../src/pi.js';
@@ -36,6 +37,50 @@ test('validates bearer and input, then returns the fixture XML', async t => {
   const response = await post(turn, token);
   assert.equal(response.status, 200);
   assert.match((await response.json()).scene.xml, /mode="pinned"/);
+  assert.equal((await fetch('http://127.0.0.1:' + port + '/v1/audio/speech', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token },
+  })).status, 503);
+});
+
+test('proxies authenticated audio to the private gateway without running a turn', async t => {
+  const gatewayToken = 'fixture-dedicated-gateway-token';
+  const paths: string[] = [];
+  const gateway = createServer(async (req, res) => {
+    paths.push(req.url!);
+    assert.equal(req.headers.authorization, 'Bearer ' + gatewayToken);
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    if (req.url === '/v1/audio/transcriptions') {
+      assert.match(req.headers['content-type'] ?? '', /^multipart\/form-data; boundary=/);
+      assert.match(body, /fixture recording/);
+      return res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"text":"你好"}');
+    }
+    assert.equal(JSON.parse(body).input, '你好');
+    res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end('fixture audio');
+  });
+  const gatewayPort = await listen(gateway);
+  t.after(() => gateway.close());
+  const proxy = await audioFromEnv({ HOMEVIEW_VOICE_GATEWAY_URL: 'http://127.0.0.1:' + gatewayPort,
+    HOMEVIEW_VOICE_GATEWAY_TOKEN: gatewayToken });
+  const server = agentServer(() => { throw new Error('Audio routes must skip the Pi runner'); }, token, proxy);
+  const port = await listen(server);
+  t.after(() => server.close());
+  const base = 'http://127.0.0.1:' + port;
+  const auth = { Authorization: 'Bearer ' + token };
+  const stt = new FormData();
+  stt.append('file', new Blob(['fixture recording']), 'recording.webm');
+  assert.equal((await fetch(base + '/v1/audio/transcriptions', { method: 'POST', body: stt })).status, 401);
+  const response = await fetch(base + '/v1/audio/transcriptions', { method: 'POST', headers: auth, body: stt });
+  assert.deepEqual(await response.json(), { text: '你好' });
+  const speechHeaders = { ...auth, 'Content-Type': 'application/json' };
+  const speech = await fetch(base + '/v1/audio/speech', { method: 'POST', headers: speechHeaders,
+    body: JSON.stringify({ model: 'homeview-tts', voice: 'default', input: '你好' }) });
+  assert.equal(speech.headers.get('content-type'), 'audio/mpeg');
+  assert.equal(await speech.text(), 'fixture audio');
+  assert.equal((await fetch(base + '/v1/audio/speech', { method: 'POST', headers: speechHeaders, body: ' '.repeat(16_385) })).status, 413);
+  assert.deepEqual(paths, ['/v1/audio/transcriptions', '/v1/audio/speech']);
+  gateway.close();
+  assert.equal((await fetch(base + '/v1/audio/speech', { method: 'POST', headers: speechHeaders, body: '{}' })).status, 502);
 });
 
 test('real Pi SDK executes only approved tools against local model and MCP fixtures', async t => {
@@ -123,4 +168,33 @@ test('plain chat restores the same conversation without exposing Surface tools',
     'Found the synthetic marker.');
   assert.equal((await reopened(ask('owner-b', 'What was the marker?'), AbortSignal.timeout(5000))).text,
     'The synthetic marker is absent.');
+});
+
+test('the current turn changes its delivery prompt and available speech tool', async t => {
+  const requests: { messages: { role: string; content: unknown }[]; tools?: { function: { name: string } }[] }[] = [];
+  const provider = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body));
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const [delta, finish_reason] of [[{ role: 'assistant', content: '收到。' }, null], [{}, 'stop']]) {
+      res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1,
+        model: 'fixture', choices: [{ index: 0, delta, finish_reason }] }) + '\n\n');
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  const port = await listen(provider);
+  t.after(() => provider.close());
+  const run = await piRunner({ HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'fixture',
+    HOMEVIEW_PI_API_KEY: 'fixture-model-key', HOMEVIEW_PI_BASE_URL: 'http://127.0.0.1:' + port + '/v1' });
+  const ask = (inputMode: 'text' | 'speech', replyModes: ('text' | 'speech')[], originSurfaceId: string) =>
+    run(turnInput.parse({ ...turn, request: 'chat', inputMode, replyModes, originSurfaceId }), AbortSignal.timeout(5000));
+  await ask('text', ['speech'], 'first-screen');
+  await ask('speech', ['text'], 'second-screen');
+  const system = (index: number) => JSON.stringify(requests[index]?.messages.filter(message => message.role === 'system'));
+  assert.deepEqual(requests[0]?.tools?.map(tool => tool.function.name), ['speak']);
+  assert.match(system(0), /Origin surface: first-screen.*Input mode: text.*client can read aloud/);
+  assert.equal(requests[1]?.tools?.length ?? 0, 0);
+  assert.match(system(1), /Origin surface: second-screen.*Input mode: speech.*displayed as text/);
+  assert.doesNotMatch(system(1), /first-screen|client can read aloud/);
 });

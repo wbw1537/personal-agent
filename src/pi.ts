@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { lstat, mkdir } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import Type from 'typebox';
-import type { Output, Runner } from './contract.js';
+import type { Output, Runner, Turn } from './contract.js';
 import { credential } from './credentials.js';
 import { mcpTools } from './mcp.js';
 
@@ -58,12 +58,13 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
   if (!configuredModel) throw new Error('Configured Pi model is unavailable');
   const model = { ...configuredModel, maxTokens: Math.min(configuredModel.maxTokens, 3000) };
   const external = await mcpTools(env);
-  const chatTools = ['speak', ...external.map(tool => tool.name)];
-  const sessions = new Map<string, { session: AgentSession; active: boolean; output?: Output; state?: unknown; turns: number }>();
+  const readTools = external.map(tool => tool.name);
+  type SessionEntry = { session: AgentSession; active: boolean; output?: Output; state?: unknown; turns: number;
+    delivery?: Pick<Turn, 'originSurfaceId' | 'inputMode' | 'replyModes'> };
+  const sessions = new Map<string, SessionEntry>();
 
   async function openSession(sessionId: string) {
-    const entry = { session: undefined as unknown as AgentSession, active: false, turns: 0,
-      output: undefined as Output | undefined, state: undefined as unknown };
+    const entry: SessionEntry = { session: undefined as unknown as AgentSession, active: false, turns: 0 };
     const local = [
       defineTool({
         name: 'get_surface_state', label: 'Read Surface state', description: 'Read bounded current values and observation timestamps.',
@@ -91,7 +92,22 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     const settingsManager = SettingsManager.inMemory();
     const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true,
       disabledBuiltinExtensions: ['mcp', 'codemode', 'tool-search'], noSkills: true, noPromptTemplates: true,
-      noContextFiles: true, noThemes: true, systemPrompt: instructions });
+      noContextFiles: true, noThemes: true, systemPrompt: instructions,
+      extensionFactories: [pi => {
+        pi.on('before_agent_start', event => {
+          const delivery = entry.delivery;
+          if (!delivery) return;
+          const lines = ['Delivery context for this turn, as supplied by the authenticated client.'];
+          if (delivery.originSurfaceId) lines.push('Origin surface: ' + delivery.originSurfaceId + '.');
+          if (delivery.inputMode) lines.push('Input mode: ' + delivery.inputMode + '.');
+          if (delivery.replyModes?.includes('speech')) {
+            lines.push('The client can read aloud this turn. Use speak for a short natural spoken answer.');
+          } else if (delivery.replyModes) {
+            lines.push('This turn is displayed as text.');
+          }
+          return { systemPrompt: event.systemPrompt + '\n\n' + lines.join('\n') };
+        });
+      }] });
     await loader.reload();
     const customTools = [...local, ...external];
     const sessionManager = sessionDirectory
@@ -101,6 +117,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     const { session } = await createAgentSession({ cwd, agentDir, modelRuntime, model, thinkingLevel: 'off',
       settingsManager, sessionManager, resourceLoader: loader, customTools,
       tools: customTools.map(tool => tool.name) });
+    await session.bindExtensions({});
     entry.session = session;
     return entry;
   }
@@ -126,6 +143,9 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     entry.active = true;
     entry.turns++;
     entry.state = turn.request === 'chat' ? undefined : turn.state;
+    entry.delivery = turn.originSurfaceId || turn.inputMode || turn.replyModes
+      ? { originSurfaceId: turn.originSurfaceId, inputMode: turn.inputMode, replyModes: turn.replyModes }
+      : undefined;
     const output: Output = { version: 1, text: '' };
     entry.output = output;
     const session = entry.session;
@@ -136,7 +156,10 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
       if (event.type === 'tool_execution_start' && ++toolCalls > 8) abort();
     });
     try {
-      session.setActiveToolsByName(turn.request === 'chat' ? chatTools : [...chatTools, 'get_surface_state', 'present_scene']);
+      const tools = [...readTools];
+      if (turn.replyModes === undefined || turn.replyModes.includes('speech')) tools.push('speak');
+      if (turn.request !== 'chat') tools.push('get_surface_state', 'present_scene');
+      session.setActiveToolsByName(tools);
       const prompt = turn.request === 'chat' ? turn.text
         : 'Scene mode if requested: ' + (turn.request === 'preview' ? 'pinned' : 'temporary')
           + '. User message follows:\n' + turn.text;
@@ -156,6 +179,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
       entry.active = false;
       entry.output = undefined;
       entry.state = undefined;
+      entry.delivery = undefined;
     }
   };
 }

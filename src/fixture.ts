@@ -5,7 +5,7 @@ export const fixtureRunner: Runner = async (turn, signal) => {
   if (turn.request === 'chat') return { version: 1, text: 'Fixture answer.' };
   return {
     version: 1, text: 'Fixture answer. The card uses live Surface bindings.',
-    speech: 'Here are the living room air readings.',
+    ...((!turn.replyModes || turn.replyModes.includes('speech')) && { speech: 'Here are the living room air readings.' }),
     scene: { xml: '<Scene id="agent_air" label="Living room air overview" tone="cyan" backdrop="ambient:study" mode="'
       + (turn.request === 'preview' ? 'pinned' : 'temporary')
       + '"><Stack gap="md"><Text role="title">Living room air overview</Text><Metric label="Carbon dioxide"'
