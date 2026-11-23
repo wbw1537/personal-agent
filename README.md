@@ -35,13 +35,25 @@ and pass the same secret to the Surface Runtime. The Agent serves
   and `HOMEVIEW_MCP_HA_AREA`. The one enabled tool calls `GetLiveContext`
   with the operator-configured area.
 
-The loop exposes `get_surface_state`, `present_scene`, and `speak` plus any
-explicitly configured read tools. Project extensions, skills, shell tools and
-ambient Pi credentials are outside this service. Without a session directory,
-conversation context is bounded and held in memory. The standalone `chat`
-request keeps `speak` and any scoped MCP reads and omits Surface tools.
-Requests have a deadline and can be cancelled by disconnecting. Concurrent
-requests on one session receive a busy response.
+The loop exposes a fixed list of Surface and memory tools plus the configured
+MCP read tools. Each turn supplies its delivery settings in a `<turn_meta>`
+header inside the user message. In chat, `get_surface_state` returns an empty
+object and `present_scene` declines the request. `speak` works only for turns
+that permit speech. Project extensions, skills, and shell tools are disabled.
+
+Each principal has one active Pi run. Other requests for that principal queue
+in arrival order and receive their own outputs. The service runs up to four
+principals concurrently and admits up to eight queued requests per principal
+and 32 waiting principals. The 23-second turn deadline includes queue time.
+Disconnecting removes a queued request. A full mailbox returns HTTP 429.
+
+With `interrupt: true`, an active Pi run can accept one steering request.
+When Pi delivers the steering message, later tool calls use that request's
+delivery settings and the next answer belongs to the interrupting caller.
+The original caller receives its accumulated output, or
+`Turn superseded by a newer request.` if it had none. Both resolve when the
+shared run settles. Interrupts that arrive before Pi can steer, and additional
+interrupts during the same run, use the queue.
 
 ## Protocol
 
@@ -52,10 +64,13 @@ and optional `scene: { xml, ttlSeconds? }`. The Surface treats scene output
 as untrusted and rejects unregistered bindings, commands, and malformed XML.
 `GET /healthz` indicates process readiness on the loopback address.
 
-Clients on this service revision can provide `originSurfaceId`, `inputMode`
-and `replyModes` per turn. The inline Pi hook supplies delivery context only
-for that turn. When `replyModes` explicitly excludes speech, the active
-tool list omits `speak`. Older callers can omit the fields.
+Clients can provide `originSurfaceId`, `inputMode`, `replyModes`, `principalId`,
+`timezone` and `interrupt` per turn. Clients that omit `replyModes` still
+permit text and speech. A valid `timezone` takes precedence over
+`HOMEVIEW_TIMEZONE`, with `Asia/Shanghai` as the final fallback.
+`principalId` selects the conversation and memory. When it is absent,
+`test-*` and `synthetic` session IDs remain isolated. Other session IDs use
+`HOMEVIEW_DEFAULT_PRINCIPAL` when configured and otherwise use the session ID.
 
 Set `HOMEVIEW_VOICE_GATEWAY_URL` to the internal Voice Gateway origin and
 provide its dedicated `HOMEVIEW_VOICE_GATEWAY_TOKEN` or mounted credential
@@ -68,6 +83,30 @@ available.
 The tests run the real Pi SDK against a local OpenAI-compatible model fixture
 and the MCP SDK against a local read tool. The fixture's conversation and
 tool calls require no paid provider or production credentials.
+
+## Memory and telemetry
+
+Pi stores conversation history as `<principal>.jsonl`. On first startup
+with existing v1 files, it archives hashed transcripts under
+`.legacy-sessions`. A principal whose ID matches the original session key
+adopts its transcript on first use. Mapping several legacy session IDs to
+one default principal shares future history and keeps each unmatched old
+transcript in the archive.
+
+`HOMEVIEW_MEMORY_DIR` selects an absolute, service-owned directory with mode
+0700. By default, durable memory lives in the `memory` subdirectory of
+`HOMEVIEW_PI_SESSION_DIR`. With neither directory set, memory and profiles
+last for the life of the process. Each principal has a SQLite database and
+an optional Markdown profile of up to 2048 UTF-8 bytes. The database indexes
+durable records and new plain-text transcripts, including turns that Pi later
+compacts. Compaction attempts to save new durable memories and records a
+personal timeline summary in the conversation.
+
+Set `HOMEVIEW_LANGFUSE_URL` to the Langfuse OTLP HTTP traces endpoint and
+provide `HOMEVIEW_LANGFUSE_AUTH` or the mounted
+`homeview-langfuse-auth` credential. The value can be `public-key:secret-key`
+or a complete Basic Authorization header. The exporter sends turn metadata,
+token usage, timing and redacted tool arguments asynchronously.
 
 ## Package the Debian service
 

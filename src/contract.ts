@@ -1,7 +1,12 @@
 import { z } from 'zod';
 
+export const principalPattern = /^[a-z0-9][a-z0-9_-]{0,79}$/;
+
 export const turnInput = z.strictObject({
   version: z.literal(1), sessionId: z.string().regex(/^[a-z0-9-]{1,80}$/),
+  principalId: z.string().regex(principalPattern).optional(),
+  interrupt: z.boolean().optional(),
+  timezone: z.string().min(1).max(64).optional(),
   text: z.string().trim().min(1).max(2000),
   request: z.enum(['chat', 'temporary', 'preview']),
   originSurfaceId: z.string().regex(/^[a-z0-9-]{1,80}$/).optional(),
@@ -17,4 +22,8 @@ export const turnInput = z.strictObject({
 });
 export type Turn = z.infer<typeof turnInput>;
 export type Output = { version: 1; text: string; speech?: string; scene?: { xml: string; ttlSeconds?: number } };
-export type Runner = (turn: Turn, signal: AbortSignal) => Promise<Output>;
+export type Runner = ((turn: Turn, signal: AbortSignal) => Promise<Output>) & {
+  principalId?: (turn: Turn) => string;
+  steer?: (turn: Turn, signal: AbortSignal) => Promise<Output> | undefined;
+  close?: () => Promise<void>;
+};

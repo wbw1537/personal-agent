@@ -1,0 +1,226 @@
+import { randomBytes } from 'node:crypto';
+import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent';
+import type { Output, Turn } from './contract.js';
+import type { TurnErrorCategory } from './turn.js';
+import { credential } from './credentials.js';
+
+type Value = string | number | boolean | string[];
+type Attributes = Record<string, Value>;
+type Span = {
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  name: string;
+  kind: 1;
+  startTimeUnixNano: string;
+  endTimeUnixNano: string;
+  attributes: ReturnType<typeof attributes>;
+  status?: { code: 2 };
+};
+
+function attributes(data: Attributes) {
+  return Object.entries(data).map(([key, value]) => ({
+    key,
+    value: Array.isArray(value) ? { arrayValue: { values: value.map(stringValue => ({ stringValue })) } }
+      : typeof value === 'boolean' ? { boolValue: value }
+      : typeof value === 'number' ? (Number.isInteger(value) ? { intValue: String(value) } : { doubleValue: value })
+      : { stringValue: value },
+  }));
+}
+
+const maxSpans = 128;
+
+export class TelemetryExporter {
+  private readonly queue: Span[] = [];
+  private timer?: NodeJS.Timeout;
+  private inFlight = 0;
+  private lastWarning = -Infinity;
+
+  private constructor(private readonly url: URL, private readonly authorization: string) {}
+
+  static async fromEnv(env: NodeJS.ProcessEnv) {
+    if (!env.HOMEVIEW_LANGFUSE_URL) return;
+    try {
+      const auth = await credential(env, 'HOMEVIEW_LANGFUSE_AUTH', 'homeview-langfuse-auth');
+      if (!auth) return;
+      const url = new URL(env.HOMEVIEW_LANGFUSE_URL);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error();
+      return new TelemetryExporter(url, auth.startsWith('Basic ') ? auth : 'Basic ' + Buffer.from(auth).toString('base64'));
+    } catch {
+      console.warn('Langfuse telemetry configuration unavailable');
+    }
+  }
+
+  start(name: string, data: Attributes, parent?: TelemetrySpan, started = performance.now()): TelemetrySpan {
+    const nanos = (time: number) => BigInt(Math.round(performance.timeOrigin * 1e6)) + BigInt(Math.round(time * 1e6));
+    const traceId = parent?.traceId ?? randomBytes(16).toString('hex');
+    const spanId = randomBytes(8).toString('hex');
+    let ended = false;
+    return {
+      traceId, spanId,
+      end: (extra = {}, isError = false) => {
+        if (ended) return;
+        ended = true;
+        if (this.queue.length + this.inFlight >= maxSpans) return;
+        try {
+          this.queue.push({
+            traceId, spanId, parentSpanId: parent?.spanId, name, kind: 1,
+            startTimeUnixNano: String(nanos(started)), endTimeUnixNano: String(nanos(performance.now())),
+            attributes: attributes({ ...data, ...extra, ...(isError && { 'langfuse.observation.level': 'ERROR' }) }),
+            ...(isError && { status: { code: 2 } }),
+          });
+          this.schedule();
+        } catch {
+          this.warn();
+        }
+      },
+    };
+  }
+
+  private schedule() {
+    if (this.inFlight || this.timer || !this.queue.length) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.flush();
+    }, 5).unref();
+  }
+
+  private warn() {
+    const now = Date.now();
+    if (now - this.lastWarning < 60_000) return;
+    this.lastWarning = now;
+    console.warn('Langfuse telemetry export failed');
+  }
+
+  private async flush() {
+    const spans = this.queue.splice(0);
+    this.inFlight = spans.length;
+    try {
+      const response = await fetch(this.url, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(2000),
+        headers: { Authorization: this.authorization, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resourceSpans: [{
+          resource: { attributes: attributes({ 'service.name': 'homeview-agent' }) },
+          scopeSpans: [{ scope: { name: 'homeview-agent' }, spans }],
+        }] }),
+      });
+      await response.body?.cancel();
+      if (!response.ok) this.warn();
+    } catch {
+      this.warn();
+    } finally {
+      this.inFlight = 0;
+      this.schedule();
+    }
+  }
+}
+
+export type TelemetrySpan = {
+  traceId: string;
+  spanId: string;
+  end: (data?: Attributes, isError?: boolean) => void;
+};
+
+const knownArguments: Record<string, readonly string[]> = {
+  get_surface_state: [], read_navidrome_health: [], read_approved_ha_area: [],
+  speak: ['text'], present_scene: ['xml', 'ttlSeconds'],
+  memory_search: ['query', 'category', 'include_transcripts', 'limit'],
+  memory_upsert: ['category', 'key', 'content', 'expires_at'],
+  memory_forget: ['id_or_key', 'reason'], memory_profile: ['action', 'content'],
+};
+
+function redactedToolArguments(tool: string, args: unknown) {
+  const keys = knownArguments[tool] ?? [];
+  return JSON.stringify(Object.fromEntries(keys
+    .filter(key => args && typeof args === 'object' && Object.hasOwn(args, key))
+    .map(key => [key, '[redacted]'])));
+}
+
+export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: string, model: string) {
+  const input = JSON.stringify({ characters: turn.text.length, inputMode: turn.inputMode ?? 'text', request: turn.request });
+  const root = exporter.start('turn', {
+    'user.id': principal, 'session.id': principal, 'langfuse.user.id': principal, 'langfuse.session.id': principal,
+    'langfuse.trace.name': 'homeview-turn', 'langfuse.trace.tags': ['homeview', turn.request],
+    'langfuse.observation.type': 'agent', 'langfuse.trace.input': input, 'langfuse.observation.input': input,
+  });
+  let generation: TelemetrySpan | undefined;
+  let generationStarted = 0;
+  let firstToken: number | undefined;
+  let compaction: TelemetrySpan | undefined;
+  const tools = new Map<string, { span: TelemetrySpan; started: number }>();
+
+  return {
+    event(event: AgentSessionEvent, cycleStarted: number) {
+      switch (event.type) {
+        case 'message_start':
+          if (event.message.role === 'assistant') {
+            generationStarted = cycleStarted;
+            firstToken = undefined;
+            generation = exporter.start('generation', { 'langfuse.observation.type': 'generation',
+              'gen_ai.request.model': model }, root, cycleStarted);
+          }
+          break;
+        case 'message_update':
+          if (firstToken === undefined && ['text_delta', 'thinking_delta', 'toolcall_delta', 'toolcall_start']
+            .includes(event.assistantMessageEvent.type)) firstToken = performance.now();
+          break;
+        case 'message_end':
+          if (event.message.role === 'assistant' && generation) {
+            const { model, usage, stopReason } = event.message;
+            const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+            generation.end({
+              'langfuse.observation.model.name': model, 'gen_ai.response.model': model,
+              'gen_ai.usage.input_tokens': inputTokens, 'gen_ai.usage.output_tokens': usage.output,
+              'gen_ai.usage.cache_read_input_tokens': usage.cacheRead,
+              'langfuse.observation.usage_details': JSON.stringify({
+                input: usage.input, output: usage.output, cache_read_input_tokens: usage.cacheRead,
+                ...(usage.cacheWrite > 0 && { cache_creation_input_tokens: usage.cacheWrite }),
+                total: usage.totalTokens,
+              }),
+              'gen_ai.response.finish_reasons': [stopReason], stopReason,
+              ...(firstToken !== undefined && {
+                'langfuse.observation.completion_start_time': new Date(performance.timeOrigin + firstToken).toISOString(),
+                ttftMs: Math.round(firstToken - generationStarted),
+              }),
+            }, !['stop', 'toolUse'].includes(stopReason));
+            generation = undefined;
+          }
+          break;
+        case 'tool_execution_start': {
+          const started = performance.now();
+          const toolName = Object.hasOwn(knownArguments, event.toolName) ? event.toolName : 'unrecognized';
+          tools.set(event.toolCallId, { started, span: exporter.start('tool', {
+            'langfuse.observation.type': 'tool', 'gen_ai.tool.name': toolName, toolName,
+            'langfuse.observation.input': redactedToolArguments(toolName, event.args),
+          }, root, started) });
+          break;
+        }
+        case 'tool_execution_end': {
+          const tool = tools.get(event.toolCallId);
+          tool?.span.end({ durationMs: Math.round(event.durationMs ?? performance.now() - tool.started),
+            isError: event.isError }, event.isError);
+          tools.delete(event.toolCallId);
+          break;
+        }
+        case 'compaction_start':
+          compaction = exporter.start('compaction', { reason: event.reason }, root);
+          break;
+        case 'compaction_end': {
+          const details = event.result?.details as { extractedMemoriesCount?: number } | undefined;
+          compaction?.end({ tokensBefore: event.result?.tokensBefore ?? 0,
+            extractedMemoriesCount: details?.extractedMemoriesCount ?? 0 }, !event.result || event.aborted);
+          compaction = undefined;
+          break;
+        }
+      }
+    },
+    end(output: Output, error?: TurnErrorCategory) {
+      generation?.end({}, true);
+      compaction?.end({}, true);
+      for (const { span } of tools.values()) span.end({ isError: true }, true);
+      const metadata = JSON.stringify({ characters: output.text.length, speech: !!output.speech, scene: !!output.scene });
+      root.end({ 'langfuse.trace.output': metadata, 'langfuse.observation.output': metadata,
+        ...(error && { 'error.type': error }) }, !!error);
+    },
+  };
+}

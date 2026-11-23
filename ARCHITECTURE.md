@@ -58,7 +58,8 @@ application responsibility.
 ## Acceptance increments
 
 1. **Local Agent.** Keep the versioned `POST /v1/turn` contract and existing
-   Surface variants. Accept `chat` without Surface state or Scene tools.
+   Surface variants. Accept `chat` with Surface state and Scene delivery
+   disabled at tool execution time.
    Use Pi file-backed sessions when explicitly configured. The same
    conversation key restores the prior turn in a fresh runner. A different
    key has independent history. The local NodeDeck fixture remains usable.
@@ -81,14 +82,19 @@ application responsibility.
 
 ## Storage and trust
 
-The Agent's current HTTP bearer token identifies a trusted application.
-Applications able to submit a session ID can choose its conversation. An
-end-user-facing adapter must authenticate callers and assign their session
-keys server-side. The kiosk uses a configured key, independently of its
-Surface ID. Use a single Agent process for one session volume. Pi handles
-compaction of model context. Persisted JSONL can still contain user text,
-assistant output and tool results. Protect it as personal data and configure
-retention before onboarding daily traffic.
+The Agent's HTTP bearer token identifies a trusted application. An
+end-user-facing adapter must authenticate callers and assign their principal
+IDs server-side. The principal mailbox owns serialization and deadlines.
+The originating Surface still receives its own output. The model sees the
+same system prompt and tool declarations for each turn, while the user
+message carries the turn's source, time and delivery modes.
+
+Use a single Agent process for one session volume. Pi persists JSONL and
+checkpoints model context with a personal timeline summary. Per-principal
+SQLite stores hold durable memories and a full-text index of turns recorded
+since Phase 1, and a bounded Markdown profile holds core information.
+Persisted conversation, memory and tool results are personal data. Langfuse
+receives timing, usage and metadata when configured.
 
 The initial model is DeepSeek Flash through the Pi catalog, in non-thinking
 mode for interactive latency. Provider credentials, Agent client auth and
