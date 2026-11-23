@@ -121,3 +121,20 @@ test('proxy pins public HTTP and HTTPS CONNECT to the validated address', async 
   assert.match(Buffer.concat(chunks).toString(), /HTTP\/1\.1 200 OK[\s\S]+HTTPS fixture/);
   assert.deepEqual(dialed, [{ host: '1.1.1.1', family: 4, port: 80 }, { host: '1.1.1.1', family: 4, port: 443 }]);
 });
+
+test('optional router fake-IP mode permits resolved public hostnames in 198.18.0.0/15 while blocking literals and RFC1918', async t => {
+  const plain = createServer((req, res) => res.end('FAKEIP ' + req.headers.host));
+  const httpPort = await listen(t, plain);
+  const proxy = createEgressProxy({
+    allowFakeIp: true,
+    lookup: async name => name === 'overseas.example'
+      ? [{ address: '198.18.5.122', family: 4 }]
+      : [{ address: '192.168.1.100', family: 4 }],
+    connect: () => createConnection({ host: '127.0.0.1', port: httpPort }),
+  });
+  const port = await listen(t, proxy);
+  assert.deepEqual(await throughProxy(port, 'http://overseas.example/'), { status: 200, body: 'FAKEIP overseas.example' });
+  assert.equal((await throughProxy(port, 'http://198.18.5.122/')).status, 403);
+  assert.equal((await throughProxy(port, 'http://lan-alias.example/')).status, 403);
+  assert.equal((await throughProxy(port, 'http://ha.lan/')).status, 403);
+});

@@ -48,6 +48,8 @@ services:
     restart: unless-stopped
     user: "10004:10004"
     networks: [sandbox-ipc, default]
+    environment:
+      EGRESS_PROXY_ALLOW_FAKE_IP: ${EGRESS_PROXY_ALLOW_FAKE_IP:-1}
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     read_only: true
