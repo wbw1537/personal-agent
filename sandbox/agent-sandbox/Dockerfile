@@ -4,6 +4,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends bash python3 python3-httpx python3-bs4 python3-yaml \
        curl jq ripgrep git sqlite3 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 0755 /app \
     && install -d -o 10003 -g 10003 -m 0700 /workspace
 
 WORKDIR /workspace
