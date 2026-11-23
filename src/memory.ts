@@ -17,6 +17,20 @@ type Transcript = { entry_id: string; timestamp: number; role: 'user' | 'assista
 
 const profileBytes = 2048;
 
+function termMatch(term: string, index: string, columns: readonly string[]) {
+  if ([...term].length >= 3) {
+    return {
+      sql: `rowid IN (SELECT rowid FROM ${index} WHERE ${index} MATCH ?)`,
+      values: ['"' + term.replaceAll('"', '""') + '"'],
+    };
+  }
+  const pattern = '%' + term.replace(/[\\%_]/g, '\\$&') + '%';
+  return {
+    sql: '(' + columns.map(column => `${column} LIKE ? ESCAPE '\\'`).join(' OR ') + ')',
+    values: columns.map(() => pattern),
+  };
+}
+
 async function privateMemoryDirectory(path: string) {
   if (!isAbsolute(path)) throw new Error('Memory directory must be an absolute path');
   await mkdir(path, { mode: 0o700, recursive: true });
@@ -124,28 +138,45 @@ export class MemoryStore {
   }
 
   search(query: string, options: { category?: MemoryCategory; include_transcripts?: boolean; limit?: number } = {}) {
-    query = query.trim().replaceAll('\0', '');
-    if (!query) return { memories: [], transcripts: [] };
+    const terms = [...new Set(query.replaceAll('\0', '').split(/\s+/).filter(Boolean))].slice(0, 8);
+    if (!terms.length) return { memories: [], transcripts: [] };
     const limit = Math.min(20, Math.max(1, options.limit ?? 8));
-    const useFts = [...query].length >= 3;
-    const phrase = '"' + query.replaceAll('"', '""') + '"';
-    const pattern = '%' + query.replace(/[\\%_]/g, '\\$&') + '%';
-    const memoryMatch = useFts
-      ? 'm.rowid IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?)'
-      : "(m.key LIKE ? ESCAPE '\\' OR m.content LIKE ? ESCAPE '\\')";
-    const memories = this.db.prepare(`
-      SELECT id, category, key, content, confidence, created_at, updated_at, expires_at FROM memories m
-      WHERE principal=? AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at>?)
-      AND (? IS NULL OR category=?) AND ${memoryMatch} ORDER BY updated_at DESC, id LIMIT ?
-    `).all(this.principal, Date.now(), options.category ?? null, options.category ?? null,
-      ...(useFts ? [phrase] : [pattern, pattern]), limit) as Memory[];
-    const transcriptMatch = useFts
-      ? 'rowid IN (SELECT rowid FROM transcript_fts WHERE transcript_fts MATCH ?)' : "text LIKE ? ESCAPE '\\'";
-    const transcripts = options.include_transcripts && memories.length < limit ? this.db.prepare(`
-      SELECT entry_id, timestamp, role, text FROM transcripts WHERE principal=? AND ${transcriptMatch}
-      ORDER BY timestamp DESC, rowid DESC LIMIT ?
-    `).all(this.principal, useFts ? phrase : pattern, limit - memories.length) as Transcript[] : [];
+    const category = options.category ?? null;
+    const memories = this.searchRecords<Memory>(terms, limit, {
+      index: 'memories_fts', columns: ['key', 'content'],
+      select: 'id, category, key, content, confidence, created_at, updated_at, expires_at',
+      from: 'memories WHERE principal=? AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND (? IS NULL OR category=?)',
+      filter: [this.principal, Date.now(), category, category], order: 'updated_at DESC, id',
+    });
+    const transcripts = options.include_transcripts && memories.length < limit
+      ? this.searchRecords<Transcript>(terms, limit - memories.length, {
+        index: 'transcript_fts', columns: ['text'], select: 'entry_id, timestamp, role, text',
+        from: 'transcripts WHERE principal=?', filter: [this.principal], order: 'timestamp DESC, rowid DESC',
+      }) : [];
     return { memories, transcripts };
+  }
+
+  private searchRecords<T>(terms: string[], limit: number, table: {
+    index: string; columns: string[]; select: string; from: string; filter: (string | number | null)[]; order: string;
+  }) {
+    const matches = terms.map(term => termMatch(term, table.index, table.columns));
+    const where = matches.map(match => match.sql).join(' AND ');
+    const values = matches.flatMap(match => match.values);
+    const exact = this.db.prepare(`
+      SELECT ${table.select} FROM ${table.from} AND ${where} ORDER BY ${table.order} LIMIT ?
+    `).all(...table.filter, ...values, limit) as T[];
+    if (terms.length === 1 || exact.length === limit) return exact;
+
+    // Every full match is already in exact. Rank the remaining records by their partial match count.
+    const score = matches.map(match => `CASE WHEN ${match.sql} THEN 1 ELSE 0 END`).join(' + ');
+    const partial = this.db.prepare(`
+      WITH ranked AS (
+        SELECT ${table.select}, rowid AS rowid, ${score} AS matched_terms FROM ${table.from}
+      )
+      SELECT ${table.select} FROM ranked WHERE matched_terms BETWEEN 1 AND ?
+      ORDER BY matched_terms DESC, ${table.order} LIMIT ?
+    `).all(...values, ...table.filter, terms.length - 1, limit - exact.length) as T[];
+    return [...exact, ...partial];
   }
 
   recordTranscript(entry: Transcript) {
@@ -236,7 +267,7 @@ export function memoryTools(store: MemoryStore, available: () => boolean = () =>
   }
   return [
     defineTool({
-      name: 'memory_search', label: 'Search memory', description: 'Search durable memories and optionally earlier conversation text using a literal query.',
+      name: 'memory_search', label: 'Search memory', description: 'Search durable memories and optionally earlier conversation text using literal keywords.',
       parameters: Type.Object({ query: Type.String({ minLength: 1, maxLength: 200 }), category: Type.Optional(category),
         include_transcripts: Type.Optional(Type.Boolean()), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })) },
       { additionalProperties: false }),

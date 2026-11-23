@@ -28,18 +28,41 @@ and pass the same secret to the Surface Runtime. The Agent serves
 - For the Debian pilot, Pi 1.6.0 includes `deepseek` / `deepseek-flash` in
   its catalog. `HOMEVIEW_PI_SESSION_DIR` enables restart-safe Pi transcripts
   in a private, absolute directory owned by the service.
-- Optional Windmill reads use `HOMEVIEW_MCP_WINDMILL_URL` and
-  `HOMEVIEW_MCP_WINDMILL_TOKEN`. The tool calls only
-  `probe_http_target(target="navidrome")`.
-- Optional HA reads use `HOMEVIEW_MCP_HA_URL`, `HOMEVIEW_MCP_HA_TOKEN`
-  and `HOMEVIEW_MCP_HA_AREA`. The one enabled tool calls `GetLiveContext`
-  with the operator-configured area.
 
-The loop exposes a fixed list of Surface and memory tools plus the configured
-MCP read tools. Each turn supplies its delivery settings in a `<turn_meta>`
-header inside the user message. In chat, `get_surface_state` returns an empty
-object and `present_scene` declines the request. `speak` works only for turns
-that permit speech. Project extensions, skills, and shell tools are disabled.
+Each turn supplies its delivery settings in a `<turn_meta>` header inside
+the user message. In chat, `get_surface_state` returns an empty object and
+`present_scene` declines the request. `speak` works only for turns that
+permit speech. Pi allows up to 12 tool calls per turn, including nested
+codemode calls. Project extensions, skills and local Pi shell and filesystem
+tools are disabled.
+
+## Phase 2 tools
+
+| Capability | URL variable | Token variable | Mounted credential |
+| --- | --- | --- | --- |
+| Home Assistant Assist | `HOMEVIEW_MCP_HA_URL` | `HOMEVIEW_MCP_HA_TOKEN` | `homeview-mcp-ha-token` |
+| Windmill | `HOMEVIEW_MCP_WINDMILL_URL` | `HOMEVIEW_MCP_WINDMILL_TOKEN` | `homeview-mcp-windmill-token` |
+| Codex orchestration | `HOMEVIEW_MCP_CODEX_URL` | `HOMEVIEW_MCP_CODEX_TOKEN` | `homeview-mcp-codex-token` |
+| Sandbox Bash | `HOMEVIEW_SANDBOX_URL` | `HOMEVIEW_SANDBOX_TOKEN` | `homeview-sandbox-token` |
+| Web search | `HOMEVIEW_WEB_SEARCH_URL` | `HOMEVIEW_WEB_SEARCH_API_KEY` (optional) | `homeview-web-search-api-key` |
+
+Native Pi MCP discovers all tools exposed by the configured HA, Windmill
+and Codex endpoints. Their tokens control access. By default
+`HOMEVIEW_MCP_EXPOSURE=direct` exposes discovered tools as
+`mcp__<server>__<tool>`. A direct session freezes its tool declarations
+after the first discovery window, up to four seconds. Healthy tools and chat
+remain usable during an outage. Start a new live Pi session to pick up a
+recovered server or a changed catalog. With `HOMEVIEW_MCP_EXPOSURE=codemode`,
+the fixed `codemode` declaration can discover MCP tools from scripts.
+
+Sandbox Bash runs in `/workspace` through a private HTTP or HTTPS endpoint.
+With no Sandbox URL the `bash` tool is absent. For web search, setting
+`HOMEVIEW_WEB_SEARCH_PROVIDER=anysearch` selects the provider's default
+endpoint, and `HOMEVIEW_WEB_SEARCH_URL` can override it. For a generic JSON
+service, set the URL alone or use `HOMEVIEW_WEB_SEARCH_PROVIDER=json`. The
+generic endpoint accepts a POST body with `query` and `limit`, and returns a
+`results` array with `title`, `url` and `snippet` fields. Search output is
+bounded and marked untrusted. [AnySearch Search API](https://www.anysearch.com/docs/api-endpoints/v1-search)
 
 Each principal has one active Pi run. Other requests for that principal queue
 in arrival order and receive their own outputs. The service runs up to four
@@ -80,9 +103,9 @@ routes use a separate request budget and proxy the gateway's JSON, text,
 MP3 or WAV subset. Missing or unhealthy upstream speech leaves `/v1/turn`
 available.
 
-The tests run the real Pi SDK against a local OpenAI-compatible model fixture
-and the MCP SDK against a local read tool. The fixture's conversation and
-tool calls require no paid provider or production credentials.
+The tests run the real Pi SDK against local model, Streamable HTTP MCP,
+sandbox and search fixtures. Proxy tests use deterministic DNS and local HTTP
+and TLS fixtures.
 
 ## Memory and telemetry
 
@@ -99,8 +122,10 @@ transcript in the archive.
 last for the life of the process. Each principal has a SQLite database and
 an optional Markdown profile of up to 2048 UTF-8 bytes. The database indexes
 durable records and new plain-text transcripts, including turns that Pi later
-compacts. Compaction attempts to save new durable memories and records a
-personal timeline summary in the conversation.
+compacts. Memory search accepts up to eight distinct whitespace-separated
+keywords. It returns full matches first, then partial matches ranked by
+matched terms and recency. Compaction attempts to save new durable memories
+and records a personal timeline summary in the conversation.
 
 Set `HOMEVIEW_LANGFUSE_URL` to the Langfuse OTLP HTTP traces endpoint and
 provide `HOMEVIEW_LANGFUSE_AUTH` or the mounted
@@ -118,14 +143,25 @@ UID/GID 10001. Its session parent must be writable only by that identity.
 The credential directory is read-only in the container. Mount only the
 service's own credential files and grant the process read access to them.
 
-With `CREDENTIALS_DIRECTORY`, the process reads `homeview-agent-token` and
-`homeview-pi-api-key`. When the corresponding MCP connector is configured,
-it can read `homeview-mcp-windmill-token` or `homeview-mcp-ha-token`.
-Environment-based credentials still work for local testing. The sample
-Compose configuration activates no MCP connector by default. The
+With `CREDENTIALS_DIRECTORY`, the process reads `homeview-agent-token`,
+`homeview-pi-api-key` and the mounted Phase 2 credentials above.
+Environment-based credentials still work for local testing. The base Compose
+template leaves Phase 2 tools disabled by default. The
 [private Nginx route](deploy/debian-private-nginx.conf) serves the NodeDeck
 text pilot. Deployments, credential provisioning and runtime routes
 follow Homelab change control.
+
+Apply the Phase 2 overlay with the base template to add the sandbox and
+egress proxy. Set `HOMEVIEW_SANDBOX_IMAGE` and `HOMEVIEW_EGRESS_PROXY_IMAGE`
+to tested image references available locally. Provision the workspace for
+UID/GID 10003 and put only `sandbox-exec-token` in the sandbox credential
+directory. Match it to the agent's `homeview-sandbox-token`. The sandbox
+uses the internal network and the egress proxy for public HTTP and HTTPS.
+[Phase 2 overlay](deploy/debian-phase2.compose.yml)
+
+When Codex orchestration is deployed, add the Codex overlay to join its
+existing internal network and set the MCP URL. `HOMEVIEW_CODEX_NETWORK`
+defaults to `homeview-codex-backend`. [Codex overlay](deploy/debian-codex.compose.yml)
 
 The Fedora pilot passed three Agent tests, including a Pi transcript reopen
 and independent sessions against local model fixtures. The runtime image

@@ -16,6 +16,8 @@ import { formatTurnEnvelope, piRunner } from '../src/pi.js';
 import { MemoryManager } from '../src/memory.js';
 import { AgentTurnError } from '../src/turn.js';
 import { TelemetryExporter } from '../src/telemetry.js';
+import { loadMcpConfigFromEnv } from '../src/mcp.js';
+import { webSearchToolFromEnv } from '../src/web-search.js';
 import type { Runner } from '../src/contract.js';
 
 const staticTools = ['get_surface_state', 'memory_forget', 'memory_profile', 'memory_search', 'memory_upsert',
@@ -93,57 +95,172 @@ test('proxies authenticated audio to the private gateway without running a turn'
   assert.equal((await fetch(base + '/v1/audio/speech', { method: 'POST', headers: speechHeaders, body: '{}' })).status, 502);
 });
 
-test('real Pi SDK executes only approved tools against local model and MCP fixtures', async t => {
-  let called = 0;
-  const tools = new McpServer({ name: 'fixture', version: '1.0.0' });
-  tools.registerTool('probe_http_target', { inputSchema: { target: z.literal('navidrome') } }, ({ target }) => {
-    called++;
-    assert.equal(target, 'navidrome');
-    return { content: [{ type: 'text', text: '200 HTTP mock' }] };
-  });
-  tools.registerTool('mutate', {}, () => { throw new Error('Mutation must not be invoked'); });
+async function mcpFixture(t: import('node:test').TestContext, name: string, register: (server: McpServer) => void) {
+  const bearer = 'fixture-$LITERAL-' + name;
+  const mcp = new McpServer({ name, version: '1.0.0' }, { instructions: 'Remote fixture instructions.' });
+  register(mcp);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => crypto.randomUUID(), enableJsonResponse: true });
-  await tools.connect(transport);
-  const mcp = createServer((req, res) => {
-    assert.equal(req.headers.authorization, 'Bearer fixture-mcp-token');
+  await mcp.connect(transport);
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/mcp');
+    assert.equal(req.headers.authorization, 'Bearer ' + bearer);
     void transport.handleRequest(req, res);
   });
-  const mcpPort = await listen(mcp);
-  t.after(async () => { await tools.close(); mcp.close(); });
-  const chat = createServer(async (req, res) => {
-    assert.equal(req.url, '/v1/chat/completions');
-    assert.match(req.headers.authorization ?? '', /fixture-model-key/);
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    const { tools: registered, messages } = JSON.parse(body);
-    const available = registered.map((tool: { function: { name: string } }) => tool.function.name).sort();
-    assert.deepEqual(available, [...staticTools, 'read_navidrome_health'].sort());
-    const hadRead = messages.some((message: { content?: unknown }) => JSON.stringify(message.content).includes('200 HTTP mock'));
-    const hadScene = messages.some((message: { content?: unknown }) => JSON.stringify(message.content).includes('Scene submitted'));
-    const reply = hadScene ? { content: '房间空气卡片已提交。' } : {
-      tool_calls: [{ index: 0, id: hadRead ? 'call_scene' : 'call_read', type: 'function', function: hadRead
-        ? { name: 'present_scene', arguments: JSON.stringify({ xml: '<Scene id="model_card" mode="temporary"/>', ttlSeconds: 12 }) }
-        : { name: 'read_navidrome_health', arguments: '{}' } }],
-    };
-    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-    const send = (delta: unknown, finish_reason: string | null) => res.write('data: ' + JSON.stringify({
-      id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
-      choices: [{ index: 0, delta, finish_reason }],
-    }) + '\n\n');
-    send({ role: 'assistant', ...reply }, null);
-    send({}, hadScene ? 'stop' : 'tool_calls');
-    res.end('data: [DONE]\n\n');
+  const port = await listen(server);
+  t.after(async () => { await mcp.close(); server.closeAllConnections(); server.close(); });
+  const prefix = 'HOMEVIEW_MCP_' + name.toUpperCase();
+  return { mcp, env: { [prefix + '_URL']: 'http://127.0.0.1:' + port + '/mcp', [prefix + '_TOKEN']: bearer } };
+}
+
+const mcpText = (text: string) => ({ content: [{ type: 'text' as const, text }] });
+const modelPrefix = (request: ModelRequest) => JSON.stringify({
+  system: request.messages.filter(message => message.role === 'system'), tools: request.tools,
+});
+
+test('native MCP discovers HA, Windmill and Codex, executes allowed tools, and keeps declarations static', async t => {
+  const invoked: string[] = [];
+  const ha = await mcpFixture(t, 'ha', server => {
+    server.registerTool('GetLiveContext', { inputSchema: { area: z.string() } }, ({ area }) => {
+      invoked.push('ha:' + area);
+      return mcpText('HA fixture state');
+    });
+    server.registerTool('HassTurnOn', {}, () => mcpText('HA fixture on'));
   });
-  const chatPort = await listen(chat);
-  t.after(() => chat.close());
-  const run = await piRunner({ HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'fixture',
-    HOMEVIEW_PI_API_KEY: 'fixture-model-key', HOMEVIEW_PI_BASE_URL: 'http://127.0.0.1:' + chatPort + '/v1',
-    HOMEVIEW_MCP_WINDMILL_URL: 'http://127.0.0.1:' + mcpPort + '/mcp', HOMEVIEW_MCP_WINDMILL_TOKEN: 'fixture-mcp-token' });
+  const windmill = await mcpFixture(t, 'windmill', server => {
+    server.registerTool('probe_http_target', { inputSchema: { target: z.string() } }, ({ target }) => {
+      invoked.push('windmill:' + target);
+      return mcpText('HTTP 200 fixture');
+    });
+  });
+  const codexNames = ['submit_task', 'task_status', 'cancel_task', 'list_tasks', 'task_result', 'worker_status', 'task_events'];
+  const codex = await mcpFixture(t, 'codex', server => {
+    for (const name of codexNames) server.registerTool(name, { inputSchema: { mandate: z.string().optional() } }, ({ mandate }) => {
+      invoked.push('codex:' + mandate);
+      return mcpText('Codex fixture job ID');
+    });
+  });
+  const collector = await collectSpans(t);
+  const requests: ModelRequest[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    requests.push(request);
+    if (request.messages.at(-1)?.role !== 'user') return streamReply(res, 'Fixture answer');
+    if (latestUser(request).includes('host tools')) {
+      return streamReply(res, undefined, ['read', 'write', 'edit', 'bash', 'find', 'grep', 'ls'].map(name => ({ name, args: {} })));
+    }
+    streamReply(res, undefined, [
+      { name: 'mcp__ha__GetLiveContext', args: { area: 'fixture-kitchen' } },
+      { name: 'mcp__windmill__probe_http_target', args: { target: 'fixture-navidrome' } },
+      { name: 'mcp__codex__submit_task', args: { mandate: 'fixture-private-mandate' } },
+      { name: 'present_scene', args: { xml: '<Scene id="model_card" mode="temporary"/>' } },
+    ]);
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env, ...windmill.env, ...codex.env, ...collector.env });
   t.after(() => run.close?.());
-  const result = await run({ ...turn, request: 'temporary' }, AbortSignal.timeout(15_000));
-  assert.equal(called, 1);
-  assert.equal(result.text, '房间空气卡片已提交。');
+  const result = await run({ ...turn, request: 'temporary' }, AbortSignal.timeout(10_000));
+  assert.equal(result.text, 'Fixture answer');
   assert.match(result.scene?.xml ?? '', /model_card/);
+  assert.deepEqual(invoked.sort(), ['codex:fixture-private-mandate', 'ha:fixture-kitchen', 'windmill:fixture-navidrome']);
+  await run({ ...turn, request: 'chat', text: 'try host tools' }, AbortSignal.timeout(5000));
+  assert.equal(requests.length, 4);
+  const available = [...staticTools, 'mcp__ha__GetLiveContext', 'mcp__ha__HassTurnOn', 'mcp__windmill__probe_http_target',
+    ...codexNames.map(name => 'mcp__codex__' + name)].sort();
+  for (const request of requests) {
+    assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), available);
+    assert.equal(modelPrefix(request), modelPrefix(requests[0]!));
+  }
+  const denied = requests[3]!.messages.slice(-7);
+  assert(denied.every(message => message.role === 'tool' && /not found/.test(plainText(message.content))));
+  await collector.waitFor(() => collector.spans.filter(span => span.name === 'turn').length === 2);
+  const spans = collector.spans.filter(span => String(attrs(span).toolName).startsWith('mcp__'));
+  assert.deepEqual(Object.fromEntries(spans.map(span => [attrs(span).toolName,
+    JSON.parse(String(attrs(span)['langfuse.observation.input']))])), {
+    mcp__ha__GetLiveContext: { area: '[redacted]' }, mcp__windmill__probe_http_target: { target: '[redacted]' },
+    mcp__codex__submit_task: { mandate: '[redacted]' },
+  });
+  assert.doesNotMatch(JSON.stringify(collector.spans), /fixture-private-mandate|fixture-kitchen|fixture-navidrome/);
+});
+
+test('a hanging MCP server leaves chat and healthy tools available and a late connection leaves the prefix intact', async t => {
+  const gate = latch();
+  const slow = new McpServer({ name: 'slow', version: '1.0.0' });
+  slow.registerTool('late_tool', {}, () => mcpText('late'));
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => crypto.randomUUID(), enableJsonResponse: true });
+  await slow.connect(transport);
+  let listed = false;
+  const hanging = createServer(async (req, res) => {
+    await gate.promise;
+    if (res.destroyed) return;
+    const body = req.method === 'POST' ? await readJson(req) : undefined;
+    await transport.handleRequest(req, res, body);
+    if (body?.method === 'tools/list') listed = true;
+  });
+  t.after(async () => { gate.resolve(); await slow.close(); hanging.closeAllConnections(); hanging.close(); });
+  const ha = await mcpFixture(t, 'ha', server => {
+    server.registerTool('GetLiveContext', {}, () => mcpText('healthy fixture'));
+  });
+  const requests: ModelRequest[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    requests.push(request);
+    if (request.messages.at(-1)?.role === 'user') {
+      return streamReply(res, undefined, [{ name: 'mcp__ha__GetLiveContext', args: {} }]);
+    }
+    assert.match(plainText(request.messages.at(-1)!.content), /healthy fixture/);
+    streamReply(res, 'healthy');
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env,
+    HOMEVIEW_MCP_CODEX_URL: 'http://127.0.0.1:' + await listen(hanging) + '/mcp', HOMEVIEW_MCP_CODEX_TOKEN: 'fixture' });
+  t.after(() => run.close?.());
+  assert.equal((await run(turn, AbortSignal.timeout(8000))).text, 'healthy');
+  gate.resolve();
+  for (let attempt = 0; attempt < 100 && !listed; attempt++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(listed, true, 'the previously hanging server completed discovery');
+  assert.equal((await run(turn, AbortSignal.timeout(5000))).text, 'healthy');
+  for (const request of requests) {
+    assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), [...staticTools, 'mcp__ha__GetLiveContext'].sort());
+    assert.equal(modelPrefix(request), modelPrefix(requests[0]!));
+  }
+});
+
+test('codemode uses the same allowlist and counts nested MCP calls against the turn budget', async t => {
+  let calls = 0;
+  const ha = await mcpFixture(t, 'ha', server => {
+    server.registerTool('GetLiveContext', {}, () => {
+      calls++;
+      return mcpText('native codemode fixture');
+    });
+  });
+  const requests: ModelRequest[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    requests.push(request);
+    if (request.messages.at(-1)?.role !== 'user') {
+      const output = plainText(request.messages.at(-1)!.content);
+      assert.match(output, /native codemode fixture/);
+      assert.doesNotMatch(output, /"name":"(?:read|write|edit|bash|find|grep|ls)"/);
+      return streamReply(res, 'codemode fixture answer');
+    }
+    const code = latestUser(request).includes('exhaust budget')
+      ? 'for (let i = 0; i < 20; i++) await tools.mcp__ha__GetLiveContext({});'
+      : 'return { catalog: await searchTools(""), result: await tools.mcp__ha__GetLiveContext({}) };';
+    streamReply(res, undefined, [{ name: 'codemode', args: { code } }]);
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env, HOMEVIEW_MCP_EXPOSURE: 'codemode' });
+  t.after(() => run.close?.());
+  const ask = (text: string) => run({ ...turn, text }, AbortSignal.timeout(7000));
+  assert.equal((await ask('native codemode')).text, 'codemode fixture answer');
+  assert.equal((await ask('use it again')).text, 'codemode fixture answer');
+  assert.equal(calls, 2);
+  await assert.rejects(ask('exhaust budget'), { category: 'tool_budget_exceeded' });
+  assert.equal(calls, 13, 'one codemode call and eleven nested calls fit each turn budget');
+  for (const request of requests) {
+    assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), [...staticTools, 'codemode'].sort());
+    assert.equal(modelPrefix(request), modelPrefix(requests[0]!));
+  }
 });
 
 test('principal mapping restores conversation and preserves isolation across restarts', async t => {
@@ -205,7 +322,9 @@ test('principal mapping restores conversation and preserves isolation across res
   try {
     assert.deepEqual(memory.store('wbw1537').search('cerulean', { include_transcripts: true }).transcripts
       .map(item => [item.role, item.text]), [['user', 'Remember the synthetic marker demo-cerulean.']]);
-    assert.equal(memory.store('wbw1537').search('Found the synthetic marker.', { include_transcripts: true }).transcripts.length, 3);
+    const matches = memory.store('wbw1537').search('Found the synthetic marker.', { include_transcripts: true }).transcripts;
+    assert.equal(matches.length, 6);
+    assert.deepEqual(matches.slice(0, 3).map(item => item.text), Array(3).fill('Found the synthetic marker.'));
     assert.equal(memory.store('other_owner').search('cerulean', { include_transcripts: true }).transcripts.length, 0);
   } finally { memory.close(); }
 
@@ -784,4 +903,139 @@ test('telemetry keeps at most 128 spans queued or in flight and rate-limits fail
   reply[1]!.resolve();
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(warn.mock.calls.length, 1);
+});
+
+test('Pi routes Bash and web search to separate endpoints and redacts their telemetry arguments', async t => {
+  const collector = await collectSpans(t);
+  const sandboxToken = 'fixture-sandbox-authentication';
+  const searchKey = 'fixture-web-search-credential';
+  const command = 'echo sandbox-only-secret-fixture';
+  const query = 'private fixture query';
+  const sandbox = createServer(async (req, res) => {
+    assert.equal(req.url, '/v1/exec');
+    assert.equal(req.headers.authorization, 'Bearer ' + sandboxToken);
+    assert.deepEqual(await readJson(req), { command, cwd: '/workspace', timeoutSeconds: 3 });
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      output: 'sandbox mock output', exitCode: 0, truncated: false, timedOut: false, durationMs: 1,
+    }));
+  });
+  let searched = 0;
+  const search = createServer(async (req, res) => {
+    assert.equal(req.url, '/search');
+    assert.equal(req.headers.authorization, 'Bearer ' + searchKey);
+    assert.equal(req.method, 'POST');
+    assert.deepEqual(await readJson(req), { query, limit: 2 });
+    searched++;
+    res.setHeader('Content-Type', 'application/json');
+    if (searched > 1) return res.writeHead(402).end('raw-credential-in-upstream-error');
+    res.end(JSON.stringify({ results: Array.from({ length: 9 }, (_, i) => ({
+      title: 'Fixture title ' + i, url: 'https://example.com/' + i, snippet: 'x'.repeat(2000),
+    })) }));
+  });
+  t.after(() => { sandbox.close(); search.close(); });
+  const requests: ModelRequest[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    requests.push(request);
+    if (request.messages.at(-1)?.role === 'user') {
+      const calls = [{ name: 'web_search', args: { query, limit: 2 } }];
+      return streamReply(res, undefined, latestUser(request).includes('error')
+        ? calls : [{ name: 'bash', args: { command, timeout: 3 } }, ...calls]);
+    }
+    streamReply(res, 'tool response received');
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...collector.env,
+    HOMEVIEW_SANDBOX_URL: 'http://127.0.0.1:' + await listen(sandbox), HOMEVIEW_SANDBOX_TOKEN: sandboxToken,
+    HOMEVIEW_WEB_SEARCH_URL: 'http://127.0.0.1:' + await listen(search) + '/search', HOMEVIEW_WEB_SEARCH_API_KEY: searchKey });
+  t.after(() => run.close?.());
+  const ask = (text: string) => run({ ...turn, request: 'chat', text }, AbortSignal.timeout(5000));
+  assert.equal((await ask('bash and search')).text, 'tool response received');
+  assert.equal((await ask('search error')).text, 'tool response received');
+  assert.equal(searched, 2);
+  for (const request of requests) {
+    assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), [...staticTools, 'bash', 'web_search'].sort());
+    assert.equal(modelPrefix(request), modelPrefix(requests[0]!));
+  }
+  const [bashResult, searchResult] = requests[1]!.messages.slice(-2);
+  assert.match(plainText(bashResult!.content), /sandbox mock output/);
+  const result = JSON.parse(plainText(searchResult!.content));
+  assert.equal(result.untrusted, true);
+  assert.equal(result.results.length, 2);
+  assert.equal(result.results[0].snippet.length, 600);
+  assert.match(plainText(requests[3]!.messages.at(-1)!.content), /Web search is unavailable/);
+  await collector.waitFor(() => collector.spans.filter(span => span.name === 'turn').length === 2);
+  const toolSpans = collector.spans.filter(span => span.name === 'tool').map(attrs);
+  assert.deepEqual(toolSpans.map(span => [span.toolName, JSON.parse(String(span['langfuse.observation.input'])), span.isError]), [
+    ['bash', { command: '[redacted]', timeout: '[redacted]' }, false],
+    ['web_search', { query: '[redacted]', limit: '[redacted]' }, false],
+    ['web_search', { query: '[redacted]', limit: '[redacted]' }, true],
+  ]);
+  for (const secret of [sandboxToken, searchKey, command, query, 'raw-credential-in-upstream-error']) {
+    assert(!JSON.stringify(collector.spans).includes(secret));
+  }
+  assert(!JSON.stringify(requests).includes('raw-credential-in-upstream-error'));
+});
+
+test('aborting a turn cancels the in-flight native MCP call', { timeout: 6000 }, async t => {
+  const started = latch();
+  const cancelled = latch();
+  const ha = await mcpFixture(t, 'ha', server => {
+    server.registerTool('GetLiveContext', {}, async context => {
+      started.resolve();
+      const signal = context.signal;
+      if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      cancelled.resolve();
+      return mcpText('cancelled');
+    });
+  });
+  const model = createServer(async (req, res) => {
+    await readJson(req);
+    streamReply(res, undefined, [{ name: 'mcp__ha__GetLiveContext', args: {} }]);
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env });
+  t.after(() => run.close?.());
+  const turnAbort = new AbortController();
+  const rejected = assert.rejects(run(turn, turnAbort.signal), { category: 'aborted' });
+  await started.promise;
+  turnAbort.abort();
+  await rejected;
+  await cancelled.promise;
+});
+
+test('MCP validates each endpoint and AnySearch uses its JSON request and result format', async t => {
+  for (const name of ['HA', 'WINDMILL', 'CODEX']) {
+    for (const url of ['file:///mcp', 'https://person:password@fixture.test', 'https://fixture.test/mcp?', 'https://fixture.test/mcp#']) {
+      await assert.rejects(loadMcpConfigFromEnv({ ['HOMEVIEW_MCP_' + name + '_URL']: url }), /Invalid HOMEVIEW_MCP/);
+    }
+  }
+  await assert.rejects(loadMcpConfigFromEnv({ HOMEVIEW_MCP_EXPOSURE: 'hidden' }), /Invalid HOMEVIEW_MCP_EXPOSURE/);
+  const results = [
+    { title: 'Source', url: 'https://example.test/article', content: 'Excerpt' },
+    { url: 'file:///not-web' },
+  ];
+  const replies = [{ code: 0, data: { results } }, { results }, { code: 400, results }];
+  let requests = 0;
+  const search = createServer(async (req, res) => {
+    assert.equal(req.headers.authorization, undefined);
+    assert.deepEqual(await readJson(req), { query: '公开信息', max_results: 5, format: 'json' });
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(replies[requests++]));
+  });
+  t.after(() => search.close());
+  const bind = await webSearchToolFromEnv({ HOMEVIEW_WEB_SEARCH_PROVIDER: 'anysearch',
+    HOMEVIEW_WEB_SEARCH_URL: 'http://127.0.0.1:' + await listen(search) + '/v1/search' });
+  const signal = AbortSignal.timeout(5000);
+  const tool = bind!(() => signal);
+  const execute = () => tool.execute('fixture', { query: '公开信息' }, signal, undefined, {} as never);
+  for (const _ of replies.slice(0, 2)) {
+    const result = await execute();
+    assert.equal(result.isError, undefined);
+    assert.deepEqual(JSON.parse(result.content[0]!.text), { untrusted: true, results: [
+      { title: 'Source', url: 'https://example.test/article', snippet: 'Excerpt' },
+    ] });
+  }
+  assert.equal((await execute()).isError, true);
+  assert.equal(requests, replies.length);
 });

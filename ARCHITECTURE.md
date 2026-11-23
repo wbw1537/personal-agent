@@ -8,8 +8,11 @@ Gateway runs independently on the same host.
 ```mermaid
 flowchart LR
     Client[HomeView or future channel] --> Agent[Personal Agent on Debian]
-    Agent --> MCP[Approved HA and Windmill MCP tools]
-    Agent -. future delegation .-> Executor[Authorized task executor]
+    Agent --> MCP[HA Assist and Windmill MCP]
+    Agent --> Executor[Codex orchestration MCP]
+    Agent --> Search[Configured web search API]
+    Agent --> Sandbox[Sandbox exec daemon]
+    Sandbox --> Proxy[Public HTTP and HTTPS egress proxy]
     Agent -->|text, speech intent, Scene| Client
     Agent -->|STT and TTS HTTP routes| Voice[Voice Gateway on Debian]
     Voice --> Providers[Configured speech engines]
@@ -29,9 +32,9 @@ flowchart LR
   OpenAI-compatible routes on the Agent HTTP service. The routes forward
   to the private gateway without entering the Pi loop. Playback and stop
   belong to the client.
-- **External executors** can own long-running jobs. A future delegation
-  tool returns a job ID, lets the conversation continue, and sends the
-  result back into the user's context when available.
+- **Codex orchestration** owns long-running delegated tasks. The agent
+  submits an authorized objective, scope and verification criteria, then
+  can use the returned job ID to check progress.
 
 ## Pi SDK and application responsibilities
 
@@ -44,16 +47,16 @@ Reviewed against the installed Pi SDK packages at version 1.6.0.
 | Model and tools | Model catalog, provider auth, streaming transport, typed tools, model/tool loop | Model selection and budget, tool allowlists, argument constraints, approval and audit |
 | Conversation | `AgentSession`, persistent JSONL `SessionManager`, compaction, branching and reconstruction | Channel principal mapping, stable conversation IDs, retention and backup |
 | Concurrency | Steer, follow-up, abort, idle and settled events within an SDK session | Admission control, request identity, deadlines, retries for side effects and reconnect behavior |
-| MCP | Optional embedded MCP extension for discovery and transport | Credential scope, permission checks and treatment of returned data. The initial service has fixed read wrappers |
+| MCP | Native discovery, transport and cancellation | In-memory endpoint and bearer config, explicit namespace allowlist, treatment of returned data |
 | Output | Text deltas, tool and lifecycle events, custom tools | Public response contract, channel targeting, speech intent and artifact validation hand-off |
-| Skills and execution | Optional skills, extensions and coding tools | Which capabilities may load and who can invoke them. Initial built-ins are explicitly limited |
+| Skills and execution | Optional extensions, codemode and pluggable Bash operations | Project extensions and local Pi tools disabled. Bash operations execute remotely when configured |
 
-The currently installed SDK has a native optional MCP extension. It must be
-explicitly enabled in SDK sessions. The service currently keeps narrow HA
-and Windmill wrappers, with fixed server, tool and arguments, rather than
-importing a server's tool inventory. If the native adapter replaces these
-wrappers, keep operator-owned allowlists and tool authorization as an
-application responsibility.
+The service explicitly loads MCP and optional codemode in SDK sessions. The
+system prompt is fixed. Direct tools are frozen after the first discovery
+window, so subsequent catalog changes do not alter a live session's model
+prefix. Codemode uses a static declaration and discovers its callable
+inventory when a script runs. A tool-call guard covers model and nested
+calls, and active turn cancellation propagates to remote operations.
 
 ## Acceptance increments
 
@@ -94,10 +97,26 @@ checkpoints model context with a personal timeline summary. Per-principal
 SQLite stores hold durable memories and a full-text index of turns recorded
 since Phase 1, and a bounded Markdown profile holds core information.
 Persisted conversation, memory and tool results are personal data. Langfuse
-receives timing, usage and metadata when configured.
+receives timing, usage, tool names and schema argument keys when configured.
+Argument values are redacted. MCP server catalogs and scopes are operator
+configured. MCP, shell and search results are treated as untrusted data.
 
 The initial model is DeepSeek Flash through the Pi catalog, in non-thinking
-mode for interactive latency. Provider credentials, Agent client auth and
-MCP tokens have separate scopes. The client sends transcript text rather
-than audio to Pi. Long-running jobs, multi-user routing and real writes
-have separate acceptance gates.
+mode for interactive latency. Provider credentials, Agent client auth, MCP
+tokens and the web search API key have separate scopes. The client sends
+transcript text to Pi. Web search credentials stay in the Agent process.
+
+The sandbox daemon and proxy run as separate unprivileged containers with
+read-only roots and resource limits. Commands start in a verified workspace
+directory, receive a minimal environment, and run in a process group that
+the daemon kills on timeout or client disconnect. The sandbox workspace is
+shared by commands across Agent principals. The only credential mounted in
+the sandbox container is its own exec token. Commands share the daemon UID,
+which can read that mounted token. Agent, model, search and MCP credentials
+are outside the sandbox container.
+
+The proxy accepts absolute HTTP requests and HTTPS CONNECT on ports 80 and
+443. It checks every DNS answer against private and special-use ranges and
+dials the validated address directly. The Docker internal network restricts
+the sandbox's direct network reach to its peers. The Agent remains protected
+by its separate bearer on that network.

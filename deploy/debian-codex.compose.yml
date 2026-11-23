@@ -1,0 +1,9 @@
+services:
+  personal-agent:
+    environment:
+      HOMEVIEW_MCP_CODEX_URL: http://codex-orchestrator:4182/mcp
+    networks: [default, codex]
+networks:
+  codex:
+    external: true
+    name: ${HOMEVIEW_CODEX_NETWORK:-homeview-codex-backend}

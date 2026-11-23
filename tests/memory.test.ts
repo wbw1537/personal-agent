@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { MemoryManager, memoryTools } from '../src/memory.js';
+import { MemoryManager, MemoryStore, memoryTools, type MemoryCategory } from '../src/memory.js';
 
 test('static memory tools search CJK and English, forget and revive keys, and persist the bounded profile', async t => {
   const directory = await mkdtemp(join(process.cwd(), 'homeview-memory-test-'));
@@ -91,4 +91,48 @@ test('in-memory profiles and facts remain isolated and survive Pi session evicti
     assert.equal(manager.store('a').getProfile(), 'A only');
     assert.equal(manager.store('a').search('private').memories.length, 1);
   } finally { manager.close(); }
+});
+
+test('mixed keywords find full matches across columns and rank filtered partial matches', t => {
+  const time = t.mock.method(Date, 'now', () => 1);
+  const store = new MemoryStore('owner');
+  t.after(() => store.close());
+  const add = (key: string, content: string, ms: number, category: MemoryCategory = 'preference', expires_at?: number) => {
+    time.mock.mockImplementation(() => ms);
+    return store.upsert({ key, content, category, expires_at });
+  };
+  add('test_coffee_pref', '我喜欢咖啡和燕麦奶', 1);
+  add('ninth', '咖啡 preferred-ninth', 0);
+  add('partial-older', '咖啡 燕麦奶', 2);
+  add('partial-newer', '燕麦奶咖啡', 3);
+  add('one-match', '咖啡 咖啡', 4);
+  add('expired', '咖啡 燕麦奶', 5, 'preference', 6);
+  add('wrong-category', '咖啡 燕麦奶', 7, 'fact');
+  store.forget(add('deleted', '咖啡 燕麦奶', 8).id);
+  const keys = (query: string, limit: number) =>
+    store.search(query, { category: 'preference', limit }).memories.map(memory => memory.key);
+  assert.deepEqual(keys(' test_coffee_pref\t咖啡 燕麦奶 咖啡 ', 4),
+    ['test_coffee_pref', 'partial-newer', 'partial-older', 'one-match']);
+  assert.deepEqual(keys('test_coffee_pref 咖啡 燕麦奶', 1), ['test_coffee_pref']);
+  assert.deepEqual(keys('咖啡 偏好', 2), ['one-match', 'partial-newer']);
+  assert.deepEqual(keys('咖啡 aa ab ac ad ae af ag preferred-ninth', 1), ['one-match']);
+});
+
+test('keyword search treats FTS syntax and LIKE metacharacters literally in both indexes', t => {
+  const store = new MemoryStore('owner');
+  t.after(() => store.close());
+  const literal = 'Coffee "燕麦奶" uses \\ 5% _ * OR NEAR';
+  store.upsert({ category: 'fact', key: 'literal', content: literal });
+  store.upsert({ category: 'fact', key: 'decoy', content: 'Coffee 燕麦奶 uses 50 plain text' });
+  store.recordTranscript({ entry_id: 'full', timestamp: 1, role: 'user', text: literal });
+  store.recordTranscript({ entry_id: 'two', timestamp: 2, role: 'assistant', text: '咖啡店供应燕麦奶' });
+  store.recordTranscript({ entry_id: 'one', timestamp: 3, role: 'user', text: '咖啡 咖啡' });
+  store.recordTranscript({ entry_id: 'full-mixed', timestamp: 0, role: 'user', text: 'preference 咖啡加燕麦奶' });
+  for (const term of ['"燕麦奶"', '\\', '5%', '_', '*', 'OR', 'NEAR']) {
+    assert.deepEqual(store.search(term).memories.map(({ key }) => key), ['literal']);
+  }
+  const options = { include_transcripts: true, category: 'preference' as const };
+  const transcripts = (query: string) => store.search(query, options).transcripts.map(({ entry_id }) => entry_id);
+  assert.deepEqual(transcripts('"燕麦奶" \\ 5% _ * OR NEAR'), ['full']);
+  assert.deepEqual(transcripts('preference 咖啡 燕麦奶'), ['full-mixed', 'two', 'one', 'full']);
 });

@@ -122,21 +122,21 @@ export type TelemetrySpan = {
 };
 
 const knownArguments: Record<string, readonly string[]> = {
-  get_surface_state: [], read_navidrome_health: [], read_approved_ha_area: [],
+  get_surface_state: [], codemode: ['code'], bash: ['command', 'timeout'], web_search: ['query', 'limit'],
   speak: ['text'], present_scene: ['xml', 'ttlSeconds'],
   memory_search: ['query', 'category', 'include_transcripts', 'limit'],
   memory_upsert: ['category', 'key', 'content', 'expires_at'],
   memory_forget: ['id_or_key', 'reason'], memory_profile: ['action', 'content'],
 };
 
-function redactedToolArguments(tool: string, args: unknown) {
-  const keys = knownArguments[tool] ?? [];
+function redactedToolArguments(keys: readonly string[], args: unknown) {
   return JSON.stringify(Object.fromEntries(keys
     .filter(key => args && typeof args === 'object' && Object.hasOwn(args, key))
     .map(key => [key, '[redacted]'])));
 }
 
-export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: string, model: string) {
+export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: string, model: string,
+  mcpArgumentKeys: (name: string) => readonly string[] | undefined = () => undefined) {
   const input = JSON.stringify({ characters: turn.text.length, inputMode: turn.inputMode ?? 'text', request: turn.request });
   const root = exporter.start('turn', {
     'user.id': principal, 'session.id': principal, 'langfuse.user.id': principal, 'langfuse.session.id': principal,
@@ -188,10 +188,12 @@ export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: 
           break;
         case 'tool_execution_start': {
           const started = performance.now();
-          const toolName = Object.hasOwn(knownArguments, event.toolName) ? event.toolName : 'unrecognized';
+          const keys = Object.hasOwn(knownArguments, event.toolName) ? knownArguments[event.toolName]
+            : /^mcp__[a-z0-9_-]+__[a-zA-Z0-9_-]+$/.test(event.toolName) ? mcpArgumentKeys(event.toolName) : undefined;
+          const toolName = keys ? event.toolName : 'unrecognized';
           tools.set(event.toolCallId, { started, span: exporter.start('tool', {
             'langfuse.observation.type': 'tool', 'gen_ai.tool.name': toolName, toolName,
-            'langfuse.observation.input': redactedToolArguments(toolName, event.args),
+            'langfuse.observation.input': redactedToolArguments(keys ?? [], event.args),
           }, root, started) });
           break;
         }
