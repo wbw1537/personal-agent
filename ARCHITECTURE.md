@@ -52,9 +52,9 @@ Reviewed against the installed Pi SDK packages at version 1.6.0.
 | Skills and execution | Optional extensions, codemode and pluggable Bash operations | Project extensions and local Pi tools disabled. Bash operations execute remotely when configured |
 
 The service explicitly loads MCP and optional codemode in SDK sessions. The
-system prompt is fixed. Direct tools are frozen after the first discovery
-window, so subsequent catalog changes do not alter a live session's model
-prefix. Codemode uses a static declaration and discovers its callable
+system prompt is fixed. Direct tool declarations are frozen across all
+principals after the first discovery window. Tool execution uses the current
+session's connection. Codemode uses a static declaration and discovers its callable
 inventory when a script runs. A tool-call guard covers model and nested
 calls, and active turn cancellation propagates to remote operations.
 

@@ -49,10 +49,11 @@ tools are disabled.
 Native Pi MCP discovers all tools exposed by the configured HA, Windmill
 and Codex endpoints. Their tokens control access. By default
 `HOMEVIEW_MCP_EXPOSURE=direct` exposes discovered tools as
-`mcp__<server>__<tool>`. A direct session freezes its tool declarations
-after the first discovery window, up to four seconds. Healthy tools and chat
-remain usable during an outage. Start a new live Pi session to pick up a
-recovered server or a changed catalog. With `HOMEVIEW_MCP_EXPOSURE=codemode`,
+`mcp__<server>__<tool>`. The Agent freezes direct tool declarations for all
+principals after the first discovery window, up to four seconds. Healthy tools
+and chat remain usable during an outage. Restart the Agent to refresh the
+catalog. Known tools use the current session's connection when available.
+With `HOMEVIEW_MCP_EXPOSURE=codemode`,
 the fixed `codemode` declaration can discover MCP tools from scripts.
 
 Sandbox Bash runs in `/workspace` through a private HTTP or HTTPS endpoint.
@@ -67,16 +68,20 @@ bounded and marked untrusted. [AnySearch Search API](https://www.anysearch.com/d
 Each principal has one active Pi run. Other requests for that principal queue
 in arrival order and receive their own outputs. The service runs up to four
 principals concurrently and admits up to eight queued requests per principal
-and 32 waiting principals. The 23-second turn deadline includes queue time.
-Disconnecting removes a queued request. A full mailbox returns HTTP 429.
+and 32 waiting principals. The deadline includes queue time and is 23 seconds
+for JSON turns and 90 seconds for SSE turns. Disconnecting removes a queued
+request. A full mailbox returns HTTP 429 for JSON and a `capacity` error event
+for SSE.
 
 With `interrupt: true`, an active Pi run can accept one steering request.
 When Pi delivers the steering message, later tool calls use that request's
 delivery settings and the next answer belongs to the interrupting caller.
 The original caller receives its accumulated output, or
-`Turn superseded by a newer request.` if it had none. Both resolve when the
-shared run settles. Interrupts that arrive before Pi can steer, and additional
-interrupts during the same run, use the queue.
+`Turn superseded by a newer request.` if it had none. JSON requests resolve
+when the shared run settles. When Pi accepts an interrupt, it cancels pending
+speech for the original SSE stream and sends its `done` with `superseded: true`
+when the steering message takes effect. Interrupts that arrive before Pi can
+steer, and additional interrupts during the same run, use the queue.
 
 ## Protocol
 
@@ -95,13 +100,30 @@ permit text and speech. A valid `timezone` takes precedence over
 `test-*` and `synthetic` session IDs remain isolated. Other session IDs use
 `HOMEVIEW_DEFAULT_PRINCIPAL` when configured and otherwise use the session ID.
 
+Send `Accept: text/event-stream` to stream a turn. After request validation,
+the Agent opens the stream with HTTP 200. Each event has a named `event` field
+and a JSON `data` field. `meta` carries the turn ID, principal, session and
+resolved reply modes. `status` reports queueing, thinking and tool activity.
+`text_delta`, `scene` and `speech_override` deliver model and tool output as
+it arrives. The stream ends with `done`, which includes the final turn output,
+`turnId` and model token usage when available, or an `error` with a category
+and message. A keepalive comment is sent every 15 seconds while the stream is
+open. HomeView validates streamed scenes before displaying or saving them.
+
+With speech enabled and a Voice Gateway configured, the Agent synthesizes
+cleaned text in sentences with two requests in flight. Each `audio_chunk`
+carries `seq`, `text`, `mime` and base64-encoded audio `data`. Sequence
+numbers start at zero, and a failed synthesis leaves a gap. If no text
+chunk produces audio, the Agent can synthesize the `speech_override` once.
+Disconnecting cancels outstanding synthesis.
+
 Set `HOMEVIEW_VOICE_GATEWAY_URL` to the internal Voice Gateway origin and
 provide its dedicated `HOMEVIEW_VOICE_GATEWAY_TOKEN` or mounted credential
 `homeview-voice-gateway-token`. The existing Agent client bearer protects
 `POST /v1/audio/transcriptions` and `POST /v1/audio/speech`. These stateless
-routes use a separate request budget and proxy the gateway's JSON, text,
-MP3 or WAV subset. Missing or unhealthy upstream speech leaves `/v1/turn`
-available.
+routes share six concurrent proxy slots. The speech endpoint forwards MP3 or
+WAV as it arrives, up to 4 MiB, with a 25-second deadline. Missing or unhealthy
+upstream speech leaves `/v1/turn` available.
 
 The tests run the real Pi SDK against local model, Streamable HTTP MCP,
 sandbox and search fixtures. Proxy tests use deterministic DNS and local HTTP

@@ -21,9 +21,23 @@ export const turnInput = z.strictObject({
     })).refine(state => Object.keys(state).length <= 32).default({}),
 });
 export type Turn = z.infer<typeof turnInput>;
-export type Output = { version: 1; text: string; speech?: string; scene?: { xml: string; ttlSeconds?: number } };
-export type Runner = ((turn: Turn, signal: AbortSignal) => Promise<Output>) & {
+export type TurnUsage = { input: number; output: number; cacheRead: number };
+export type Output = {
+  version: 1; text: string; speech?: string; scene?: { xml: string; ttlSeconds?: number };
+  usage?: TurnUsage; superseded?: true;
+};
+export type TurnStreamEvent =
+  | { type: 'meta'; turnId: string; principalId: string; sessionId: string; replyModes: string[] }
+  | { type: 'status'; phase: 'queued' | 'thinking' | 'tool_start' | 'tool_end'; tool?: string; isError?: boolean }
+  | { type: 'text_delta'; delta: string }
+  | { type: 'scene'; xml: string; ttlSeconds?: number }
+  | { type: 'speech_override'; text: string }
+  // Internal delivery notifications, consumed by the HTTP stream.
+  | { type: 'speech_cancel' }
+  | { type: 'superseded'; output: Output };
+export type TurnEventListener = (event: TurnStreamEvent) => void;
+export type Runner = ((turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output>) & {
   principalId?: (turn: Turn) => string;
-  steer?: (turn: Turn, signal: AbortSignal) => Promise<Output> | undefined;
+  steer?: (turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output> | undefined;
   close?: () => Promise<void>;
 };

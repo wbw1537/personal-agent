@@ -18,6 +18,10 @@ export function resolvePrincipalId(turn: Turn, defaultPrincipal?: string) {
     ? turn.sessionId : defaultPrincipal || turn.sessionId);
 }
 
+export function resolveReplyModes(turn: Turn) {
+  return [...(turn.replyModes ?? ['text', 'speech']), ...(turn.request === 'chat' ? [] : ['scene'])];
+}
+
 function formatter(timeZone: string) {
   if (/^[+-]/.test(timeZone)) return;
   try {
@@ -38,7 +42,7 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
   const period = hour < 5 || hour >= 22 ? 'night' : hour < 12 ? 'morning' : hour < 18 ? 'afternoon' : 'evening';
   const offset = parts.timeZoneName?.slice(3) || '+00:00';
   const sceneMode = turn.request === 'preview' ? 'pinned' : turn.request === 'temporary' ? 'temporary' : 'none';
-  const replyModes = [...(turn.replyModes ?? ['text', 'speech']), ...(sceneMode === 'none' ? [] : ['scene'])];
+  const replyModes = resolveReplyModes(turn);
   return [
     '<turn_meta>',
     `time: ${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${offset} (${parts.weekday}, ${period})`,

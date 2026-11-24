@@ -182,7 +182,7 @@ test('native MCP discovers HA, Windmill and Codex, executes allowed tools, and k
   assert.doesNotMatch(JSON.stringify(collector.spans), /fixture-private-mandate|fixture-kitchen|fixture-navidrome/);
 });
 
-test('a hanging MCP server leaves chat and healthy tools available and a late connection leaves the prefix intact', async t => {
+test('a hanging MCP server leaves chat and healthy tools available and a late connection leaves all prefixes intact', async t => {
   const gate = latch();
   const slow = new McpServer({ name: 'slow', version: '1.0.0' });
   slow.registerTool('late_tool', {}, () => mcpText('late'));
@@ -204,6 +204,7 @@ test('a hanging MCP server leaves chat and healthy tools available and a late co
   const model = createServer(async (req, res) => {
     const request = await readJson(req) as ModelRequest;
     requests.push(request);
+    if (latestUser(request).endsWith('different principal')) return streamReply(res, 'separate history');
     if (request.messages.at(-1)?.role === 'user') {
       return streamReply(res, undefined, [{ name: 'mcp__ha__GetLiveContext', args: {} }]);
     }
@@ -219,6 +220,8 @@ test('a hanging MCP server leaves chat and healthy tools available and a late co
   for (let attempt = 0; attempt < 100 && !listed; attempt++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(listed, true, 'the previously hanging server completed discovery');
   assert.equal((await run(turn, AbortSignal.timeout(5000))).text, 'healthy');
+  assert.equal((await run({ ...turn, principalId: 'different', text: 'different principal' },
+    AbortSignal.timeout(5000))).text, 'separate history');
   for (const request of requests) {
     assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), [...staticTools, 'mcp__ha__GetLiveContext'].sort());
     assert.equal(modelPrefix(request), modelPrefix(requests[0]!));

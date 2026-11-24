@@ -1,5 +1,5 @@
 import { createMcpExtension } from '@earendil-works/pi-coding-agent';
-import type { ExtensionFactory, LoadedMcpConfig } from '@earendil-works/pi-coding-agent';
+import type { ExtensionFactory, LoadedMcpConfig, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { credential } from './credentials.js';
 
 const servers = [
@@ -31,15 +31,14 @@ export async function loadMcpConfigFromEnv(env: NodeJS.ProcessEnv): Promise<{ co
   return { config, exposure };
 }
 
-export function homeviewMcpExtension(
-  config: LoadedMcpConfig, exposure: 'direct' | 'codemode', activeSignal: () => AbortSignal | undefined,
-): ExtensionFactory {
-  const extension = createMcpExtension({ loadConfig: () => config, startupWaitMs, logPath: '/dev/null' });
-  return async pi => {
-    const pending = new Map<string, () => void>();
-    const prefixes = config.servers.map(server => 'mcp__' + server.name + '__');
-    let frozen = false;
-    await extension({
+export function homeviewMcpExtension(config: LoadedMcpConfig, exposure: 'direct' | 'codemode') {
+  const prefixes = config.servers.map(server => 'mcp__' + server.name + '__');
+  let catalog: Omit<ToolDefinition, 'execute'>[] | undefined;
+  return (activeSignal: () => AbortSignal | undefined): ExtensionFactory => async pi => {
+    const native = createMcpExtension({ loadConfig: () => config, startupWaitMs, logPath: '/dev/null' });
+    const discovered = new Map<string, ToolDefinition>();
+    let registered = false;
+    await native({
       ...pi,
       registerTool(tool) {
         if (!prefixes.some(prefix => tool.name.startsWith(prefix))) return;
@@ -50,17 +49,29 @@ export function homeviewMcpExtension(
           return tool.execute(...args);
         } };
         if (exposure === 'codemode') pi.registerTool(guarded);
-        else if (!frozen) pending.set(tool.name, () => pi.registerTool(guarded));
+        else if (tool.exposure === 'hidden') discovered.delete(tool.name);
+        // Erase SDK generics at the registry boundary. Pi checks calls against the declared schema.
+        else discovered.set(tool.name, guarded as ToolDefinition);
       },
     });
     pi.on('before_agent_start', event => {
-      // The native handler runs first and waits for direct discovery. Keep that loadout
-      // for the session, including during late connections and tools/list_changed.
+      // The native handler waits for discovery first. All sessions declare the same
+      // catalog, while tool execution uses the current session's connection.
       delete event.systemPromptOptions.sections.mcp_servers;
-      if (exposure !== 'direct' || frozen) return;
-      frozen = true;
-      for (const name of [...pending.keys()].sort()) pending.get(name)?.();
-      pending.clear();
+      if (exposure !== 'direct' || registered) return;
+      registered = true;
+      catalog ??= [...discovered.keys()].sort().map(name => {
+        const { execute: _execute, ...definition } = discovered.get(name)!;
+        return definition;
+      });
+      for (const definition of catalog) pi.registerTool({
+        ...definition,
+        async execute(...args) {
+          const live = discovered.get(definition.name);
+          if (!live || live.label !== definition.label) throw new Error('MCP tool unavailable');
+          return live.execute(...args);
+        },
+      });
     });
   };
 }
