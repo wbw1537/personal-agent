@@ -12,7 +12,7 @@ services:
     environment:
       HOMEVIEW_AGENT_BIND: 0.0.0.0
       HOMEVIEW_AGENT_MODE: pi
-      HOMEVIEW_PI_PROVIDER: deepseek
+      HOMEVIEW_PI_PROVIDER: ${HOMEVIEW_PI_PROVIDER:-deepseek}
       HOMEVIEW_PI_MODEL: ${HOMEVIEW_PI_MODEL:-deepseek-flash}
       HOMEVIEW_PI_SESSION_DIR: /var/lib/homeview-agent/sessions
       HOMEVIEW_DEFAULT_PRINCIPAL: ${HOMEVIEW_DEFAULT_PRINCIPAL:-wbw1537}
