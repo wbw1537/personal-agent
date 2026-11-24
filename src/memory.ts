@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, fchmodSync, fstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { lstat, mkdir } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { closeSync, constants, fstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import Type from 'typebox';
+import { initializeFile, privateMemoryDirectory } from './private-storage.js';
 
 export const memoryCategories = ['profile', 'preference', 'fact', 'commitment', 'device_note', 'episode'] as const;
 export type MemoryCategory = typeof memoryCategories[number];
@@ -29,27 +29,6 @@ function termMatch(term: string, index: string, columns: readonly string[]) {
     sql: '(' + columns.map(column => `${column} LIKE ? ESCAPE '\\'`).join(' OR ') + ')',
     values: columns.map(() => pattern),
   };
-}
-
-async function privateMemoryDirectory(path: string) {
-  if (!isAbsolute(path)) throw new Error('Memory directory must be an absolute path');
-  await mkdir(path, { mode: 0o700, recursive: true });
-  const info = await lstat(path);
-  if (!info.isDirectory() || (info.mode & 0o7777) !== 0o700 || info.uid !== process.getuid?.()) {
-    throw new Error('Memory directory must have mode 0700 and be owned by the service');
-  }
-  return path;
-}
-
-function initializeFile(path: string) {
-  const fd = openSync(path, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
-  try {
-    const info = fstatSync(fd);
-    if (!info.isFile() || info.uid !== process.getuid?.() || info.nlink !== 1) throw new Error('Invalid memory file');
-    if ((info.mode & 0o7777) !== 0o600) fchmodSync(fd, 0o600);
-  } finally {
-    closeSync(fd);
-  }
 }
 
 // The backing tables hold canonical records. Triggers keep each external-content index
@@ -226,7 +205,7 @@ export class MemoryStore {
 export class MemoryManager {
   private readonly stores = new Map<string, MemoryStore>();
 
-  private constructor(private readonly directory?: string) {}
+  private constructor(readonly directory?: string) {}
 
   static async open(env: NodeJS.ProcessEnv, sessionDirectory = env.HOMEVIEW_PI_SESSION_DIR) {
     const path = env.HOMEVIEW_MEMORY_DIR || (sessionDirectory && join(sessionDirectory, 'memory'));

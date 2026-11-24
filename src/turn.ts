@@ -43,13 +43,18 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
   const offset = parts.timeZoneName?.slice(3) || '+00:00';
   const sceneMode = turn.request === 'preview' ? 'pinned' : turn.request === 'temporary' ? 'temporary' : 'none';
   const replyModes = resolveReplyModes(turn);
+  const trigger = turn.trigger;
+  // Escape anything that could create a new header field or close the trusted envelope.
+  const kind = trigger?.kind.replace(/[<>\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, char =>
+    '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
   return [
     '<turn_meta>',
     `time: ${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${offset} (${parts.weekday}, ${period})`,
     'timezone: ' + format.resolvedOptions().timeZone,
     'principal: ' + principalId,
-    'source: homeview:' + (turn.originSurfaceId ?? turn.sessionId),
-    'kind: user_turn',
+    'source: ' + (trigger ? `trigger:${trigger.source}:${kind}` : 'homeview:' + (turn.originSurfaceId ?? turn.sessionId)),
+    'kind: ' + (trigger ? 'trigger' : 'user_turn'),
+    ...(trigger ? [`rule_id: ${trigger.ruleId ?? 'none'}`, `quiet_hours: ${trigger.quietHours ? 'active' : 'inactive'}`] : []),
     'input_mode: ' + (turn.inputMode ?? 'text'),
     'reply_modes: ' + replyModes.join(','),
     'scene_mode: ' + sceneMode,

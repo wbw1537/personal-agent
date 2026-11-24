@@ -24,6 +24,12 @@ export class PrincipalMailbox {
     return this.run.principalId?.(turn) ?? resolvePrincipalId(turn);
   }
 
+  canSubmitBackground(principal: string) {
+    const lane = this.lanes.get(principal);
+    return lane ? lane.queue.length < Math.max(1, this.maxQueuedPerPrincipal - 1)
+      : this.running < this.maxActive || this.lanes.size - this.running < this.maxWaitingPrincipals;
+  }
+
   submit(turn: Turn, signal: AbortSignal, priority: Priority = 'interactive', onEvent?: TurnEventListener): Promise<Output> {
     if (signal.aborted) return Promise.reject(abortError(signal));
     const principal = this.principalId(turn);
@@ -43,7 +49,7 @@ export class PrincipalMailbox {
         if (!current.running && !current.queue.length) this.lanes.delete(principal);
         reject(abortError(signal));
       } };
-      if (current.running && turn.interrupt) {
+      if (current.running && priority === 'interactive' && turn.interrupt) {
         const steered = this.run.steer?.(turn, signal, onEvent);
         if (steered) {
           signal.addEventListener('abort', job.onAbort, { once: true });
@@ -51,7 +57,8 @@ export class PrincipalMailbox {
           return;
         }
       }
-      if (current.queue.length >= this.maxQueuedPerPrincipal) {
+      const limit = priority === 'interactive' ? this.maxQueuedPerPrincipal : Math.max(1, this.maxQueuedPerPrincipal - 1);
+      if (current.queue.length >= limit) {
         reject(new AgentTurnError('capacity'));
         return;
       }
@@ -77,12 +84,19 @@ export class PrincipalMailbox {
   }
 
   private drain() {
-    // Snapshot the lanes because an immediately starting runner can submit more work.
+    // Drain two snapshots so waiting interactive lanes also take precedence across principals.
+    for (const priority of ['interactive', 'background'] as const) {
+      this.drainPriority(priority);
+    }
+  }
+
+  private drainPriority(priority: Priority) {
     for (const [principal, lane] of [...this.lanes]) {
       if (this.running >= this.maxActive) break;
       if (lane.running || !lane.queue.length) continue;
-      const interactive = lane.queue.findIndex(job => job.priority === 'interactive');
-      const job = lane.queue.splice(Math.max(0, interactive), 1)[0]!;
+      const index = lane.queue.findIndex(job => job.priority === priority);
+      if (index < 0) continue;
+      const job = lane.queue.splice(index, 1)[0]!;
       lane.running = true;
       this.running++;
       void this.deliver(job, () => this.run(job.turn, job.signal, job.onEvent)).then(() => {

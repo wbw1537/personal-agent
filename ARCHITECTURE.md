@@ -10,10 +10,12 @@ flowchart LR
     Client[HomeView or future channel] --> Agent[Personal Agent on Debian]
     Agent --> MCP[HA Assist and Windmill MCP]
     Agent --> Executor[Codex orchestration MCP]
+    Executor -->|L1 trigger webhook| Agent
     Agent --> Search[Configured web search API]
     Agent --> Sandbox[Sandbox exec daemon]
     Sandbox --> Proxy[Public HTTP and HTTPS egress proxy]
     Agent -->|text, speech intent, Scene| Client
+    Agent -->|L3 proactive event stream| Client
     Agent -->|STT and TTS HTTP routes| Voice[Voice Gateway on Debian]
     Voice --> Providers[Configured speech engines]
 ```
@@ -100,6 +102,21 @@ Persisted conversation, memory and tool results are personal data. Langfuse
 receives timing, usage, tool names and schema argument keys when configured.
 Argument values are redacted. MCP server catalogs and scopes are operator
 configured. MCP, shell and search results are treated as untrusted data.
+
+Phase 4 stores schedules, trigger rules, the attention policy, trigger audit
+and the notification outbox in a mode-0600 SQLite database under the memory
+directory. Pi exposes a fixed automation tool set. It reads current automation
+only when tools run or when the Agent constructs a background trigger turn.
+The dedicated L1 bearer authenticates event producers. Deterministic rule
+admission keeps observed and rejected events out of the model loop. Schedule
+advancement and audit insertion commit together before dispatch. A restart
+does not re-run a claimed occurrence. A crash between that commit and mailbox
+submission can lose the turn.
+
+The L2 tool enforces quiet hours and the rolling budget before committing a
+notification. Speech synthesis has its own deadline. L3 wakes live subscribers
+after the outbox commit and uses the persisted sequence for reconnects.
+HomeView retains ownership of Scene validation, presentation and playback.
 
 The initial model is DeepSeek Flash through the Pi catalog, in non-thinking
 mode for interactive latency. Provider credentials, Agent client auth, MCP

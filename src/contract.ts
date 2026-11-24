@@ -20,7 +20,39 @@ export const turnInput = z.strictObject({
       expiresAt: z.number().int().optional(),
     })).refine(state => Object.keys(state).length <= 32).default({}),
 });
-export type Turn = z.infer<typeof turnInput>;
+export const urgencies = ['low', 'normal', 'critical'] as const;
+export type Urgency = typeof urgencies[number];
+export const webhookSources = ['ha', 'codex', 'windmill', 'custom'] as const;
+export const triggerSources = [...webhookSources, 'schedule'] as const;
+export type TriggerSource = typeof triggerSources[number];
+export const triggerDecisions = ['ignored_off', 'observed', 'deduped', 'cooldown', 'queued_auto', 'unmatched'] as const;
+export type TriggerDecision = typeof triggerDecisions[number];
+
+export const triggerInput = z.object({
+  source: z.enum(webhookSources),
+  kind: z.string().trim().min(1).optional(),
+  eventType: z.string().trim().min(1).optional(),
+  principal: z.string().optional(),
+  principalId: z.string().optional(),
+  dedupeKey: z.string().max(160).optional(),
+  priority: z.enum(urgencies).optional(),
+  summary: z.string().max(500).optional(),
+  timestamp: z.number().optional(),
+  payload: z.record(z.string(), z.json())
+    .refine(payload => Buffer.byteLength(JSON.stringify(payload)) <= 8192).optional(),
+}).refine(input => input.kind !== undefined || input.eventType !== undefined);
+
+export type TriggerResponse = { accepted: boolean; decision: TriggerDecision; ruleId?: string; eventId: string };
+export type ProactiveEvent = {
+  seq: number; id: string; principalId: string; urgency: Urgency; title?: string; text: string;
+  speechText?: string; audio?: { mime: string; data: string }; scene?: { xml: string; ttlSeconds?: number };
+  channels: string[]; quietDowngraded: boolean; createdAt: string;
+};
+
+export type Turn = z.infer<typeof turnInput> & {
+  // Internal-only metadata. The strict HTTP turn schema never accepts this field.
+  trigger?: { source: TriggerSource; kind: string; ruleId?: string; quietHours: boolean };
+};
 export type TurnUsage = { input: number; output: number; cacheRead: number };
 export type Output = {
   version: 1; text: string; speech?: string; scene?: { xml: string; ttlSeconds?: number };
@@ -40,4 +72,5 @@ export type Runner = ((turn: Turn, signal: AbortSignal, onEvent?: TurnEventListe
   principalId?: (turn: Turn) => string;
   steer?: (turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output> | undefined;
   close?: () => Promise<void>;
+  automation?: import('./automation.js').AutomationStore;
 };

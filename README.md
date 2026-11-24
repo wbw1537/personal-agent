@@ -66,7 +66,8 @@ generic endpoint accepts a POST body with `query` and `limit`, and returns a
 bounded and marked untrusted. [AnySearch Search API](https://www.anysearch.com/docs/api-endpoints/v1-search)
 
 Each principal has one active Pi run. Other requests for that principal queue
-in arrival order and receive their own outputs. The service runs up to four
+by priority and arrival order and receive their own outputs. Waiting foreground
+turns take precedence over scheduled and webhook turns. The service runs up to four
 principals concurrently and admits up to eight queued requests per principal
 and 32 waiting principals. The deadline includes queue time and is 23 seconds
 for JSON turns and 90 seconds for SSE turns. Disconnecting removes a queued
@@ -128,6 +129,43 @@ upstream speech leaves `/v1/turn` available.
 The tests run the real Pi SDK against local model, Streamable HTTP MCP,
 sandbox and search fixtures. Proxy tests use deterministic DNS and local HTTP
 and TLS fixtures.
+
+## Phase 4 automation
+
+- **L1 trigger ingress.** Set `HOMEVIEW_TRIGGER_TOKEN` or mount
+  `homeview-trigger-token` in the Agent credential directory. With that
+  credential, send JSON to `POST /internal/v1/triggers` with
+  `Authorization: Bearer <trigger-token>`. The Codex network can use
+  `http://personal-agent:4180/internal/v1/triggers`. Send `source` and
+  `kind` (or `eventType`), with optional `principal` (or `principalId`),
+  `dedupeKey`, `priority`, `summary`, `timestamp` and a JSON object
+  `payload` of up to 8192 serialized bytes. Actor IDs use their final
+  colon-separated segment. The fallback is `HOMEVIEW_DEFAULT_PRINCIPAL` or
+  `wbw1537`. Use credential-free event payloads. The response reports the
+  admission decision and audit ID. `accepted: true` means `queued_auto`.
+  The background turn can finish after the response.
+- **Agent-managed automation.** Ask the Personal Agent to create or edit
+  schedules, pause them, inspect trigger history, or tune rules and attention
+  settings. Schedules start empty. The initial Codex and HA rules are ordinary
+  editable records. Cron accepts numeric five-field expressions with
+  wildcards, lists, ranges and steps in the schedule's IANA timezone. An
+  overdue recurring schedule fires once, then advances to the next future
+  occurrence. A matching rule for `schedule.fired` can change admission.
+  Schedules, rules, policy and recent history live in `automation.sqlite3`
+  in the memory directory, or in SQLite memory for ephemeral operation.
+- **L2 notification delivery.** `notify_user` sends text, optional speech
+  and an optional Scene. An explicit empty `speakText` requests silence.
+  Quiet hours preserve visual delivery and suppress non-critical speech.
+  The rolling hourly budget counts low and normal notifications, including
+  silent deliveries. Equal quiet-hour endpoints disable the quiet window.
+  Resetting the policy deletes overrides and restores the default guardrails.
+- **L3 event stream.** Use the Agent bearer on `GET /v1/events/stream`.
+  Select a principal with `?principal=<id>` or use the default principal.
+  Connections without a cursor receive live events. Reconnect with
+  `Last-Event-ID` (or `?after=<seq>`) to replay newer events from the last
+  200 notifications. Each `proactive` event carries its sequence, text,
+  channels and any available audio or Scene. Replay honors current quiet
+  hours. HomeView validates Scene XML before displaying or saving it.
 
 ## Memory and telemetry
 
