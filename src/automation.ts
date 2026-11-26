@@ -1,0 +1,585 @@
+import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
+import type { AudioProxy } from './audio.js';
+import { principalPattern, type ProactiveEvent, type TriggerDecision, type TriggerResponse,
+  type TriggerSource, type Urgency } from './contract.js';
+import { defaultTimezone, localTimeFormatter, localTimeParts, nextCronOccurrence } from './cron.js';
+import { initializeFile } from './private-storage.js';
+
+const hourMs = 3_600_000;
+const uuid = () => randomUUID();
+const iso = (time: number) => new Date(time).toISOString();
+const scopedId = (principal: string, id: string) => principal + ':' + id;
+const externalId = (id: string) => id.slice(id.indexOf(':') + 1);
+const isoTime = z.iso.datetime({ offset: true });
+const clockPattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+const idPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}$/;
+
+class AutomationInputError extends Error {}
+
+function check(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new AutomationInputError(message);
+}
+
+export function automationError(error: unknown) {
+  return error instanceof AutomationInputError ? error.message : 'Automation operation unavailable.';
+}
+
+export const scheduleKinds = ['once', 'interval', 'cron'] as const;
+type ScheduleKind = typeof scheduleKinds[number];
+export type ScheduleInput = {
+  id?: string; name: string; kind: ScheduleKind; runAt?: string; delaySeconds?: number;
+  cronExpr?: string; intervalSeconds?: number; timezone?: string; prompt: string;
+  priority?: Urgency; enabled?: boolean;
+};
+type ScheduleRow = {
+  id: string; principal: string; name: string; kind: ScheduleKind; run_at_ms: number;
+  cron_expr: string | null; interval_seconds: number | null; timezone: string; prompt: string;
+  priority: Urgency; enabled: number; last_fired_at_ms: number | null; fire_count: number;
+  created_at_ms: number; updated_at_ms: number;
+};
+
+function scheduleView(row: ScheduleRow) {
+  return {
+    id: externalId(row.id), name: row.name, kind: row.kind, nextRunAt: iso(row.run_at_ms),
+    ...(row.cron_expr !== null && { cronExpr: row.cron_expr }),
+    ...(row.interval_seconds !== null && { intervalSeconds: row.interval_seconds }),
+    timezone: row.timezone, prompt: row.prompt, priority: row.priority, enabled: Boolean(row.enabled),
+    ...(row.last_fired_at_ms !== null && { lastFiredAt: iso(row.last_fired_at_ms) }),
+    fireCount: row.fire_count, createdAt: iso(row.created_at_ms), updatedAt: iso(row.updated_at_ms),
+  };
+}
+
+export const ruleModes = ['off', 'observe', 'auto'] as const;
+export type TriggerRuleInput = {
+  id: string; source: TriggerSource; eventMatch: string; mode: typeof ruleModes[number];
+  cooldownSeconds?: number; dedupeWindowSeconds?: number; priority?: Urgency;
+  respectQuietHours?: boolean; instruction?: string;
+};
+type RuleRow = {
+  id: string; principal: string; source: TriggerSource; event_match: string; mode: TriggerRuleInput['mode'];
+  cooldown_seconds: number; dedupe_window_seconds: number; priority: Urgency; respect_quiet_hours: number;
+  instruction: string; last_fired_at_ms: number | null; created_at_ms: number; updated_at_ms: number;
+};
+const bootstrapRules: TriggerRuleInput[] = [
+  { id: 'codex.ticket_terminal', source: 'codex', eventMatch: 'ticket.*', mode: 'auto',
+    cooldownSeconds: 10, dedupeWindowSeconds: 300, priority: 'normal',
+    instruction: 'Summarize Codex task completion, failure, or approval request concisely and call notify_user so the user sees the outcome or can approve.' },
+  { id: 'ha.default', source: 'ha', eventMatch: '*', mode: 'observe',
+    cooldownSeconds: 1800, dedupeWindowSeconds: 120, priority: 'normal',
+    instruction: 'Observe Home Assistant events until the user or assistant promotes specific rules to auto.' },
+];
+
+function ruleView(row: RuleRow) {
+  return {
+    id: externalId(row.id), source: row.source, eventMatch: row.event_match, mode: row.mode,
+    cooldownSeconds: row.cooldown_seconds, dedupeWindowSeconds: row.dedupe_window_seconds,
+    priority: row.priority, respectQuietHours: Boolean(row.respect_quiet_hours), instruction: row.instruction,
+    ...(row.last_fired_at_ms !== null && { lastFiredAt: iso(row.last_fired_at_ms) }),
+    createdAt: iso(row.created_at_ms), updatedAt: iso(row.updated_at_ms),
+  };
+}
+
+type EventInput = {
+  principal: string; source: TriggerSource; kind: string; dedupeKey?: string;
+  priority?: Urgency; summary?: string; timestamp?: number; payload?: Record<string, unknown>;
+};
+type EventRow = {
+  id: string; rule_id: string | null; source: TriggerSource; kind: string; dedupe_key: string | null;
+  decision: TriggerDecision; summary: string | null; payload_json: string | null; created_at_ms: number;
+};
+export type TriggerJob = {
+  event: EventInput; eventId: string; ruleId?: string; instruction?: string; schedulePrompt?: string; timezone?: string;
+  priority: Urgency; respectQuietHours: boolean;
+};
+type Admission = { response: TriggerResponse; job?: TriggerJob };
+
+type PolicyRow = {
+  quiet_start: string; quiet_end: string; timezone: string; allow_critical_in_quiet: number;
+  max_notifications_per_hour: number; default_speak: number; updated_at_ms: number;
+};
+export type AttentionPolicy = {
+  quietStart: string; quietEnd: string; timezone: string; allowCriticalInQuiet: boolean;
+  maxNotificationsPerHour: number; defaultSpeak: boolean; updatedAt?: string;
+};
+const defaultPolicy: AttentionPolicy = {
+  quietStart: '23:00', quietEnd: '08:00', timezone: defaultTimezone,
+  allowCriticalInQuiet: true, maxNotificationsPerHour: 6, defaultSpeak: true,
+};
+
+export function quietHoursActive(policy: AttentionPolicy, time: number) {
+  const { quietStart, quietEnd, timezone } = policy;
+  if (quietStart === quietEnd) return false;
+  const { hour, minute } = localTimeParts(localTimeFormatter(timezone), time);
+  const local = String(hour).padStart(2, '0') + ':' + String(minute).padStart(2, '0');
+  return quietStart < quietEnd ? local >= quietStart && local < quietEnd : local >= quietStart || local < quietEnd;
+}
+
+function mustBeQuiet(urgency: Urgency, policy: AttentionPolicy, time: number) {
+  return (urgency !== 'critical' || !policy.allowCriticalInQuiet) && quietHoursActive(policy, time);
+}
+
+export type NotificationInput = {
+  urgency: Urgency; title?: string; text: string; speakText?: string; sceneXml?: string;
+  ttlSeconds?: number; channels?: string[];
+};
+type OutboxRow = {
+  seq: number; id: string; principal: string; urgency: Urgency; title: string | null; text: string;
+  speech_text: string | null; audio_mime: string | null; audio_data: string | null;
+  scene_xml: string | null; ttl_seconds: number | null; channels_json: string;
+  quiet_downgraded: number; created_at_ms: number;
+};
+
+function outboxView(row: OutboxRow): ProactiveEvent {
+  return {
+    seq: row.seq, id: row.id, principalId: row.principal, urgency: row.urgency,
+    ...(row.title !== null && { title: row.title }), text: row.text,
+    ...(row.speech_text !== null && { speechText: row.speech_text }),
+    ...(row.audio_mime !== null && row.audio_data !== null && { audio: { mime: row.audio_mime, data: row.audio_data } }),
+    ...(row.scene_xml !== null && { scene: { xml: row.scene_xml, ...(row.ttl_seconds !== null && { ttlSeconds: row.ttl_seconds }) } }),
+    channels: JSON.parse(row.channels_json), quietDowngraded: Boolean(row.quiet_downgraded), createdAt: iso(row.created_at_ms),
+  };
+}
+
+function validatedTimezone(timezone: string) {
+  try { localTimeFormatter(timezone); }
+  catch { throw new AutomationInputError('Expected an IANA timezone.'); }
+  return timezone;
+}
+
+function cronTime(expression: string, timezone: string, after: number) {
+  try { return nextCronOccurrence(expression, timezone, after); }
+  catch (error) {
+    if (error instanceof RangeError) throw new AutomationInputError(error.message);
+    throw error;
+  }
+}
+
+function scheduleTime(input: ScheduleInput, old: ScheduleRow | undefined, now: number, timezone: string,
+  cronExpr: string | null, intervalSeconds: number | null) {
+  const { kind, runAt, delaySeconds } = input;
+  check(runAt === undefined || delaySeconds === undefined, 'Provide either runAt or delaySeconds.');
+  check(kind !== 'cron' || (runAt === undefined && delaySeconds === undefined), 'Cron schedules use cronExpr instead of runAt or delaySeconds.');
+  if (runAt !== undefined) {
+    check(isoTime.safeParse(runAt).success, 'runAt must be an ISO timestamp with an offset.');
+    return Date.parse(runAt);
+  }
+  if (delaySeconds !== undefined) {
+    check(Number.isSafeInteger(delaySeconds) && delaySeconds >= 10, 'delaySeconds must be at least 10.');
+    return now + delaySeconds * 1000;
+  }
+  if (old && old.kind === kind && (kind !== 'cron' || old.cron_expr === cronExpr && old.timezone === timezone)
+    && (kind !== 'interval' || old.interval_seconds === intervalSeconds)) return old.run_at_ms;
+  if (kind === 'cron' && cronExpr !== null) return cronTime(cronExpr, timezone, now);
+  if (kind === 'interval' && intervalSeconds !== null) return now + intervalSeconds * 1000;
+  throw new AutomationInputError('A one-shot schedule requires runAt or delaySeconds.');
+}
+
+function ruleSpecificity(match: string, kind: string) {
+  if (match === '*') return 0;
+  if (match.endsWith('.*')) {
+    const prefix = match.slice(0, -1);
+    return kind.startsWith(prefix) ? prefix.length : -1;
+  }
+  return match === kind ? Infinity : -1;
+}
+
+async function synthesizeSpeech(synthesize: NonNullable<AudioProxy['synthesize']>, text: string, parent: AbortSignal) {
+  const signal = AbortSignal.any([parent, AbortSignal.timeout(12_000)]);
+  let expire!: (value: undefined) => void;
+  const expired = new Promise<undefined>(resolve => { expire = resolve; });
+  const listener = addAbortListener(signal, () => expire(undefined));
+  try {
+    const audio = await Promise.race([synthesize(text, signal), expired]);
+    return audio && { mime: audio.mime, data: audio.data.toString('base64') };
+  } catch {
+    return undefined;
+  } finally {
+    listener[Symbol.dispose]();
+  }
+}
+
+export class AutomationStore {
+  private readonly db: DatabaseSync;
+  private readonly shutdown = new AbortController();
+  private readonly outboxListeners = new Set<(event: ProactiveEvent) => void>();
+  private synthesize?: AudioProxy['synthesize'];
+
+  constructor(directory?: string, readonly now: () => number = Date.now) {
+    const path = directory ? join(directory, 'automation.sqlite3') : ':memory:';
+    if (directory) initializeFile(path);
+    this.db = new DatabaseSync(path);
+    try {
+      this.db.exec(`
+        PRAGMA busy_timeout = 3000;
+        CREATE TABLE IF NOT EXISTS schedules (
+          id TEXT PRIMARY KEY, principal TEXT NOT NULL, name TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK(kind IN ('once','interval','cron')), run_at_ms INTEGER NOT NULL,
+          cron_expr TEXT, interval_seconds INTEGER CHECK(interval_seconds >= 60),
+          timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai', prompt TEXT NOT NULL CHECK(length(prompt) <= 1000),
+          priority TEXT NOT NULL CHECK(priority IN ('low','normal','critical')), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+          last_fired_at_ms INTEGER, fire_count INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS schedule_principal ON schedules(principal);
+        CREATE INDEX IF NOT EXISTS schedule_due ON schedules(run_at_ms) WHERE enabled = 1;
+        CREATE TABLE IF NOT EXISTS trigger_rules (
+          id TEXT PRIMARY KEY, principal TEXT NOT NULL,
+          source TEXT NOT NULL CHECK(source IN ('ha','codex','windmill','schedule','custom')), event_match TEXT NOT NULL,
+          mode TEXT NOT NULL CHECK(mode IN ('off','observe','auto')),
+          cooldown_seconds INTEGER NOT NULL DEFAULT 300 CHECK(cooldown_seconds BETWEEN 5 AND 86400),
+          dedupe_window_seconds INTEGER NOT NULL DEFAULT 60 CHECK(dedupe_window_seconds BETWEEN 0 AND 86400),
+          priority TEXT NOT NULL CHECK(priority IN ('low','normal','critical')),
+          respect_quiet_hours INTEGER NOT NULL DEFAULT 1 CHECK(respect_quiet_hours IN (0,1)),
+          instruction TEXT NOT NULL CHECK(length(instruction) <= 1000), last_fired_at_ms INTEGER,
+          created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS rule_principal_source ON trigger_rules(principal, source);
+        CREATE TABLE IF NOT EXISTS trigger_events (
+          id TEXT PRIMARY KEY, principal TEXT NOT NULL, rule_id TEXT, source TEXT NOT NULL, kind TEXT NOT NULL,
+          dedupe_key TEXT, decision TEXT NOT NULL CHECK(decision IN ('ignored_off','observed','deduped','cooldown','queued_auto','unmatched')),
+          summary TEXT, payload_json TEXT, created_at_ms INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS event_principal ON trigger_events(principal);
+        CREATE INDEX IF NOT EXISTS event_dedupe ON trigger_events(principal, rule_id, dedupe_key, created_at_ms);
+        CREATE TABLE IF NOT EXISTS attention_policy (
+          principal TEXT PRIMARY KEY, quiet_start TEXT NOT NULL DEFAULT '23:00', quiet_end TEXT NOT NULL DEFAULT '08:00',
+          timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai', allow_critical_in_quiet INTEGER NOT NULL DEFAULT 1 CHECK(allow_critical_in_quiet IN (0,1)),
+          max_notifications_per_hour INTEGER NOT NULL DEFAULT 6 CHECK(max_notifications_per_hour BETWEEN 1 AND 30),
+          default_speak INTEGER NOT NULL DEFAULT 1 CHECK(default_speak IN (0,1)), updated_at_ms INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS outbox_events (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, principal TEXT NOT NULL,
+          urgency TEXT NOT NULL CHECK(urgency IN ('low','normal','critical')), title TEXT, text TEXT NOT NULL,
+          speech_text TEXT, audio_mime TEXT, audio_data TEXT, scene_xml TEXT, ttl_seconds INTEGER,
+          channels_json TEXT NOT NULL, quiet_downgraded INTEGER NOT NULL CHECK(quiet_downgraded IN (0,1)), created_at_ms INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS outbox_principal ON outbox_events(principal, seq);
+        CREATE TABLE IF NOT EXISTS automation_principals (principal TEXT PRIMARY KEY) STRICT;
+        CREATE TABLE IF NOT EXISTS notification_budget (
+          principal TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS budget_principal_time ON notification_budget(principal, created_at_ms);
+      `);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  get signal() { return this.shutdown.signal; }
+
+  setSynthesizer(synthesize: AudioProxy['synthesize']) {
+    this.synthesize = synthesize;
+  }
+
+  onOutbox(listener: (event: ProactiveEvent) => void) {
+    this.outboxListeners.add(listener);
+    return () => { this.outboxListeners.delete(listener); };
+  }
+
+  close() {
+    if (this.signal.aborted) return;
+    this.shutdown.abort();
+    this.outboxListeners.clear();
+    this.db.close();
+  }
+
+  private transaction<T>(operation: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = operation();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  upsertSchedule(principal: string, input: ScheduleInput) {
+    return this.transaction(() => {
+      const now = this.now();
+      const id = scopedId(principal, input.id ?? uuid());
+      check(input.id === undefined || idPattern.test(input.id), 'Invalid schedule ID.');
+      check(input.name.trim().length > 0 && input.name.length <= 160, 'Schedule name must contain 1 to 160 characters.');
+      check(input.prompt.trim().length > 0 && input.prompt.length <= 1000, 'Schedule prompt must contain 1 to 1000 characters.');
+      const old = this.db.prepare('SELECT * FROM schedules WHERE id = ?').get(id) as ScheduleRow | undefined;
+      check(old || !this.db.prepare('SELECT 1 FROM schedules WHERE principal = ? LIMIT 1 OFFSET 127').get(principal),
+        'Schedule limit reached (128).');
+      const timezone = validatedTimezone(input.timezone ?? old?.timezone ?? defaultTimezone);
+      const cronExpr = input.kind === 'cron' ? input.cronExpr ?? old?.cron_expr ?? null : null;
+      const intervalSeconds = input.kind === 'interval' ? input.intervalSeconds ?? old?.interval_seconds ?? null : null;
+      check(input.kind !== 'cron' || cronExpr && cronExpr.length <= 256, 'A cron schedule requires cronExpr.');
+      check(input.kind !== 'interval' || intervalSeconds !== null && Number.isSafeInteger(intervalSeconds) && intervalSeconds >= 60,
+        'An interval schedule requires intervalSeconds of at least 60.');
+      const runAt = scheduleTime(input, old, now, timezone, cronExpr, intervalSeconds);
+      check(Number.isSafeInteger(runAt) && Math.abs(runAt) <= 8.64e15 &&
+        (intervalSeconds === null || intervalSeconds * 1000 <= 8.64e15 - Math.max(now, runAt)), 'Schedule time is out of range.');
+      const row = this.db.prepare(`
+        INSERT INTO schedules (id, principal, name, kind, run_at_ms, cron_expr, interval_seconds, timezone, prompt, priority,
+          enabled, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, run_at_ms=excluded.run_at_ms, cron_expr=excluded.cron_expr,
+          interval_seconds=excluded.interval_seconds, timezone=excluded.timezone, prompt=excluded.prompt,
+          priority=excluded.priority, enabled=excluded.enabled, updated_at_ms=excluded.updated_at_ms RETURNING *
+      `).get(id, principal, input.name, input.kind, runAt, cronExpr, intervalSeconds, timezone, input.prompt,
+        input.priority ?? old?.priority ?? 'normal', Number(input.enabled ?? (old ? Boolean(old.enabled) : true)), now, now) as ScheduleRow;
+      return scheduleView(row);
+    });
+  }
+
+  listSchedules(principal: string, includeDisabled = false) {
+    const rows = this.db.prepare('SELECT * FROM schedules WHERE principal = ? AND (enabled = 1 OR ?) ORDER BY run_at_ms, id')
+      .all(principal, Number(includeDisabled)) as ScheduleRow[];
+    return rows.map(scheduleView);
+  }
+
+  deleteSchedule(principal: string, id: string) {
+    return { deleted: this.db.prepare('DELETE FROM schedules WHERE id = ?').run(scopedId(principal, id)).changes === 1 };
+  }
+
+  dueScheduleIds(now: number) {
+    return this.db.prepare('SELECT id, principal FROM schedules WHERE enabled = 1 AND run_at_ms <= ? ORDER BY run_at_ms, id')
+      .all(now) as Array<{ id: string; principal: string }>;
+  }
+
+  claimSchedule(id: string, now: number): Admission | undefined {
+    return this.transaction(() => {
+      const schedule = this.db.prepare('SELECT * FROM schedules WHERE id = ? AND enabled = 1 AND run_at_ms <= ?')
+        .get(id, now) as ScheduleRow | undefined;
+      if (!schedule) return;
+      let next = schedule.run_at_ms;
+      if (schedule.kind === 'interval') {
+        const period = schedule.interval_seconds! * 1000;
+        next += (Math.floor((now - next) / period) + 1) * period;
+      }
+      if (schedule.kind === 'cron') next = cronTime(schedule.cron_expr!, schedule.timezone, now);
+      this.db.prepare('UPDATE schedules SET enabled=?, run_at_ms=?, last_fired_at_ms=?, fire_count=fire_count+1, updated_at_ms=? WHERE id=?')
+        .run(Number(schedule.kind !== 'once'), next, now, now, id);
+      return this.recordAdmission({
+        principal: schedule.principal, source: 'schedule', kind: 'schedule.fired', priority: schedule.priority,
+        summary: schedule.name, payload: { scheduleId: externalId(id), name: schedule.name, runAt: iso(schedule.run_at_ms) },
+      }, now, schedule.prompt, schedule.timezone);
+    });
+  }
+
+  private seed(principal: string, now: number) {
+    const created = this.db.prepare('INSERT OR IGNORE INTO automation_principals VALUES (?)').run(principal);
+    if (created.changes === 1 && !this.db.prepare('SELECT 1 FROM trigger_rules WHERE principal = ? LIMIT 1').get(principal)) {
+      for (const rule of bootstrapRules) this.saveRule(principal, rule, now);
+    }
+  }
+
+  private saveRule(principal: string, input: TriggerRuleInput, now: number) {
+    const id = scopedId(principal, input.id);
+    const old = this.db.prepare('SELECT * FROM trigger_rules WHERE id = ?').get(id) as RuleRow | undefined;
+    check(old || !this.db.prepare('SELECT 1 FROM trigger_rules WHERE principal = ? LIMIT 1 OFFSET 63').get(principal),
+      'Trigger rule limit reached (64).');
+    const cooldown = input.cooldownSeconds ?? old?.cooldown_seconds ?? 300;
+    const dedupe = input.dedupeWindowSeconds ?? old?.dedupe_window_seconds ?? 60;
+    check(Number.isInteger(cooldown) && cooldown >= 5 && cooldown <= 86400, 'Cooldown must be 5 to 86400 seconds.');
+    check(Number.isInteger(dedupe) && dedupe >= 0 && dedupe <= 86400, 'Dedupe window must be 0 to 86400 seconds.');
+    const row = this.db.prepare(`
+      INSERT INTO trigger_rules (id, principal, source, event_match, mode, cooldown_seconds, dedupe_window_seconds,
+        priority, respect_quiet_hours, instruction, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET source=excluded.source, event_match=excluded.event_match, mode=excluded.mode,
+        cooldown_seconds=excluded.cooldown_seconds, dedupe_window_seconds=excluded.dedupe_window_seconds, priority=excluded.priority,
+        respect_quiet_hours=excluded.respect_quiet_hours, instruction=excluded.instruction, updated_at_ms=excluded.updated_at_ms
+      RETURNING *
+    `).get(id, principal, input.source, input.eventMatch, input.mode, cooldown, dedupe, input.priority ?? old?.priority ?? 'normal',
+      Number(input.respectQuietHours ?? (old ? Boolean(old.respect_quiet_hours) : true)),
+      input.instruction ?? old?.instruction ?? '', now, now) as RuleRow;
+    return ruleView(row);
+  }
+
+  upsertRule(principal: string, input: TriggerRuleInput) {
+    check(idPattern.test(input.id), 'Invalid trigger rule ID.');
+    const eventMatch = input.eventMatch.trim();
+    check(eventMatch.length <= 256 && /^(?:\*|[^*]+(?:\.\*)?)$/.test(eventMatch),
+      'eventMatch must be an exact match, a prefix such as ticket.*, or *.');
+    check(input.instruction === undefined || input.instruction.length <= 1000, 'Rule instruction must be at most 1000 characters.');
+    return this.transaction(() => {
+      const now = this.now();
+      this.seed(principal, now);
+      return this.saveRule(principal, { ...input, eventMatch }, now);
+    });
+  }
+
+  listRules(principal: string) {
+    return this.transaction(() => {
+      this.seed(principal, this.now());
+      return (this.db.prepare('SELECT * FROM trigger_rules WHERE principal = ? ORDER BY id').all(principal) as RuleRow[]).map(ruleView);
+    });
+  }
+
+  deleteRule(principal: string, id: string) {
+    return this.transaction(() => {
+      this.seed(principal, this.now());
+      return { deleted: this.db.prepare('DELETE FROM trigger_rules WHERE id = ?').run(scopedId(principal, id)).changes === 1 };
+    });
+  }
+
+  admit(event: EventInput) {
+    check(principalPattern.test(event.principal), 'Invalid principal.');
+    return this.transaction(() => this.recordAdmission(event, this.now()));
+  }
+
+  private recordAdmission(event: EventInput, now: number, schedulePrompt?: string, timezone?: string): Admission {
+    this.seed(event.principal, now);
+    const rules = this.db.prepare('SELECT * FROM trigger_rules WHERE principal = ? AND source = ? ORDER BY id')
+      .all(event.principal, event.source) as RuleRow[];
+    let rule: RuleRow | undefined;
+    let best = -1;
+    for (const candidate of rules) {
+      const specificity = ruleSpecificity(candidate.event_match, event.kind);
+      if (specificity <= best) continue;
+      best = specificity;
+      rule = candidate;
+    }
+
+    let decision: TriggerDecision;
+    if (!rule) decision = schedulePrompt === undefined ? 'unmatched' : 'queued_auto';
+    else if (rule.mode === 'off') decision = 'ignored_off';
+    else if (event.dedupeKey !== undefined && rule.dedupe_window_seconds > 0 && this.db.prepare(`
+      SELECT 1 FROM trigger_events WHERE principal = ? AND rule_id = ? AND source = ? AND dedupe_key = ?
+        AND decision IN ('observed', 'cooldown', 'queued_auto') AND created_at_ms > ? LIMIT 1
+    `).get(event.principal, rule.id, event.source, event.dedupeKey, now - rule.dedupe_window_seconds * 1000)) decision = 'deduped';
+    else if (rule.last_fired_at_ms !== null && now - rule.last_fired_at_ms < rule.cooldown_seconds * 1000) decision = 'cooldown';
+    else {
+      decision = rule.mode === 'observe' ? 'observed' : 'queued_auto';
+      this.db.prepare('UPDATE trigger_rules SET last_fired_at_ms = ? WHERE id = ?').run(now, rule.id);
+    }
+
+    const eventId = uuid();
+    this.db.prepare('INSERT INTO trigger_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(eventId, event.principal, rule?.id ?? null, event.source, event.kind, event.dedupeKey ?? null, decision,
+        event.summary ?? null, event.payload === undefined ? null : JSON.stringify(event.payload), now);
+    this.db.prepare(`
+      DELETE FROM trigger_events WHERE principal = ? AND rowid <= (
+        SELECT rowid FROM trigger_events WHERE principal = ? ORDER BY rowid DESC LIMIT 1 OFFSET 500
+      )
+    `).run(event.principal, event.principal);
+    const ruleId = rule && externalId(rule.id);
+    const accepted = decision === 'queued_auto';
+    return {
+      response: { accepted, decision, ruleId, eventId },
+      ...(accepted && { job: { event, eventId, ruleId, schedulePrompt, timezone, instruction: rule?.instruction,
+        priority: event.priority ?? rule?.priority ?? 'normal', respectQuietHours: !rule || Boolean(rule.respect_quiet_hours) } }),
+    };
+  }
+
+  listHistory(principal: string, options: { source?: TriggerSource; decision?: TriggerDecision; limit?: number } = {}) {
+    const { source, decision, limit = 20 } = options;
+    const rows = this.db.prepare(`
+      SELECT * FROM trigger_events WHERE principal = ? AND (? IS NULL OR source = ?) AND (? IS NULL OR decision = ?)
+      ORDER BY rowid DESC LIMIT ?
+    `).all(principal, source ?? null, source ?? null, decision ?? null, decision ?? null, Math.max(1, Math.min(50, limit))) as EventRow[];
+    return rows.map(row => ({
+      id: row.id, ruleId: row.rule_id === null ? undefined : externalId(row.rule_id), source: row.source, kind: row.kind,
+      dedupeKey: row.dedupe_key ?? undefined, decision: row.decision, summary: row.summary ?? undefined,
+      payload: row.payload_json === null ? undefined : JSON.parse(row.payload_json), createdAt: iso(row.created_at_ms),
+    }));
+  }
+
+  getPolicy(principal: string): AttentionPolicy {
+    const row = this.db.prepare('SELECT * FROM attention_policy WHERE principal = ?').get(principal) as PolicyRow | undefined;
+    if (!row) return { ...defaultPolicy };
+    return { quietStart: row.quiet_start, quietEnd: row.quiet_end, timezone: row.timezone,
+      allowCriticalInQuiet: Boolean(row.allow_critical_in_quiet), maxNotificationsPerHour: row.max_notifications_per_hour,
+      defaultSpeak: Boolean(row.default_speak), updatedAt: iso(row.updated_at_ms) };
+  }
+
+  setPolicy(principal: string, input: Partial<Omit<AttentionPolicy, 'updatedAt'>> & { reset?: boolean }) {
+    return this.transaction(() => {
+      const { reset, ...changes } = input;
+      if (reset) {
+        check(Object.keys(changes).length === 0, 'Use reset without other policy fields.');
+        this.db.prepare('DELETE FROM attention_policy WHERE principal = ?').run(principal);
+        return this.getPolicy(principal);
+      }
+      const policy = { ...this.getPolicy(principal), ...changes };
+      check(clockPattern.test(policy.quietStart) && clockPattern.test(policy.quietEnd), 'Quiet hours must be HH:MM.');
+      validatedTimezone(policy.timezone);
+      check(Number.isSafeInteger(policy.maxNotificationsPerHour), 'Notification budget must be an integer.');
+      policy.maxNotificationsPerHour = Math.max(1, Math.min(30, policy.maxNotificationsPerHour));
+      const now = this.now();
+      this.db.prepare(`
+        INSERT INTO attention_policy VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(principal) DO UPDATE SET quiet_start=excluded.quiet_start, quiet_end=excluded.quiet_end, timezone=excluded.timezone,
+          allow_critical_in_quiet=excluded.allow_critical_in_quiet, max_notifications_per_hour=excluded.max_notifications_per_hour,
+          default_speak=excluded.default_speak, updated_at_ms=excluded.updated_at_ms
+      `).run(principal, policy.quietStart, policy.quietEnd, policy.timezone, Number(policy.allowCriticalInQuiet),
+        policy.maxNotificationsPerHour, Number(policy.defaultSpeak), now);
+      return { ...policy, updatedAt: iso(now) };
+    });
+  }
+
+  private checkBudget(principal: string, urgency: Urgency, policy: AttentionPolicy, now: number) {
+    if (urgency === 'critical') return;
+    const used = this.db.prepare('SELECT count(*) AS count FROM notification_budget WHERE principal = ? AND created_at_ms > ?')
+      .get(principal, now - hourMs) as { count: number };
+    check(used.count < policy.maxNotificationsPerHour, 'Notification budget exceeded; wait or skip.');
+  }
+
+  async notify(principal: string, input: NotificationInput, parent: AbortSignal) {
+    const signal = AbortSignal.any([parent, this.signal]);
+    signal.throwIfAborted();
+    const { urgency, title, text, sceneXml, ttlSeconds } = input;
+    const now = this.now();
+    const policy = this.getPolicy(principal);
+    this.checkBudget(principal, urgency, policy, now);
+    const startedQuiet = mustBeQuiet(urgency, policy, now);
+    const requestedSpeech = input.speakText ?? (policy.defaultSpeak ? [...text].slice(0, 500).join('') : '');
+    const speechText = startedQuiet ? null : requestedSpeech || null;
+    const audio = speechText && this.synthesize ? await synthesizeSpeech(this.synthesize, speechText, signal) : undefined;
+    signal.throwIfAborted();
+    const event = this.transaction(() => {
+      const now = this.now();
+      const policy = this.getPolicy(principal);
+      this.checkBudget(principal, urgency, policy, now);
+      const quiet = startedQuiet || mustBeQuiet(urgency, policy, now);
+      const speech = !quiet && (input.speakText !== undefined || policy.defaultSpeak) ? speechText : null;
+      const row = this.db.prepare(`
+        INSERT INTO outbox_events (id, principal, urgency, title, text, speech_text, audio_mime, audio_data, scene_xml,
+          ttl_seconds, channels_json, quiet_downgraded, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
+      `).get(uuid(), principal, urgency, title ?? null, text, speech, speech && audio ? audio.mime : null,
+        speech && audio ? audio.data : null, sceneXml ?? null, ttlSeconds ?? null,
+        JSON.stringify(input.channels ?? ['surface']), Number(quiet), now) as OutboxRow;
+      if (urgency !== 'critical') {
+        this.db.prepare('DELETE FROM notification_budget WHERE principal = ? AND created_at_ms <= ?').run(principal, now - hourMs);
+        this.db.prepare('INSERT INTO notification_budget VALUES (?, ?)').run(principal, now);
+      }
+      this.db.prepare(`
+        DELETE FROM outbox_events WHERE principal = ? AND seq <= (
+          SELECT seq FROM outbox_events WHERE principal = ? ORDER BY seq DESC LIMIT 1 OFFSET 200
+        )
+      `).run(principal, principal);
+      return outboxView(row);
+    });
+    for (const listener of this.outboxListeners) {
+      try { listener(event); } catch { /* Subscribers cannot undo committed delivery. */ }
+    }
+    return { seq: event.seq, id: event.id, quietDowngraded: event.quietDowngraded, audio: event.audio !== undefined };
+  }
+
+  latestOutboxSeq(principal: string) {
+    const row = this.db.prepare('SELECT max(seq) AS seq FROM outbox_events WHERE principal = ?').get(principal) as { seq: number | null };
+    return row.seq ?? 0;
+  }
+
+  nextOutboxEvent(principal: string, after: number) {
+    const row = this.db.prepare('SELECT * FROM outbox_events WHERE principal = ? AND seq > ? ORDER BY seq LIMIT 1')
+      .get(principal, after) as OutboxRow | undefined;
+    return row && outboxView(row);
+  }
+
+  forDelivery(event: ProactiveEvent) {
+    // A reconnect or slow subscriber can reach a previously spoken event after quiet hours begin.
+    if ((event.speechText === undefined && event.audio === undefined) ||
+      !mustBeQuiet(event.urgency, this.getPolicy(event.principalId), this.now())) return event;
+    const { speechText: _speech, audio: _audio, ...visual } = event;
+    return { ...visual, quietDowngraded: true };
+  }
+}

@@ -1,0 +1,68 @@
+services:
+  personal-agent:
+    environment:
+      HOMEVIEW_SANDBOX_URL: ${HOMEVIEW_SANDBOX_URL:-http://agent-sandbox:4183}
+    networks: [default, sandbox-ipc]
+
+  agent-sandbox:
+    image: ${HOMEVIEW_SANDBOX_IMAGE:?Set the tested sandbox image}
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    user: "10003:10003"
+    networks: [sandbox-ipc]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp:size=64m]
+    volumes:
+      - type: bind
+        source: /var/lib/personal-agent/workspace
+        target: /workspace
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /etc/personal-agent-sandbox
+        target: /run/sandbox-secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      HOME: /workspace
+      TMPDIR: /tmp
+      HTTP_PROXY: http://egress-proxy:3128
+      HTTPS_PROXY: http://egress-proxy:3128
+    cpus: 1.0
+    mem_limit: 512m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4183/healthz').then(r=>{if(!r.ok)process.exitCode=1}).catch(()=>{process.exitCode=1})"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  egress-proxy:
+    image: ${HOMEVIEW_EGRESS_PROXY_IMAGE:?Set the tested egress proxy image}
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    user: "10004:10004"
+    networks: [sandbox-ipc, default]
+    environment:
+      EGRESS_PROXY_ALLOW_FAKE_IP: ${EGRESS_PROXY_ALLOW_FAKE_IP:-1}
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp]
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3128/healthz').then(r=>{if(!r.ok)process.exitCode=1}).catch(()=>{process.exitCode=1})"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+networks:
+  sandbox-ipc:
+    internal: true

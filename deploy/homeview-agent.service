@@ -1,0 +1,25 @@
+[Unit]
+Description=HomeView local fixture Agent
+After=local-fs.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+WorkingDirectory=/opt/homeview-agent/current
+ExecStart=/opt/homeview/current/node /opt/homeview-agent/current/fixture-agent.mjs
+Environment=HOMEVIEW_AGENT_PORT=4180
+LoadCredential=homeview-agent-token:/etc/homeview/agent-token
+ExecStartPost=/bin/sh -c 'until /usr/bin/curl --max-time 1 --fail --silent --output /dev/null http://127.0.0.1:4180/healthz; do /bin/sleep 0.25; done'
+TimeoutStartSec=8s
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077

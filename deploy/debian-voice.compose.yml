@@ -1,0 +1,9 @@
+services:
+  personal-agent:
+    environment:
+      HOMEVIEW_VOICE_GATEWAY_URL: http://voice-gateway:4181
+    networks: [default, voice]
+networks:
+  voice:
+    external: true
+    name: ${HOMEVIEW_VOICE_NETWORK:-homeview-voice-backend}
