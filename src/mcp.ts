@@ -2,11 +2,15 @@ import { createMcpExtension } from '@earendil-works/pi-coding-agent';
 import type { ExtensionFactory, LoadedMcpConfig, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { credential } from './credentials.js';
 
-const servers = [
+const servers: readonly {
+  name: string; url: string; token: string; file: string; timeoutEnv?: string; defaultTimeout?: number;
+}[] = [
   { name: 'ha', url: 'HOMEVIEW_MCP_HA_URL', token: 'HOMEVIEW_MCP_HA_TOKEN', file: 'homeview-mcp-ha-token' },
   { name: 'windmill', url: 'HOMEVIEW_MCP_WINDMILL_URL', token: 'HOMEVIEW_MCP_WINDMILL_TOKEN', file: 'homeview-mcp-windmill-token' },
   { name: 'codex', url: 'HOMEVIEW_MCP_CODEX_URL', token: 'HOMEVIEW_MCP_CODEX_TOKEN', file: 'homeview-mcp-codex-token' },
-] as const;
+  { name: 'colab', url: 'HOMEVIEW_MCP_COLAB_URL', token: 'HOMEVIEW_MCP_COLAB_TOKEN', file: 'homeview-mcp-colab-token',
+    timeoutEnv: 'HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS', defaultTimeout: 120 },
+];
 
 const startupWaitMs = 4000;
 
@@ -21,11 +25,16 @@ export async function loadMcpConfigFromEnv(env: NodeJS.ProcessEnv): Promise<{ co
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /[?#]/.test(url.href)) {
       throw new Error('Invalid ' + server.url);
     }
+    const timeoutValue = server.timeoutEnv === undefined ? undefined : env[server.timeoutEnv];
+    const timeout = timeoutValue === undefined ? server.defaultTimeout ?? 10 : Number(timeoutValue);
+    if (timeoutValue !== undefined && (!/^\d+$/.test(timeoutValue) || timeout < 5 || timeout > 300)) {
+      throw new Error('Invalid ' + server.timeoutEnv + ', expected integer seconds from 5 to 300');
+    }
     const token = await credential(env, server.token, server.file);
     if (!token) continue;
     // Pi expands dollar references in configured headers. Double them to pass a literal bearer value.
     config.servers.push({ name: server.name, scope: 'extension', source: server.url,
-      config: { type: 'http', url: url.href, exposure, timeout: 10,
+      config: { type: 'http', url: url.href, exposure, timeout,
         headers: { Authorization: 'Bearer ' + token.replaceAll('$', () => '$$') } } });
   }
   return { config, exposure };

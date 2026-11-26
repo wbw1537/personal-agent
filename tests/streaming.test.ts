@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { audioFromEnv } from '../src/audio.js';
 import type { Runner } from '../src/contract.js';
-import { agentServer } from '../src/http.js';
+import { agentServer, parseSseTurnTimeoutMs } from '../src/http.js';
 import { piRunner } from '../src/pi.js';
 import { OrderedSpeechPipeline, SentenceSplitter } from '../src/speech-pipeline.js';
 import type { SpeechChunk, SpeechSynthesizer } from '../src/speech-pipeline.js';
@@ -303,6 +303,36 @@ test('SSE validates before headers and sends a redacted event for a runner failu
   assert.equal(response.status, 200);
   assert.deepEqual(await collect(response), [
     { name: 'error', data: { category: 'model_error', message: 'Agent model unavailable' } },
+  ]);
+});
+
+test('HOMEVIEW_SSE_TURN_TIMEOUT_MS accepts integer milliseconds within its range', () => {
+  assert.equal(parseSseTurnTimeoutMs(), 90_000);
+  for (const value of [10_000, 180_000, 300_000]) assert.equal(parseSseTurnTimeoutMs(String(value)), value);
+  for (const value of ['', '9999', '300001', '-10000', '10000.5', '1e5', '0x10000', 'invalid']) {
+    assert.throws(() => parseSseTurnTimeoutMs(value),
+      /Invalid HOMEVIEW_SSE_TURN_TIMEOUT_MS, expected integer milliseconds from 10000 to 300000/);
+  }
+});
+
+test('a custom SSE turn deadline aborts the runner and emits a timeout error', { timeout: 8000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sseTurnTimeoutMs = parseSseTurnTimeoutMs('180000');
+  const started = Promise.withResolvers<AbortSignal>();
+  const run: Runner = async (_turn, signal) => {
+    started.resolve(signal);
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    return { version: 1, text: 'After deadline' };
+  };
+  const origin = await listen(t, agentServer(run, token, undefined, { sseTurnTimeoutMs }));
+  const response = await postTurn(origin);
+  const signal = await started.promise;
+  t.mock.timers.tick(sseTurnTimeoutMs - 1);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(await collect(response), [
+    { name: 'error', data: { category: 'timeout', message: 'Agent model unavailable' } },
   ]);
 });
 

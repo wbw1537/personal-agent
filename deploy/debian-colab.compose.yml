@@ -1,0 +1,11 @@
+services:
+  personal-agent:
+    environment:
+      HOMEVIEW_MCP_COLAB_URL: http://colab-mcp-proxy:4184/mcp
+      HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS: ${HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS:-120}
+      HOMEVIEW_SSE_TURN_TIMEOUT_MS: ${HOMEVIEW_SSE_TURN_TIMEOUT_MS:-180000}
+    networks: [default, colab]
+networks:
+  colab:
+    external: true
+    name: ${HOMEVIEW_COLAB_NETWORK:-homeview-colab-backend}

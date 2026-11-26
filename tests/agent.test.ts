@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -182,6 +183,68 @@ test('native MCP discovers HA, Windmill and Codex, executes allowed tools, and k
     mcp__codex__submit_task: { mandate: '[redacted]' },
   });
   assert.doesNotMatch(JSON.stringify(collector.spans), /fixture-private-mandate|fixture-kitchen|fixture-navidrome/);
+});
+
+test('Colab MCP loads bearer credentials and keeps server-specific timeout defaults', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'homeview-mcp-colab-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await writeFile(join(directory, 'homeview-mcp-colab-token'), 'fixture-file-token\n', { mode: 0o600 });
+  const url = 'http://colab-mcp-proxy:4184/mcp';
+  const env = { CREDENTIALS_DIRECTORY: directory, HOMEVIEW_MCP_COLAB_URL: url,
+    HOMEVIEW_MCP_HA_URL: 'https://ha.fixture.test/mcp', HOMEVIEW_MCP_HA_TOKEN: 'fixture-ha',
+    HOMEVIEW_MCP_WINDMILL_URL: 'https://windmill.fixture.test/mcp', HOMEVIEW_MCP_WINDMILL_TOKEN: 'fixture-windmill',
+    HOMEVIEW_MCP_CODEX_URL: 'https://codex.fixture.test/mcp', HOMEVIEW_MCP_CODEX_TOKEN: 'fixture-codex' };
+  const { config } = await loadMcpConfigFromEnv(env);
+  assert.deepEqual(config.servers.map(server => [server.name, server.config.timeout]),
+    [['ha', 10], ['windmill', 10], ['codex', 10], ['colab', 120]]);
+  assert.deepEqual(config.servers.find(server => server.name === 'colab')?.config, {
+    type: 'http', url, exposure: 'direct', timeout: 120, headers: { Authorization: 'Bearer fixture-file-token' },
+  });
+  for (const seconds of [5, 180, 300]) {
+    const { config: custom } = await loadMcpConfigFromEnv({ ...env, HOMEVIEW_MCP_COLAB_TOKEN: 'fixture-env-token',
+      HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS: String(seconds) });
+    assert.deepEqual(custom.servers.find(server => server.name === 'colab')?.config, {
+      type: 'http', url, exposure: 'direct', timeout: seconds, headers: { Authorization: 'Bearer fixture-env-token' },
+    });
+  }
+});
+
+test('Colab MCP rejects invalid timeouts', async () => {
+  for (const value of ['', '-1', '0', '4', '301', '5.5', '1e2', '0x10', 'invalid']) {
+    await assert.rejects(loadMcpConfigFromEnv({ HOMEVIEW_MCP_COLAB_URL: 'http://colab-mcp-proxy:4184/mcp',
+      HOMEVIEW_MCP_COLAB_TOKEN: 'fixture-env-token', HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS: value }),
+    /Invalid HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS, expected integer seconds from 5 to 300/);
+  }
+});
+
+test('native MCP discovers Colab tools and executes list_runtimes over Streamable HTTP', async t => {
+  let calls = 0;
+  const colab = await mcpFixture(t, 'colab', server => {
+    server.registerTool('list_runtimes', {}, () => {
+      calls++;
+      return mcpText('Colab fixture runtime');
+    });
+    server.registerTool('create_runtime', {}, () => mcpText('New Colab fixture runtime'));
+  });
+  const requests: ModelRequest[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    requests.push(request);
+    if (request.messages.at(-1)?.role === 'user') {
+      return streamReply(res, undefined, [{ name: 'mcp__colab__list_runtimes', args: {} }]);
+    }
+    streamReply(res, 'Found a Colab runtime.');
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...colab.env });
+  t.after(() => run.close?.());
+  const output = await run({ ...turn, request: 'chat', text: 'List Colab runtimes' }, AbortSignal.timeout(8000));
+  assert.equal(output.text, 'Found a Colab runtime.');
+  assert.equal(calls, 1);
+  assert.deepEqual(requests[0]?.tools.map(tool => tool.function.name).sort(),
+    [...staticTools, 'mcp__colab__create_runtime', 'mcp__colab__list_runtimes'].sort());
+  assert.equal(requests[1]?.messages.at(-1)?.role, 'tool');
+  assert.match(plainText(requests[1]!.messages.at(-1)!.content), /Colab fixture runtime/);
 });
 
 test('a hanging MCP server leaves chat and healthy tools available and a late connection leaves all prefixes intact', async t => {
