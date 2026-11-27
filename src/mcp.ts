@@ -10,6 +10,7 @@ const servers: readonly {
   { name: 'codex', url: 'HOMEVIEW_MCP_CODEX_URL', token: 'HOMEVIEW_MCP_CODEX_TOKEN', file: 'homeview-mcp-codex-token' },
   { name: 'colab', url: 'HOMEVIEW_MCP_COLAB_URL', token: 'HOMEVIEW_MCP_COLAB_TOKEN', file: 'homeview-mcp-colab-token',
     timeoutEnv: 'HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS', defaultTimeout: 120 },
+  { name: 'knowledge', url: 'HOMEVIEW_MCP_KNOWLEDGE_URL', token: 'HOMEVIEW_MCP_KNOWLEDGE_TOKEN', file: 'homeview-mcp-knowledge-token' },
 ];
 
 const startupWaitMs = 4000;
@@ -40,9 +41,26 @@ export async function loadMcpConfigFromEnv(env: NodeJS.ProcessEnv): Promise<{ co
   return { config, exposure };
 }
 
+function formatServerInstructions(tools: readonly Omit<ToolDefinition, 'execute'>[]): string | undefined {
+  const byServer = new Map<string, string>();
+  for (const tool of tools) {
+    const ns = (tool as { namespace?: { name?: string; aliases?: string[]; instructions?: string } }).namespace;
+    const text = ns?.instructions?.trim();
+    if (!text) continue;
+    const serverName = ns?.aliases?.[0] || ns?.name || tool.name.split('__')[1] || 'mcp';
+    if (!byServer.has(serverName)) byServer.set(serverName, text);
+  }
+  if (!byServer.size) return undefined;
+  return [...byServer.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, text]) => `[${name}]\n${text}`)
+    .join('\n\n');
+}
+
 export function homeviewMcpExtension(config: LoadedMcpConfig, exposure: 'direct' | 'codemode') {
   const prefixes = config.servers.map(server => 'mcp__' + server.name + '__');
   let catalog: Omit<ToolDefinition, 'execute'>[] | undefined;
+  let serverInstructions: string | undefined;
   return (activeSignal: () => AbortSignal | undefined): ExtensionFactory => async pi => {
     const native = createMcpExtension({ loadConfig: () => config, startupWaitMs, logPath: '/dev/null' });
     const discovered = new Map<string, ToolDefinition>();
@@ -64,23 +82,28 @@ export function homeviewMcpExtension(config: LoadedMcpConfig, exposure: 'direct'
       },
     });
     pi.on('before_agent_start', event => {
-      // The native handler waits for discovery first. All sessions declare the same
-      // catalog, while tool execution uses the current session's connection.
-      delete event.systemPromptOptions.sections.mcp_servers;
-      if (exposure !== 'direct' || registered) return;
-      registered = true;
-      catalog ??= [...discovered.keys()].sort().map(name => {
-        const { execute: _execute, ...definition } = discovered.get(name)!;
-        return definition;
-      });
-      for (const definition of catalog) pi.registerTool({
-        ...definition,
-        async execute(...args) {
-          const live = discovered.get(definition.name);
-          if (!live || live.label !== definition.label) throw new Error('MCP tool unavailable');
-          return live.execute(...args);
-        },
-      });
+      // The native handler waits for discovery first. Expose MCP server instructions
+      // through Pi's native prompt sections without overriding the system prompt.
+      if (exposure !== 'direct') return;
+      if (!registered) {
+        registered = true;
+        catalog ??= [...discovered.keys()].sort().map(name => {
+          const { execute: _execute, ...definition } = discovered.get(name)!;
+          return definition;
+        });
+        serverInstructions ??= formatServerInstructions(catalog);
+        for (const definition of catalog) pi.registerTool({
+          ...definition,
+          async execute(...args) {
+            const live = discovered.get(definition.name);
+            if (!live || live.label !== definition.label) throw new Error('MCP tool unavailable');
+            return live.execute(...args);
+          },
+        });
+      }
+      if (serverInstructions) {
+        event.systemPromptOptions.sections.mcp_instructions = serverInstructions;
+      }
     });
   };
 }

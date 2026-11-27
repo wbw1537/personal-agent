@@ -172,6 +172,8 @@ test('native MCP discovers HA, Windmill and Codex, executes allowed tools, and k
   for (const request of requests) {
     assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), available);
     assert.equal(modelPrefix(request), modelPrefix(requests[0]!));
+    const sysText = request.messages.filter(m => m.role === 'system').map(m => plainText(m.content)).join('\n');
+    assert.match(sysText, /<mcp_instructions>[\s\S]*\[codex\][\s\S]*Remote fixture instructions\./);
   }
   const denied = requests[3]!.messages.slice(-7);
   assert(denied.every(message => message.role === 'tool' && /not found/.test(plainText(message.content))));
@@ -215,6 +217,31 @@ test('Colab MCP rejects invalid timeouts', async () => {
       HOMEVIEW_MCP_COLAB_TOKEN: 'fixture-env-token', HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS: value }),
     /Invalid HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS, expected integer seconds from 5 to 300/);
   }
+});
+
+test('native MCP discovers Knowledge tools and exposes server instructions in system prompt', async t => {
+  let called = 0;
+  const knowledge = await mcpFixture(t, 'knowledge', server => {
+    server.registerTool('knowledge_resolve', { inputSchema: { query: z.string() } }, ({ query }) => {
+      called++;
+      return mcpText(JSON.stringify({ query, matches: [] }));
+    });
+  });
+  const requests: ModelRequest[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    requests.push(request);
+    if (request.messages.at(-1)?.role !== 'user') return streamReply(res, 'Knowledge checked.');
+    streamReply(res, undefined, [{ name: 'mcp__knowledge__knowledge_resolve', args: { query: 'NAS' } }]);
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...knowledge.env });
+  t.after(() => run.close?.());
+  const result = await run({ ...turn, request: 'chat', text: 'check NAS' }, AbortSignal.timeout(10_000));
+  assert.equal(result.text, 'Knowledge checked.');
+  assert.equal(called, 1);
+  const sysText = requests[0]!.messages.filter(m => m.role === 'system').map(m => plainText(m.content)).join('\n');
+  assert.match(sysText, /<mcp_instructions>[\s\S]*\[knowledge\][\s\S]*Remote fixture instructions\./);
 });
 
 test('native MCP discovers Colab tools and executes list_runtimes over Streamable HTTP', async t => {
@@ -327,7 +354,11 @@ test('codemode uses the same allowlist and counts nested MCP calls against the t
   assert.equal(calls, 13, 'one codemode call and eleven nested calls fit each turn budget');
   for (const request of requests) {
     assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), [...staticTools, 'codemode'].sort());
-    assert.equal(modelPrefix(request), modelPrefix(requests[0]!));
+  }
+  const latestSystem = requests.at(-1)!.messages.filter(m => m.role === 'system').map(m => plainText(m.content)).join('\n');
+  assert.match(latestSystem, /<mcp_servers>[\s\S]*mcp__ha \(codemode\): Remote fixture instructions\./);
+  for (const request of requests.slice(2)) {
+    assert.equal(modelPrefix(request), modelPrefix(requests[2]!));
   }
 });
 

@@ -253,7 +253,7 @@ export function memoryTools(store: MemoryStore, available: () => boolean = () =>
       async execute(_id, { query, ...options }) { return perform(() => store.search(query, options)); },
     }),
     defineTool({
-      name: 'memory_upsert', label: 'Save memory', description: 'Save or update a durable memory by stable key. Expiration is Unix epoch milliseconds.',
+      name: 'memory_upsert', label: 'Save memory', description: 'Save or update a durable personal memory (preferences, commitments, episodic notes) by stable key. For durable entities and cross-entity relationships, use knowledge_mutate instead. Expiration is Unix epoch milliseconds.',
       parameters: Type.Object({ category, key: Type.String({ minLength: 1, maxLength: 128 }),
         content: Type.String({ minLength: 1, maxLength: 2000 }), expires_at: Type.Optional(Type.Integer()) },
       { additionalProperties: false }),
