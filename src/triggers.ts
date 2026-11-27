@@ -1,6 +1,6 @@
 import type { z } from 'zod';
 import { quietHoursActive, type AutomationStore, type TriggerJob } from './automation.js';
-import { principalPattern, type triggerInput, type Turn } from './contract.js';
+import { principalPattern, type Runner, type triggerInput, type Turn } from './contract.js';
 import type { PrincipalMailbox } from './mailbox.js';
 
 export function normalizeTrigger(input: z.infer<typeof triggerInput>, defaultPrincipal: string) {
@@ -11,29 +11,60 @@ export function normalizeTrigger(input: z.infer<typeof triggerInput>, defaultPri
 
 const framedJson = (value: unknown) => JSON.stringify(value).replace(/[<>]/g, char => char === '<' ? '\\u003c' : '\\u003e');
 
-export function startTriggers(store: AutomationStore, mailbox: PrincipalMailbox, tickMs: number) {
+export function startTriggers(
+  store: AutomationStore,
+  mailbox: PrincipalMailbox,
+  tickMs: number,
+  runSubagent?: Runner['runSubagent'],
+  subagentTimeoutMs = 180_000,
+) {
   const shutdown = new AbortController();
   const signal = AbortSignal.any([shutdown.signal, store.signal]);
 
   function enqueue(job: TriggerJob) {
     if (signal.aborted) return;
-    const { event, eventId, ruleId, instruction, schedulePrompt, priority, respectQuietHours } = job;
+    const { event, eventId, ruleId, instruction, schedulePrompt, priority, respectQuietHours, model, inheritContext } = job;
     const policy = store.getPolicy(event.principal);
     const quietHours = quietHoursActive(policy, store.now());
+    const text = [
+      '<automation_settings>',
+      framedJson({ instruction, schedulePrompt, priority, respectQuietHours }),
+      '</automation_settings>',
+      '<untrusted_trigger_event>',
+      framedJson({ eventId, summary: event.summary, timestamp: event.timestamp, payload: event.payload }),
+      '</untrusted_trigger_event>',
+    ].join('\n');
+    const resolvedInheritContext = inheritContext ?? (event.source !== 'schedule');
+    const triggerMeta: NonNullable<Turn['trigger']> = {
+      source: event.source, kind: event.kind, ruleId, quietHours, eventId,
+      ...(model !== undefined && { model }),
+      inheritContext: resolvedInheritContext,
+    };
+    if (runSubagent) {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(subagentTimeoutMs)]);
+      void runSubagent({
+        principalId: event.principal,
+        task: text,
+        source: `trigger:${event.source}:${event.kind}`,
+        inheritContext: resolvedInheritContext,
+        model,
+        timezone: job.timezone ?? policy.timezone,
+        isTrigger: true,
+        notifyOnComplete: true,
+        trigger: triggerMeta,
+      }, deadline).catch(() => {
+        if (!signal.aborted) console.warn(JSON.stringify({ event: 'background_trigger_failed' }));
+      });
+      return;
+    }
     const turn: Turn = {
       version: 1, sessionId: 'automation', principalId: event.principal, timezone: job.timezone ?? policy.timezone,
       request: 'chat', replyModes: ['text'], state: {},
-      trigger: { source: event.source, kind: event.kind, ruleId, quietHours },
-      text: [
-        '<automation_settings>',
-        framedJson({ instruction, schedulePrompt, priority, respectQuietHours }),
-        '</automation_settings>',
-        '<untrusted_trigger_event>',
-        framedJson({ eventId, summary: event.summary, timestamp: event.timestamp, payload: event.payload }),
-        '</untrusted_trigger_event>',
-      ].join('\n'),
+      ...(model !== undefined && { model }),
+      trigger: triggerMeta,
+      text,
     };
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(subagentTimeoutMs)]);
     void mailbox.submit(turn, deadline, 'background').catch(() => {
       if (!signal.aborted) console.warn(JSON.stringify({ event: 'background_trigger_failed' }));
     });
@@ -46,7 +77,7 @@ export function startTriggers(store: AutomationStore, mailbox: PrincipalMailbox,
       let claimed = 0;
       for (const { id, principal } of store.dueScheduleIds(now)) {
         if (claimed >= 32) break;
-        if (!mailbox.canSubmitBackground(principal)) continue;
+        if (!runSubagent && !mailbox.canSubmitBackground(principal)) continue;
         const admission = store.claimSchedule(id, now);
         if (!admission) continue;
         claimed++;

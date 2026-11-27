@@ -28,6 +28,23 @@ and pass the same secret to the Surface Runtime. The Agent serves
 - For the Debian pilot, Pi 1.6.0 includes `deepseek` / `deepseek-flash` in
   its catalog. `HOMEVIEW_PI_SESSION_DIR` enables restart-safe Pi transcripts
   in a private, absolute directory owned by the service.
+- For multi-model routing on the single foreground timeline, configure
+  `HOMEVIEW_PI_MODELS` (JSON) or `HOMEVIEW_PI_MODELS_FILE` (JSON file path)
+  with named aliases (`provider`, `model`, optional `thinkingLevel`,
+  `maxTokens`, `baseUrl`, `apiKeyEnv`, `apiKeyFile`, `fallback`) plus optional
+  `HOMEVIEW_PI_ROUTES` (`voice`, `text`, `trigger`, `subagent`, `compact`).
+  The Agent registers a Pi SDK virtual router (`homeview-router/auto`) that
+  routes voice turns to `voice`, text-only turns to `text`, explicit per-turn
+  `model` overrides to the named alias, keeps tool continuations sticky, and
+  walks `fallback` chains automatically on `retry`.
+- Background triggers (`POST /internal/v1/triggers`, accepting any validated
+  source matching `^[a-z][a-z0-9_-]{0,31}$` except reserved `schedule`) and
+  `spawn_subagent` run asynchronously in isolated in-memory subagents without
+  blocking the foreground lane. Subagents can fork the settled foreground
+  context (`inheritContext: true`) or run clean (`inheritContext: false`),
+  deliver proactive notifications directly via `notify_user`, suppress `[NOOP]`
+  triggers without cluttering the main transcript, and silently append a
+  compact `<subagent_report>` back to the main session (`triggerTurn: false`).
 
 Each turn supplies its delivery settings in a `<turn_meta>` header inside
 the user message. In chat, `get_surface_state` returns an empty object and

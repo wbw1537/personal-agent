@@ -1,18 +1,20 @@
 import { z } from 'zod';
 
 export const principalPattern = /^[a-z0-9][a-z0-9_-]{0,79}$/;
+export const modelAliasPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 export const turnInput = z.strictObject({
   version: z.literal(1), sessionId: z.string().regex(/^[a-z0-9-]{1,80}$/),
   principalId: z.string().regex(principalPattern).optional(),
   interrupt: z.boolean().optional(),
   timezone: z.string().min(1).max(64).optional(),
-  text: z.string().trim().min(1).max(2000),
+  text: z.string().trim().min(1).max(32_000),
   request: z.enum(['chat', 'temporary', 'preview']),
   originSurfaceId: z.string().regex(/^[a-z0-9-]{1,80}$/).optional(),
   inputMode: z.enum(['text', 'speech']).optional(),
   replyModes: z.array(z.enum(['text', 'speech'])).min(1).max(2)
     .refine(modes => new Set(modes).size === modes.length).optional(),
+  model: z.string().regex(modelAliasPattern).optional(),
   state: z.record(z.string().regex(/^(?:air|media)\.[a-z_0-9]+$/).max(60),
     z.strictObject({
       value: z.union([z.number(), z.string().max(400), z.array(z.number()).max(120)]),
@@ -22,14 +24,15 @@ export const turnInput = z.strictObject({
 });
 export const urgencies = ['low', 'normal', 'critical'] as const;
 export type Urgency = typeof urgencies[number];
+export const triggerSourcePattern = /^[a-z][a-z0-9_-]{0,31}$/;
 export const webhookSources = ['ha', 'codex', 'windmill', 'custom'] as const;
 export const triggerSources = [...webhookSources, 'schedule'] as const;
-export type TriggerSource = typeof triggerSources[number];
+export type TriggerSource = string;
 export const triggerDecisions = ['ignored_off', 'observed', 'deduped', 'cooldown', 'queued_auto', 'unmatched'] as const;
 export type TriggerDecision = typeof triggerDecisions[number];
 
 export const triggerInput = z.object({
-  source: z.enum(webhookSources),
+  source: z.string().regex(triggerSourcePattern).refine(value => value !== 'schedule', 'Reserved trigger source'),
   kind: z.string().trim().min(1).optional(),
   eventType: z.string().trim().min(1).optional(),
   principal: z.string().optional(),
@@ -51,7 +54,31 @@ export type ProactiveEvent = {
 
 export type Turn = z.infer<typeof turnInput> & {
   // Internal-only metadata. The strict HTTP turn schema never accepts this field.
-  trigger?: { source: TriggerSource; kind: string; ruleId?: string; quietHours: boolean };
+  trigger?: {
+    source: TriggerSource; kind: string; ruleId?: string; quietHours: boolean;
+    model?: string; inheritContext?: boolean; eventId?: string;
+  };
+};
+export type SubagentRequest = {
+  principalId: string;
+  task: string;
+  source: string;
+  inheritContext: boolean;
+  model?: string;
+  timezone?: string;
+  isTrigger?: boolean;
+  notifyOnComplete?: boolean;
+  trigger?: Turn['trigger'];
+  foregroundPrompt?: string;
+};
+export type SubagentResult = {
+  subagentId: string;
+  modelAlias: string;
+  physicalModel?: string;
+  notified: boolean;
+  noop: boolean;
+  reportedToMain: boolean;
+  summary: string;
 };
 export type TurnUsage = { input: number; output: number; cacheRead: number };
 export type Output = {
@@ -71,6 +98,8 @@ export type TurnEventListener = (event: TurnStreamEvent) => void;
 export type Runner = ((turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output>) & {
   principalId?: (turn: Turn) => string;
   steer?: (turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output> | undefined;
+  runSubagent?: (request: SubagentRequest, signal: AbortSignal) => Promise<SubagentResult>;
+  hasModelAlias?: (alias: string) => boolean;
   close?: () => Promise<void>;
   automation?: import('./automation.js').AutomationStore;
 };

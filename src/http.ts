@@ -15,16 +15,17 @@ const hash = (value: string) => createHash('sha256').update(value).digest();
 function json(res: ServerResponse, status: number, data: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(data));
 }
+const maxBodyBytes = 131_072;
 async function body(req: IncomingMessage, allowChunked = false) {
   if (!allowChunked || req.headers['content-length'] !== undefined) {
     const length = Number(req.headers['content-length']);
-    if (!Number.isSafeInteger(length) || length <= 0 || length > 24_576) throw new Error('Invalid body size');
+    if (!Number.isSafeInteger(length) || length <= 0 || length > maxBodyBytes) throw new Error('Invalid body size');
   }
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of allowChunked ? req.iterator({ destroyOnReturn: false }) : req) {
     total += chunk.length;
-    if (total > 24_576) throw new Error('Invalid body size');
+    if (total > maxBodyBytes) throw new Error('Invalid body size');
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
@@ -171,13 +172,30 @@ function outboxStream(store: AutomationStore, defaultPrincipal: string) {
 }
 
 type AutomationOptions = {
-  triggerToken?: string; defaultPrincipal?: string; schedulerTickMs?: number; automation?: AutomationStore; sseTurnTimeoutMs?: number;
+  triggerToken?: string; defaultPrincipal?: string; schedulerTickMs?: number; automation?: AutomationStore;
+  sseTurnTimeoutMs?: number; jsonTurnTimeoutMs?: number; subagentTimeoutMs?: number;
 };
 
 export function parseSseTurnTimeoutMs(value: string | number = 90_000) {
   const timeoutMs = Number(value);
   if ((typeof value === 'string' && !/^\d+$/.test(value)) || !Number.isInteger(timeoutMs) || timeoutMs < 10_000 || timeoutMs > 300_000) {
     throw new Error('Invalid HOMEVIEW_SSE_TURN_TIMEOUT_MS, expected integer milliseconds from 10000 to 300000');
+  }
+  return timeoutMs;
+}
+
+export function parseJsonTurnTimeoutMs(value: string | number = 120_000) {
+  const timeoutMs = Number(value);
+  if ((typeof value === 'string' && !/^\d+$/.test(value)) || !Number.isInteger(timeoutMs) || timeoutMs < 10_000 || timeoutMs > 300_000) {
+    throw new Error('Invalid HOMEVIEW_JSON_TURN_TIMEOUT_MS, expected integer milliseconds from 10000 to 300000');
+  }
+  return timeoutMs;
+}
+
+export function parseSubagentTimeoutMs(value: string | number = 180_000) {
+  const timeoutMs = Number(value);
+  if ((typeof value === 'string' && !/^\d+$/.test(value)) || !Number.isInteger(timeoutMs) || timeoutMs < 10_000 || timeoutMs > 600_000) {
+    throw new Error('Invalid HOMEVIEW_SUBAGENT_TIMEOUT_MS, expected integer milliseconds from 10000 to 600000');
   }
   return timeoutMs;
 }
@@ -196,6 +214,8 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     throw new Error('Invalid scheduler tick interval');
   }
   const sseTurnTimeoutMs = parseSseTurnTimeoutMs(options.sseTurnTimeoutMs);
+  const jsonTurnTimeoutMs = parseJsonTurnTimeoutMs(options.jsonTurnTimeoutMs);
+  const subagentTimeoutMs = parseSubagentTimeoutMs(options.subagentTimeoutMs);
   const store = run.automation ?? options.automation ?? new AutomationStore();
   const events = outboxStream(store, defaultPrincipal);
   if (audio?.synthesize) store.setSynthesizer(audio.synthesize.bind(audio));
@@ -244,12 +264,15 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     let turn: ReturnType<typeof turnInput.parse>;
     try { turn = turnInput.parse(await body(req)); }
     catch { return json(res, 400, { error: 'Invalid turn' }); }
+    if (turn.model && run.hasModelAlias && !run.hasModelAlias(turn.model)) {
+      return json(res, 400, { error: 'Unknown model alias' });
+    }
     if (req.headers.accept?.split(',').some(value => value.split(';', 1)[0]?.trim().toLowerCase() === 'text/event-stream')) {
       return streamTurn(res, mailbox, turn, sseTurnTimeoutMs, audio);
     }
     const started = performance.now();
     const controller = new AbortController();
-    const timed = AbortSignal.timeout(23_000);
+    const timed = AbortSignal.timeout(jsonTurnTimeoutMs);
     const signal = AbortSignal.any([controller.signal, timed]);
     const disconnect = () => controller.abort();
     res.once('close', disconnect);
@@ -268,7 +291,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     }
   });
   server.once('listening', () => {
-    if (!store.signal.aborted) triggers = startTriggers(store, mailbox, schedulerTickMs);
+    if (!store.signal.aborted) triggers = startTriggers(store, mailbox, schedulerTickMs, run.runSubagent, subagentTimeoutMs);
   });
   const stopAutomationTransport = () => {
     triggers?.stop();
@@ -296,6 +319,8 @@ export async function startAgent(run: Runner, mode: string) {
   const bind = process.env.HOMEVIEW_AGENT_BIND ?? '127.0.0.1';
   if (bind !== '127.0.0.1' && bind !== '0.0.0.0') throw new Error('Invalid Agent bind address');
   const sseTurnTimeoutMs = parseSseTurnTimeoutMs(process.env.HOMEVIEW_SSE_TURN_TIMEOUT_MS);
+  const jsonTurnTimeoutMs = parseJsonTurnTimeoutMs(process.env.HOMEVIEW_JSON_TURN_TIMEOUT_MS);
+  const subagentTimeoutMs = parseSubagentTimeoutMs(process.env.HOMEVIEW_SUBAGENT_TIMEOUT_MS);
   const token = await credential(process.env, 'HOMEVIEW_AGENT_TOKEN', 'homeview-agent-token');
   if (!token) throw new Error('Configure the dedicated Agent token');
   const audio = await audioFromEnv(process.env).catch(() => {
@@ -306,7 +331,8 @@ export async function startAgent(run: Runner, mode: string) {
   const memoryDir = process.env.HOMEVIEW_MEMORY_DIR;
   const automation = !run.automation && memoryDir ? new AutomationStore(await privateMemoryDirectory(memoryDir)) : undefined;
   const server = agentServer(run, token, audio, {
-    triggerToken, automation, defaultPrincipal: process.env.HOMEVIEW_DEFAULT_PRINCIPAL, sseTurnTimeoutMs,
+    triggerToken, automation, defaultPrincipal: process.env.HOMEVIEW_DEFAULT_PRINCIPAL,
+    sseTurnTimeoutMs, jsonTurnTimeoutMs, subagentTimeoutMs,
   });
   let stopping = false;
   const stop = () => {

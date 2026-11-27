@@ -2,7 +2,7 @@ import { defineTool } from '@earendil-works/pi-coding-agent';
 import Type from 'typebox';
 import type { TProperties } from 'typebox';
 import { automationError, type AutomationStore, ruleModes, scheduleKinds } from './automation.js';
-import { triggerDecisions, triggerSources, urgencies } from './contract.js';
+import { triggerDecisions, urgencies } from './contract.js';
 
 const object = <T extends TProperties>(properties: T) =>
   Type.Object(properties, { additionalProperties: false });
@@ -10,7 +10,7 @@ const string = (maxLength: number, minLength = 1) => Type.String({ minLength, ma
 const id = string(160);
 const timezone = string(64);
 const urgency = Type.Union(urgencies.map(value => Type.Literal(value)));
-const source = Type.Union(triggerSources.map(value => Type.Literal(value)));
+const source = Type.String({ minLength: 1, maxLength: 32, pattern: '^[a-z][a-z0-9_-]{0,31}$' });
 const decision = Type.Union(triggerDecisions.map(value => Type.Literal(value)));
 const result = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data) }], details: {} });
 
@@ -29,6 +29,7 @@ export function automationTools(store: AutomationStore, principal: string, signa
         runAt: Type.Optional(string(64)), delaySeconds: Type.Optional(Type.Integer({ minimum: 10 })),
         cronExpr: Type.Optional(string(256)), intervalSeconds: Type.Optional(Type.Integer({ minimum: 60 })),
         timezone: Type.Optional(timezone), prompt: string(1000), priority: Type.Optional(urgency), enabled: Type.Optional(Type.Boolean()),
+        model: Type.Optional(string(64)), inheritContext: Type.Optional(Type.Boolean()),
       }),
       async execute(_id, input) { return perform(() => store.upsertSchedule(principal, input)); },
     }),
@@ -49,6 +50,7 @@ export function automationTools(store: AutomationStore, principal: string, signa
         cooldownSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 86400 })),
         dedupeWindowSeconds: Type.Optional(Type.Integer({ minimum: 0, maximum: 86400 })),
         priority: Type.Optional(urgency), respectQuietHours: Type.Optional(Type.Boolean()), instruction: Type.Optional(string(1000, 0)),
+        model: Type.Optional(string(64)), inheritContext: Type.Optional(Type.Boolean()),
       }),
       async execute(_id, input) { return perform(() => store.upsertRule(principal, input)); },
     }),

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import type { AudioProxy } from './audio.js';
-import { principalPattern, type ProactiveEvent, type TriggerDecision, type TriggerResponse,
+import { modelAliasPattern, principalPattern, triggerSourcePattern, type ProactiveEvent, type TriggerDecision, type TriggerResponse,
   type TriggerSource, type Urgency } from './contract.js';
 import { defaultTimezone, localTimeFormatter, localTimeParts, nextCronOccurrence } from './cron.js';
 import { initializeFile } from './private-storage.js';
@@ -33,13 +33,13 @@ type ScheduleKind = typeof scheduleKinds[number];
 export type ScheduleInput = {
   id?: string; name: string; kind: ScheduleKind; runAt?: string; delaySeconds?: number;
   cronExpr?: string; intervalSeconds?: number; timezone?: string; prompt: string;
-  priority?: Urgency; enabled?: boolean;
+  priority?: Urgency; enabled?: boolean; model?: string; inheritContext?: boolean;
 };
 type ScheduleRow = {
   id: string; principal: string; name: string; kind: ScheduleKind; run_at_ms: number;
   cron_expr: string | null; interval_seconds: number | null; timezone: string; prompt: string;
   priority: Urgency; enabled: number; last_fired_at_ms: number | null; fire_count: number;
-  created_at_ms: number; updated_at_ms: number;
+  created_at_ms: number; updated_at_ms: number; model: string | null; inherit_context: number | null;
 };
 
 function scheduleView(row: ScheduleRow) {
@@ -48,6 +48,8 @@ function scheduleView(row: ScheduleRow) {
     ...(row.cron_expr !== null && { cronExpr: row.cron_expr }),
     ...(row.interval_seconds !== null && { intervalSeconds: row.interval_seconds }),
     timezone: row.timezone, prompt: row.prompt, priority: row.priority, enabled: Boolean(row.enabled),
+    ...(row.model !== null && { model: row.model }),
+    ...(row.inherit_context !== null && { inheritContext: Boolean(row.inherit_context) }),
     ...(row.last_fired_at_ms !== null && { lastFiredAt: iso(row.last_fired_at_ms) }),
     fireCount: row.fire_count, createdAt: iso(row.created_at_ms), updatedAt: iso(row.updated_at_ms),
   };
@@ -57,12 +59,13 @@ export const ruleModes = ['off', 'observe', 'auto'] as const;
 export type TriggerRuleInput = {
   id: string; source: TriggerSource; eventMatch: string; mode: typeof ruleModes[number];
   cooldownSeconds?: number; dedupeWindowSeconds?: number; priority?: Urgency;
-  respectQuietHours?: boolean; instruction?: string;
+  respectQuietHours?: boolean; instruction?: string; model?: string; inheritContext?: boolean;
 };
 type RuleRow = {
   id: string; principal: string; source: TriggerSource; event_match: string; mode: TriggerRuleInput['mode'];
   cooldown_seconds: number; dedupe_window_seconds: number; priority: Urgency; respect_quiet_hours: number;
   instruction: string; last_fired_at_ms: number | null; created_at_ms: number; updated_at_ms: number;
+  model: string | null; inherit_context: number | null;
 };
 const bootstrapRules: TriggerRuleInput[] = [
   { id: 'codex.ticket_terminal', source: 'codex', eventMatch: 'ticket.*', mode: 'auto',
@@ -78,6 +81,8 @@ function ruleView(row: RuleRow) {
     id: externalId(row.id), source: row.source, eventMatch: row.event_match, mode: row.mode,
     cooldownSeconds: row.cooldown_seconds, dedupeWindowSeconds: row.dedupe_window_seconds,
     priority: row.priority, respectQuietHours: Boolean(row.respect_quiet_hours), instruction: row.instruction,
+    ...(row.model !== null && { model: row.model }),
+    ...(row.inherit_context !== null && { inheritContext: Boolean(row.inherit_context) }),
     ...(row.last_fired_at_ms !== null && { lastFiredAt: iso(row.last_fired_at_ms) }),
     createdAt: iso(row.created_at_ms), updatedAt: iso(row.updated_at_ms),
   };
@@ -93,7 +98,7 @@ type EventRow = {
 };
 export type TriggerJob = {
   event: EventInput; eventId: string; ruleId?: string; instruction?: string; schedulePrompt?: string; timezone?: string;
-  priority: Urgency; respectQuietHours: boolean;
+  priority: Urgency; respectQuietHours: boolean; model?: string; inheritContext?: boolean;
 };
 type Admission = { response: TriggerResponse; job?: TriggerJob };
 
@@ -227,14 +232,15 @@ export class AutomationStore {
         CREATE INDEX IF NOT EXISTS schedule_due ON schedules(run_at_ms) WHERE enabled = 1;
         CREATE TABLE IF NOT EXISTS trigger_rules (
           id TEXT PRIMARY KEY, principal TEXT NOT NULL,
-          source TEXT NOT NULL CHECK(source IN ('ha','codex','windmill','schedule','custom')), event_match TEXT NOT NULL,
+          source TEXT NOT NULL CHECK(length(source) BETWEEN 1 AND 32), event_match TEXT NOT NULL,
           mode TEXT NOT NULL CHECK(mode IN ('off','observe','auto')),
           cooldown_seconds INTEGER NOT NULL DEFAULT 300 CHECK(cooldown_seconds BETWEEN 5 AND 86400),
           dedupe_window_seconds INTEGER NOT NULL DEFAULT 60 CHECK(dedupe_window_seconds BETWEEN 0 AND 86400),
           priority TEXT NOT NULL CHECK(priority IN ('low','normal','critical')),
           respect_quiet_hours INTEGER NOT NULL DEFAULT 1 CHECK(respect_quiet_hours IN (0,1)),
           instruction TEXT NOT NULL CHECK(length(instruction) <= 1000), last_fired_at_ms INTEGER,
-          created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+          created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+          model TEXT, inherit_context INTEGER CHECK(inherit_context IN (0,1))
         ) STRICT;
         CREATE INDEX IF NOT EXISTS rule_principal_source ON trigger_rules(principal, source);
         CREATE TABLE IF NOT EXISTS trigger_events (
@@ -263,6 +269,52 @@ export class AutomationStore {
         ) STRICT;
         CREATE INDEX IF NOT EXISTS budget_principal_time ON notification_budget(principal, created_at_ms);
       `);
+      const columns = (table: string) => new Set(
+        (this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(col => col.name),
+      );
+      const scheduleCols = columns('schedules');
+      if (!scheduleCols.has('model')) this.db.exec('ALTER TABLE schedules ADD COLUMN model TEXT');
+      if (!scheduleCols.has('inherit_context')) {
+        this.db.exec('ALTER TABLE schedules ADD COLUMN inherit_context INTEGER CHECK(inherit_context IN (0,1))');
+      }
+      const ruleCols = columns('trigger_rules');
+      if (!ruleCols.has('model')) this.db.exec('ALTER TABLE trigger_rules ADD COLUMN model TEXT');
+      if (!ruleCols.has('inherit_context')) {
+        this.db.exec('ALTER TABLE trigger_rules ADD COLUMN inherit_context INTEGER CHECK(inherit_context IN (0,1))');
+      }
+      const ruleTableSql = (this.db.prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'trigger_rules'",
+      ).get() as { sql?: string } | undefined)?.sql ?? '';
+      if (ruleTableSql.includes('CHECK(source IN (')) {
+        this.transaction(() => {
+          this.db.exec(`
+            CREATE TABLE trigger_rules_migrated (
+              id TEXT PRIMARY KEY, principal TEXT NOT NULL,
+              source TEXT NOT NULL CHECK(length(source) BETWEEN 1 AND 32), event_match TEXT NOT NULL,
+              mode TEXT NOT NULL CHECK(mode IN ('off','observe','auto')),
+              cooldown_seconds INTEGER NOT NULL DEFAULT 300 CHECK(cooldown_seconds BETWEEN 5 AND 86400),
+              dedupe_window_seconds INTEGER NOT NULL DEFAULT 60 CHECK(dedupe_window_seconds BETWEEN 0 AND 86400),
+              priority TEXT NOT NULL CHECK(priority IN ('low','normal','critical')),
+              respect_quiet_hours INTEGER NOT NULL DEFAULT 1 CHECK(respect_quiet_hours IN (0,1)),
+              instruction TEXT NOT NULL CHECK(length(instruction) <= 1000), last_fired_at_ms INTEGER,
+              created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+              model TEXT, inherit_context INTEGER CHECK(inherit_context IN (0,1))
+            ) STRICT;
+            INSERT INTO trigger_rules_migrated (
+              id, principal, source, event_match, mode, cooldown_seconds, dedupe_window_seconds,
+              priority, respect_quiet_hours, instruction, last_fired_at_ms, created_at_ms, updated_at_ms,
+              model, inherit_context
+            ) SELECT
+              id, principal, source, event_match, mode, cooldown_seconds, dedupe_window_seconds,
+              priority, respect_quiet_hours, instruction, last_fired_at_ms, created_at_ms, updated_at_ms,
+              model, inherit_context
+            FROM trigger_rules;
+            DROP TABLE trigger_rules;
+            ALTER TABLE trigger_rules_migrated RENAME TO trigger_rules;
+            CREATE INDEX IF NOT EXISTS rule_principal_source ON trigger_rules(principal, source);
+          `);
+        });
+      }
     } catch (error) {
       this.db.close();
       throw error;
@@ -318,14 +370,19 @@ export class AutomationStore {
       const runAt = scheduleTime(input, old, now, timezone, cronExpr, intervalSeconds);
       check(Number.isSafeInteger(runAt) && Math.abs(runAt) <= 8.64e15 &&
         (intervalSeconds === null || intervalSeconds * 1000 <= 8.64e15 - Math.max(now, runAt)), 'Schedule time is out of range.');
+      check(input.model === undefined || modelAliasPattern.test(input.model), 'Invalid model alias.');
+      const model = input.model ?? old?.model ?? null;
+      const inheritContext = input.inheritContext !== undefined ? Number(input.inheritContext) : (old?.inherit_context ?? null);
       const row = this.db.prepare(`
         INSERT INTO schedules (id, principal, name, kind, run_at_ms, cron_expr, interval_seconds, timezone, prompt, priority,
-          enabled, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          enabled, created_at_ms, updated_at_ms, model, inherit_context) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, run_at_ms=excluded.run_at_ms, cron_expr=excluded.cron_expr,
           interval_seconds=excluded.interval_seconds, timezone=excluded.timezone, prompt=excluded.prompt,
-          priority=excluded.priority, enabled=excluded.enabled, updated_at_ms=excluded.updated_at_ms RETURNING *
+          priority=excluded.priority, enabled=excluded.enabled, updated_at_ms=excluded.updated_at_ms,
+          model=excluded.model, inherit_context=excluded.inherit_context RETURNING *
       `).get(id, principal, input.name, input.kind, runAt, cronExpr, intervalSeconds, timezone, input.prompt,
-        input.priority ?? old?.priority ?? 'normal', Number(input.enabled ?? (old ? Boolean(old.enabled) : true)), now, now) as ScheduleRow;
+        input.priority ?? old?.priority ?? 'normal', Number(input.enabled ?? (old ? Boolean(old.enabled) : true)),
+        now, now, model, inheritContext) as ScheduleRow;
       return scheduleView(row);
     });
   }
@@ -361,7 +418,8 @@ export class AutomationStore {
       return this.recordAdmission({
         principal: schedule.principal, source: 'schedule', kind: 'schedule.fired', priority: schedule.priority,
         summary: schedule.name, payload: { scheduleId: externalId(id), name: schedule.name, runAt: iso(schedule.run_at_ms) },
-      }, now, schedule.prompt, schedule.timezone);
+      }, now, schedule.prompt, schedule.timezone, schedule.model ?? undefined,
+      schedule.inherit_context === null ? undefined : Boolean(schedule.inherit_context));
     });
   }
 
@@ -381,21 +439,27 @@ export class AutomationStore {
     const dedupe = input.dedupeWindowSeconds ?? old?.dedupe_window_seconds ?? 60;
     check(Number.isInteger(cooldown) && cooldown >= 5 && cooldown <= 86400, 'Cooldown must be 5 to 86400 seconds.');
     check(Number.isInteger(dedupe) && dedupe >= 0 && dedupe <= 86400, 'Dedupe window must be 0 to 86400 seconds.');
+    check(input.model === undefined || modelAliasPattern.test(input.model), 'Invalid model alias.');
+    const model = input.model ?? old?.model ?? null;
+    const inheritContext = input.inheritContext !== undefined ? Number(input.inheritContext) : (old?.inherit_context ?? null);
     const row = this.db.prepare(`
       INSERT INTO trigger_rules (id, principal, source, event_match, mode, cooldown_seconds, dedupe_window_seconds,
-        priority, respect_quiet_hours, instruction, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        priority, respect_quiet_hours, instruction, created_at_ms, updated_at_ms, model, inherit_context)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET source=excluded.source, event_match=excluded.event_match, mode=excluded.mode,
         cooldown_seconds=excluded.cooldown_seconds, dedupe_window_seconds=excluded.dedupe_window_seconds, priority=excluded.priority,
-        respect_quiet_hours=excluded.respect_quiet_hours, instruction=excluded.instruction, updated_at_ms=excluded.updated_at_ms
+        respect_quiet_hours=excluded.respect_quiet_hours, instruction=excluded.instruction, updated_at_ms=excluded.updated_at_ms,
+        model=excluded.model, inherit_context=excluded.inherit_context
       RETURNING *
     `).get(id, principal, input.source, input.eventMatch, input.mode, cooldown, dedupe, input.priority ?? old?.priority ?? 'normal',
       Number(input.respectQuietHours ?? (old ? Boolean(old.respect_quiet_hours) : true)),
-      input.instruction ?? old?.instruction ?? '', now, now) as RuleRow;
+      input.instruction ?? old?.instruction ?? '', now, now, model, inheritContext) as RuleRow;
     return ruleView(row);
   }
 
   upsertRule(principal: string, input: TriggerRuleInput) {
     check(idPattern.test(input.id), 'Invalid trigger rule ID.');
+    check(triggerSourcePattern.test(input.source), 'Invalid trigger source.');
     const eventMatch = input.eventMatch.trim();
     check(eventMatch.length <= 256 && /^(?:\*|[^*]+(?:\.\*)?)$/.test(eventMatch),
       'eventMatch must be an exact match, a prefix such as ticket.*, or *.');
@@ -426,7 +490,8 @@ export class AutomationStore {
     return this.transaction(() => this.recordAdmission(event, this.now()));
   }
 
-  private recordAdmission(event: EventInput, now: number, schedulePrompt?: string, timezone?: string): Admission {
+  private recordAdmission(event: EventInput, now: number, schedulePrompt?: string, timezone?: string,
+    scheduleModel?: string, scheduleInheritContext?: boolean): Admission {
     this.seed(event.principal, now);
     const rules = this.db.prepare('SELECT * FROM trigger_rules WHERE principal = ? AND source = ? ORDER BY id')
       .all(event.principal, event.source) as RuleRow[];
@@ -463,10 +528,14 @@ export class AutomationStore {
     `).run(event.principal, event.principal);
     const ruleId = rule && externalId(rule.id);
     const accepted = decision === 'queued_auto';
+    const model = scheduleModel ?? rule?.model ?? undefined;
+    const inheritContext = scheduleInheritContext
+      ?? (rule && rule.inherit_context !== null ? Boolean(rule.inherit_context) : undefined);
     return {
       response: { accepted, decision, ruleId, eventId },
       ...(accepted && { job: { event, eventId, ruleId, schedulePrompt, timezone, instruction: rule?.instruction,
-        priority: event.priority ?? rule?.priority ?? 'normal', respectQuietHours: !rule || Boolean(rule.respect_quiet_hours) } }),
+        priority: event.priority ?? rule?.priority ?? 'normal', respectQuietHours: !rule || Boolean(rule.respect_quiet_hours),
+        ...(model !== undefined && { model }), ...(inheritContext !== undefined && { inheritContext }) } }),
     };
   }
 

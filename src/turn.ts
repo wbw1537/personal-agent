@@ -47,6 +47,7 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
   // Escape anything that could create a new header field or close the trusted envelope.
   const kind = trigger?.kind.replace(/[<>\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, char =>
     '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+  const modelAlias = turn.model ?? trigger?.model;
   return [
     '<turn_meta>',
     `time: ${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${offset} (${parts.weekday}, ${period})`,
@@ -58,7 +59,75 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
     'input_mode: ' + (turn.inputMode ?? 'text'),
     'reply_modes: ' + replyModes.join(','),
     'scene_mode: ' + sceneMode,
+    ...(modelAlias ? ['model_alias: ' + modelAlias] : []),
     '</turn_meta>',
     turn.text,
   ].join('\n');
+}
+
+export function formatSubagentEnvelope(options: {
+  principalId: string;
+  source: string;
+  task: string;
+  modelAlias: string;
+  inheritContext: boolean;
+  notifyOnComplete: boolean;
+  timezone?: string;
+  defaultTimezone?: string;
+  trigger?: Turn['trigger'];
+  foregroundPrompt?: string;
+}, now = new Date()) {
+  const format = (options.timezone && formatter(options.timezone))
+    || (options.defaultTimezone && formatter(options.defaultTimezone))
+    || formatter('Asia/Shanghai')!;
+  const parts = Object.fromEntries(format.formatToParts(now).map(({ type, value }) => [type, value]));
+  const hour = Number(parts.hour);
+  const period = hour < 5 || hour >= 22 ? 'night' : hour < 12 ? 'morning' : hour < 18 ? 'afternoon' : 'evening';
+  const offset = parts.timeZoneName?.slice(3) || '+00:00';
+  const trigger = options.trigger;
+  const kind = trigger?.kind.replace(/[<>\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, char =>
+    '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+  const source = trigger ? `trigger:${trigger.source}:${kind}` : options.source;
+  const lines = [
+    '<turn_meta>',
+    `time: ${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${offset} (${parts.weekday}, ${period})`,
+    'timezone: ' + format.resolvedOptions().timeZone,
+    'principal: ' + options.principalId,
+    'source: ' + source,
+    'kind: ' + (trigger ? 'trigger' : 'subagent'),
+    ...(trigger ? [`rule_id: ${trigger.ruleId ?? 'none'}`, `quiet_hours: ${trigger.quietHours ? 'active' : 'inactive'}`] : []),
+    'input_mode: text',
+    'reply_modes: text',
+    'scene_mode: none',
+    'model_alias: ' + options.modelAlias,
+    'inherit_context: ' + (options.inheritContext ? 'true' : 'false'),
+    '</turn_meta>',
+  ];
+  if (trigger) {
+    lines.push(options.task);
+  } else {
+    lines.push(
+      '<subagent_task>',
+      options.notifyOnComplete
+        ? 'You are running asynchronously as a subagent. Complete the task using available tools. When finished, call notify_user directly to deliver the result to the user, then output a concise final summary for the main conversation log.'
+        : 'You are running asynchronously as a subagent. Complete the task using available tools and output a concise final summary for the main conversation log without calling notify_user.',
+      ...(options.foregroundPrompt ? [`User request that spawned this task: ${options.foregroundPrompt}`] : []),
+      'Task: ' + options.task,
+      '</subagent_task>',
+    );
+  }
+  return lines.join('\n');
+}
+
+export function parseTurnMeta(text: string): Record<string, string> {
+  if (!text.startsWith('<turn_meta>\n')) return {};
+  const end = text.indexOf('\n</turn_meta>');
+  if (end < 0) return {};
+  const result: Record<string, string> = {};
+  for (const line of text.slice('<turn_meta>\n'.length, end).split('\n')) {
+    const colon = line.indexOf(': ');
+    if (colon <= 0) continue;
+    result[line.slice(0, colon)] = line.slice(colon + 2);
+  }
+  return result;
 }

@@ -124,6 +124,7 @@ export type TelemetrySpan = {
 const knownArguments: Record<string, readonly string[]> = {
   get_surface_state: [], codemode: ['code'], bash: ['command', 'timeout'], web_search: ['query', 'limit'],
   speak: ['text'], present_scene: ['xml', 'ttlSeconds'],
+  spawn_subagent: ['task', 'model', 'inheritContext', 'notifyOnComplete'],
   memory_search: ['query', 'category', 'include_transcripts', 'limit'],
   memory_upsert: ['category', 'key', 'content', 'expires_at'],
   memory_forget: ['id_or_key', 'reason'], memory_profile: ['action', 'content'],
@@ -136,12 +137,15 @@ function redactedToolArguments(keys: readonly string[], args: unknown) {
 }
 
 export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: string, model: string,
-  mcpArgumentKeys: (name: string) => readonly string[] | undefined = () => undefined) {
+  mcpArgumentKeys: (name: string) => readonly string[] | undefined = () => undefined,
+  modelAlias?: string) {
   const input = JSON.stringify({ characters: turn.text.length, inputMode: turn.inputMode ?? 'text', request: turn.request });
   const root = exporter.start('turn', {
     'user.id': principal, 'session.id': principal, 'langfuse.user.id': principal, 'langfuse.session.id': principal,
-    'langfuse.trace.name': 'homeview-turn', 'langfuse.trace.tags': ['homeview', turn.request],
+    'langfuse.trace.name': 'homeview-turn',
+    'langfuse.trace.tags': ['homeview', turn.request, ...(modelAlias ? ['model:' + modelAlias] : [])],
     'langfuse.observation.type': 'agent', 'langfuse.trace.input': input, 'langfuse.observation.input': input,
+    ...(modelAlias && { 'homeview.model.alias': modelAlias }),
   });
   let generation: TelemetrySpan | undefined;
   let generationStarted = 0;
@@ -156,8 +160,10 @@ export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: 
           if (event.message.role === 'assistant') {
             generationStarted = cycleStarted;
             firstToken = undefined;
+            const requestModel = event.message.model && event.message.model !== 'auto' ? event.message.model : model;
             generation = exporter.start('generation', { 'langfuse.observation.type': 'generation',
-              'gen_ai.request.model': model }, root, cycleStarted);
+              'gen_ai.request.model': requestModel, ...(modelAlias && { 'homeview.model.alias': modelAlias }) },
+              root, cycleStarted);
           }
           break;
         case 'message_update':
