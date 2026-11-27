@@ -1,7 +1,7 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { principalPattern, triggerInput, turnInput, type Output, type Runner, type Turn, type TurnEventListener } from './contract.js';
+import { compactInput, principalPattern, triggerInput, turnInput, type Output, type Runner, type Turn, type TurnEventListener } from './contract.js';
 import { credential } from './credentials.js';
 import { audioError, audioFromEnv, isAudioPath, type AudioProxy } from './audio.js';
 import { AutomationStore } from './automation.js';
@@ -246,8 +246,11 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     }
     const [path, query] = req.url?.split(/\?(.*)/s, 2) ?? [];
     const isOutbox = req.method === 'GET' && path === '/v1/events/stream';
+    const isCompact = req.method === 'POST' && path === '/v1/compact';
     const audioPath = isAudioPath(req.url) ? req.url : undefined;
-    if (!isOutbox && ((!audioPath && req.url !== '/v1/turn') || req.method !== 'POST')) return json(res, 404, { error: 'Unavailable' });
+    if (!isOutbox && !isCompact && ((!audioPath && req.url !== '/v1/turn') || req.method !== 'POST')) {
+      return json(res, 404, { error: 'Unavailable' });
+    }
     if (!timingSafeEqual(hash(req.headers.authorization ?? ''), bearer)) {
       if (audioPath) return audioError(res, 401, 'Unauthorized');
       return json(res, 401, { error: 'Unauthorized' });
@@ -259,6 +262,49 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     if (audioPath) {
       if (!audio) return audioError(res, 503, 'Voice Gateway unavailable');
       return audio(audioPath, req, res);
+    }
+    if (isCompact) {
+      if (!run.compact) return json(res, 503, { error: 'Compaction unavailable' });
+      if (req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'JSON required' });
+      let input: ReturnType<typeof compactInput.parse>;
+      try {
+        const raw = req.headers['content-length'] === '0' ? {} : await body(req, true);
+        input = compactInput.parse(raw);
+      } catch {
+        return json(res, 400, { error: 'Invalid compact request' });
+      }
+      if (input.model && run.hasModelAlias && !run.hasModelAlias(input.model)) {
+        return json(res, 400, { error: 'Unknown model alias' });
+      }
+      const principalId = input.principalId
+        ?? (input.sessionId
+          ? mailbox.principalId({ version: 1, sessionId: input.sessionId, text: 'compact', request: 'chat', state: {} })
+          : defaultPrincipal);
+      const started = performance.now();
+      const controller = new AbortController();
+      const timed = AbortSignal.timeout(jsonTurnTimeoutMs);
+      const signal = AbortSignal.any([controller.signal, timed]);
+      const disconnect = () => controller.abort();
+      res.once('close', disconnect);
+      if (res.destroyed) disconnect();
+      try {
+        const result = await mailbox.runExclusive(principalId, signal, () => run.compact!({
+          principalId,
+          instructions: input.instructions,
+          model: input.model,
+          keepRecentTokens: input.keepRecentTokens,
+        }, signal));
+        if (!res.destroyed) json(res, 200, result);
+      } catch (error) {
+        const category = error instanceof AgentTurnError ? error.category : signal.aborted ? abortError(signal).category : 'model_error';
+        const status = category === 'capacity' ? 429 : category === 'timeout' ? 504 : category === 'aborted' ? 499 : 502;
+        console.error(JSON.stringify({ event: 'compact_error', category, status, durationMs: Math.round(performance.now() - started),
+          principalId }));
+        if (!res.destroyed) json(res, status, { error: category === 'capacity' ? 'Agent busy' : 'Compaction unavailable' });
+      } finally {
+        res.off('close', disconnect);
+      }
+      return;
     }
     if (req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'JSON required' });
     let turn: ReturnType<typeof turnInput.parse>;

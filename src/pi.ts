@@ -1,13 +1,13 @@
 import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
-import { createAgentSession, createCodemodeExtension, DefaultResourceLoader, defineTool, ModelRuntime,
-  SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
+import { createAgentSession, createCodemodeExtension, DefaultResourceLoader, defineTool, estimateTokens, ModelRuntime,
+  SessionManager, SettingsManager, VIRTUAL_MODEL_STATE_ENTRY } from '@earendil-works/pi-coding-agent';
 import type { AgentSession, ExtensionFactory, SessionEntry as PiSessionEntry } from '@earendil-works/pi-coding-agent';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readdir, rename, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import Type from 'typebox';
-import { modelAliasPattern, principalPattern, type Output, type Runner, type SubagentRequest, type SubagentResult,
-  type Turn, type TurnEventListener, type TurnStreamEvent, type TurnUsage } from './contract.js';
+import { modelAliasPattern, principalPattern, type CompactRequest, type CompactResult, type Output, type Runner,
+  type SubagentRequest, type SubagentResult, type Turn, type TurnEventListener, type TurnStreamEvent, type TurnUsage } from './contract.js';
 import { compactPersonalTimeline } from './compaction.js';
 import { AutomationStore } from './automation.js';
 import { automationTools } from './automation-tools.js';
@@ -31,7 +31,7 @@ When the user requests a card with a dynamic binding, call present_scene directl
 The mapped air sensors are in the living room. For example, a widescreen temporary air overview can use:
 <Scene id="air_overview_card" label="客厅空气" mode="temporary" tone="cyan" backdrop="ambient:study"><Split ratio="40:60"><Stack gap="sm"><Text role="eyebrow">客厅环境</Text><Text role="title">空气质量</Text><Text role="caption" bind="$air.updated_label"/></Stack><Stack direction="row" gap="md" variant="glass"><Metric label="CO₂" value="$air.co2" unit="ppm"/><Metric label="温度" value="$air.temperature" unit="°C"/><Metric label="湿度" value="$air.humidity" unit="%"/></Stack></Split></Scene>
 For a pinned preview use mode="pinned". Avoid collision with clock, study, music, or window_hint. Never describe a preview as saved. The Surface validates the output.
-Use memory_search with relevant keywords for durable context or earlier conversation. Use memory_upsert with a stable key for durable user facts, preferences, commitments, device notes and useful episodes. Keep transient state and credentials out of memory. Use memory_forget when the user asks to forget a stored record. Use memory_profile for a concise core profile.
+Use memory_search with relevant keywords for durable context or earlier conversation. Use memory_upsert with a stable key for durable user facts, preferences, commitments, device notes and useful episodes. Keep transient state and credentials out of memory. Use memory_forget when the user asks to forget a stored record. Use memory_profile for a concise core profile. Use compact_context when the user asks to compact or compress the conversation context (optionally passing focus instructions); it runs right after your reply finishes using the current working model.
 When available, use HA Assist to resolve the requested device or area and perform only controls the user requested. Use Windmill for scoped read probes. Delegate authorized long-running work to Codex with a Mandate covering the objective, scope and verification. Report the job ID and use status tools when needed. Use sandbox bash for workspace computation or file work and web_search for current public information. When using codemode, discover MCP tools with searchTools().
 Use spawn_subagent for slow, multi-step, or deep-reasoning work you want executed asynchronously in the background without blocking foreground replies: choose inheritContext true when the task relies on the current conversation or false for standalone checks, and optionally choose a configured model alias.
 Manage automation at runtime with schedule_*, trigger_rule_*, trigger_history_list and attention_policy_*.
@@ -163,12 +163,20 @@ type PendingReport = {
   details: Record<string, unknown>;
 };
 
+type PendingCompaction = {
+  instructions?: string;
+  keepRecentTokens?: number;
+  modelAlias?: string;
+};
+
 type SessionEntry = {
   session: AgentSession;
   store: MemoryStore;
   turns: number;
   lastSettledLeafId: string | null;
   pendingReports: PendingReport[];
+  pendingCompaction?: PendingCompaction;
+  manualCompactionModelAlias?: string;
   active?: {
     first: Delivery;
     current: Delivery;
@@ -177,6 +185,29 @@ type SessionEntry = {
     abortIfUnobserved: () => void;
   };
 };
+
+function latestRoutedAlias(branch: readonly PiSessionEntry[], provider: string, modelId: string): string | undefined {
+  for (let index = branch.length - 1; index >= 0; index--) {
+    const entry = branch[index];
+    if (entry?.type !== 'custom' || entry.customType !== VIRTUAL_MODEL_STATE_ENTRY) continue;
+    const data = entry.data as { provider?: string; modelId?: string; state?: { alias?: string } } | undefined;
+    if (data?.provider === provider && data.modelId === modelId && typeof data.state?.alias === 'string') {
+      return data.state.alias;
+    }
+  }
+  return undefined;
+}
+
+function latestAssistantPhysicalModel(branch: readonly PiSessionEntry[]): { provider: string; id: string } | undefined {
+  for (let index = branch.length - 1; index >= 0; index--) {
+    const entry = branch[index];
+    if (entry?.type !== 'message' || entry.message.role !== 'assistant') continue;
+    const message = entry.message;
+    if (message.stopReason === 'error' || message.stopReason === 'aborted') continue;
+    if (message.provider && message.model) return { provider: message.provider, id: message.model };
+  }
+  return undefined;
+}
 
 async function archiveLegacySessions(directory: string) {
   const archive = (await privateSessionDirectory(join(directory, '.legacy-sessions')))!;
@@ -226,12 +257,40 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
   const legacyDirectory = sessionDirectory && await archiveLegacySessions(sessionDirectory);
   const automation = new AutomationStore(memory.directory);
   const sessions = new Map<string, SessionEntry>();
-  const running = new Map<string, Promise<Output>>();
+  const running = new Map<string, Promise<unknown>>();
   const activeSubagents = new Set<Promise<unknown>>();
   const activeSubagentsByPrincipal = new Map<string, number>();
   const disposing = new Set<Promise<void>>();
   const shutdown = new AbortController();
   let close: Promise<void> | undefined;
+
+  function resolveSessionCompactionModel(session: AgentSession, overrides?: { explicitAlias?: string; activeAlias?: string }) {
+    const branch = session.sessionManager.getBranch();
+    const routedAlias = latestRoutedAlias(branch, pool.virtualModel.provider, pool.virtualModel.id);
+    const physical = session.routedModel?.model ?? latestAssistantPhysicalModel(branch);
+    return pool.resolveWorkingModel({
+      alias: overrides?.explicitAlias ?? routedAlias ?? overrides?.activeAlias,
+      model: physical,
+    });
+  }
+
+  function compactContextTool(onCompact: (input: {
+    instructions?: string; keepRecentTokens?: number;
+  }) => { text: string; isError?: boolean }) {
+    return defineTool({
+      name: 'compact_context',
+      label: 'Compact conversation context',
+      description: 'Schedule context compaction right after this reply finishes using the current working model. Optionally provide focus instructions or keepRecentTokens.',
+      parameters: Type.Object({
+        instructions: Type.Optional(Type.String({ minLength: 1, maxLength: 2000 })),
+        keepRecentTokens: Type.Optional(Type.Integer({ minimum: 0, maximum: 64_000 })),
+      }, { additionalProperties: false }),
+      async execute(_id, input) {
+        const outcome = onCompact(input);
+        return outcome.isError ? { ...textResult(outcome.text), isError: true } : textResult(outcome.text);
+      },
+    });
+  }
 
   function delivery(turn: Turn, signal: AbortSignal, principal: string, onEvent?: TurnEventListener): Delivery {
     const routed = pool.routeForTurn(turn);
@@ -325,6 +384,20 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
           return textResult('Scene submitted for validation.');
         },
       }),
+      compactContextTool(({ instructions, keepRecentTokens }) => {
+        const current = permitted();
+        if (!current || !entry) return { text: 'Context compaction is unavailable for this turn.', isError: true };
+        const target = resolveSessionCompactionModel(entry.session, { activeAlias: current.modelAlias });
+        entry.pendingCompaction = { instructions, keepRecentTokens, modelAlias: target.alias };
+        return {
+          text: JSON.stringify({
+            status: 'scheduled',
+            willRunAfterTurn: true,
+            modelAlias: target.alias,
+            model: `${target.provider}/${target.modelId}`,
+          }),
+        };
+      }),
       spawnSubagentTool(principal, ({ task, inheritContext = true, model, notifyOnComplete = true }) => {
         const current = permitted();
         if (!current) return { text: 'Subagent dispatch is unavailable for this turn.', isError: true };
@@ -365,8 +438,11 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     const settingsManager = SettingsManager.inMemory();
     const extensionFactories: ExtensionFactory[] = [pi => {
       pi.on('session_before_compact', event => {
-        const compact = pool.compactionModel();
-        return compactPersonalTimeline(event, store, compact.model, compact.apiKey);
+        const target = resolveSessionCompactionModel(entry!.session, {
+          explicitAlias: entry?.manualCompactionModelAlias,
+          activeAlias: entry?.active?.current.modelAlias,
+        });
+        return compactPersonalTimeline(event, store, target);
       });
       pi.on('tool_call', () => {
         if (!permitted()) return { block: true, reason: 'Tool unavailable for this turn', terminate: true };
@@ -491,6 +567,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
               ttlSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 120 })) }, { additionalProperties: false }),
             async execute() { return textResult('Scene delivery is unavailable in chat.'); },
           }),
+          compactContextTool(() => ({ text: 'Manual context compaction is only available on the main conversation.', isError: true })),
           spawnSubagentTool(principal, () => ({ text: 'Nested subagents are not permitted.', isError: true })),
         ];
         const bash = bindBash?.(activeSignal);
@@ -500,8 +577,8 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
         const settingsManager = SettingsManager.inMemory();
         const extensionFactories: ExtensionFactory[] = [pi => {
           pi.on('session_before_compact', event => {
-            const compact = pool.compactionModel();
-            return compactPersonalTimeline(event, store, compact.model, compact.apiKey);
+            const compactTarget = resolveSessionCompactionModel(subagentSession!, { activeAlias: target.alias });
+            return compactPersonalTimeline(event, store, compactTarget);
           });
           pi.on('tool_call', () => {
             if (!permitted()) return { block: true, reason: 'Tool unavailable for this turn', terminate: true };
@@ -787,7 +864,22 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
       indexRecords();
       try { await flushPendingReports(entry); }
       catch { entry.lastSettledLeafId = settledLeafId(session.sessionManager); }
+      const pendingCompaction = entry.pendingCompaction;
+      entry.pendingCompaction = undefined;
       entry.active = undefined;
+      if (pendingCompaction && !failure && !shutdown.signal.aborted && !signal.aborted) {
+        try {
+          await runSessionCompaction(entry, principal, {
+            instructions: pendingCompaction.instructions,
+            keepRecentTokens: pendingCompaction.keepRecentTokens,
+            model: pendingCompaction.modelAlias,
+          }, signal, true);
+        } catch {
+          if (!shutdown.signal.aborted) {
+            console.warn(JSON.stringify({ event: 'post_turn_compaction_failed', principalId: principal }));
+          }
+        }
+      }
     }
 
     if (active.steer) {
@@ -805,6 +897,114 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     return finish(first, first.superseded ? undefined : failure);
   }
 
+  async function runSessionCompaction(
+    entry: SessionEntry,
+    principal: string,
+    options: { instructions?: string; model?: string; keepRecentTokens?: number },
+    externalSignal: AbortSignal,
+    recordTelemetry: boolean,
+  ): Promise<CompactResult> {
+    if (shutdown.signal.aborted) throw new AgentTurnError('aborted');
+    if (externalSignal.aborted) throw abortError(externalSignal);
+    const { session } = entry;
+    const branch = session.sessionManager.getBranch();
+    if (!branch.length) return { compacted: false, principalId: principal, reason: 'nothing_to_compact' };
+    if (branch.at(-1)?.type === 'compaction') return { compacted: false, principalId: principal, reason: 'already_compacted' };
+
+    const target = resolveSessionCompactionModel(session, { explicitAlias: options.model });
+    const baseKeepRecent = session.settingsManager.getCompactionSettings(session.model).keepRecentTokens;
+    const estimatedTokens = session.sessionManager.buildSessionProjection().messages
+      .filter(message => message.role !== 'system')
+      .reduce((sum, message) => sum + estimateTokens(message), 0);
+    const initialKeepRecent = options.keepRecentTokens !== undefined
+      ? options.keepRecentTokens
+      : Math.min(4000, Math.floor(estimatedTokens / 2));
+
+    const signal = AbortSignal.any([shutdown.signal, externalSignal]);
+    const abortCompaction = () => session.abortCompaction();
+    signal.addEventListener('abort', abortCompaction, { once: true });
+    const span = recordTelemetry && exporter
+      ? exporter.start('compaction', {
+        'user.id': principal,
+        'session.id': principal,
+        'langfuse.user.id': principal,
+        'langfuse.session.id': principal,
+        'langfuse.trace.name': 'homeview-compact',
+        reason: 'manual',
+        'homeview.model.alias': target.alias,
+        'gen_ai.request.model': `${target.provider}/${target.modelId}`,
+      })
+      : undefined;
+
+    entry.manualCompactionModelAlias = options.model ?? target.alias;
+    const attempt = async (keepRecentTokens: number) => {
+      session.settingsManager.applyOverrides({ compaction: { keepRecentTokens } });
+      return session.compact(options.instructions);
+    };
+    try {
+      let result: Awaited<ReturnType<AgentSession['compact']>>;
+      try {
+        result = await attempt(initialKeepRecent);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '';
+        if (message === 'Already compacted') {
+          span?.end({ compacted: false, reason: 'already_compacted' }, false);
+          return { compacted: false, principalId: principal, reason: 'already_compacted' };
+        }
+        if (message === 'Nothing to compact (session too small)') {
+          if (options.keepRecentTokens === undefined && initialKeepRecent > 0) {
+            try {
+              result = await attempt(0);
+            } catch (retryError) {
+              const retryMessage = retryError instanceof Error ? retryError.message : '';
+              if (retryMessage === 'Nothing to compact (session too small)') {
+                span?.end({ compacted: false, reason: 'nothing_to_compact' }, false);
+                return { compacted: false, principalId: principal, reason: 'nothing_to_compact' };
+              }
+              throw retryError;
+            }
+          } else {
+            span?.end({ compacted: false, reason: 'nothing_to_compact' }, false);
+            return { compacted: false, principalId: principal, reason: 'nothing_to_compact' };
+          }
+        } else {
+          throw error;
+        }
+      }
+      entry.lastSettledLeafId = settledLeafId(session.sessionManager);
+      const details = result.details as { extractedMemoriesCount?: number; model?: string; modelAlias?: string } | undefined;
+      const modelAlias = details?.modelAlias ?? target.alias;
+      const model = details?.model ?? `${target.provider}/${target.modelId}`;
+      const extractedMemoriesCount = details?.extractedMemoriesCount ?? 0;
+      span?.end({
+        compacted: true,
+        tokensBefore: result.tokensBefore,
+        ...(result.estimatedTokensAfter !== undefined && { estimatedTokensAfter: result.estimatedTokensAfter }),
+        extractedMemoriesCount,
+        'homeview.model.alias': modelAlias,
+        'gen_ai.response.model': model,
+      }, false);
+      return {
+        compacted: true,
+        principalId: principal,
+        modelAlias,
+        model,
+        tokensBefore: result.tokensBefore,
+        ...(result.estimatedTokensAfter !== undefined && { estimatedTokensAfter: result.estimatedTokensAfter }),
+        extractedMemoriesCount,
+        summary: result.summary,
+      };
+    } catch (error) {
+      span?.end({}, true);
+      if (signal.aborted) throw abortError(signal);
+      throw error instanceof AgentTurnError ? error : new AgentTurnError('model_error');
+    } finally {
+      entry.manualCompactionModelAlias = undefined;
+      session.settingsManager.applyOverrides({ compaction: { keepRecentTokens: baseKeepRecent } });
+      signal.removeEventListener('abort', abortCompaction);
+    }
+  }
+
   const run: Runner = (turn, signal, onEvent) => {
     if (shutdown.signal.aborted) return Promise.reject(new AgentTurnError('aborted'));
     if (signal.aborted) return Promise.reject(abortError(signal));
@@ -817,6 +1017,18 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
   run.principalId = principalFor;
   run.automation = automation;
   run.hasModelAlias = alias => pool.hasAlias(alias);
+  run.compact = (request: CompactRequest, signal: AbortSignal) => {
+    if (shutdown.signal.aborted) return Promise.reject(new AgentTurnError('aborted'));
+    if (signal.aborted) return Promise.reject(abortError(signal));
+    const principal = request.principalId;
+    if (running.has(principal)) return Promise.reject(new AgentTurnError('capacity'));
+    const pending = (async () => {
+      const entry = await acquireSession(principal);
+      return runSessionCompaction(entry, principal, request, signal, true);
+    })().finally(() => running.delete(principal));
+    running.set(principal, pending);
+    return pending;
+  };
   run.runSubagent = (request, signal) => executeSubagent(request, signal);
   run.steer = (turn, signal, onEvent) => {
     const principal = principalFor(turn);

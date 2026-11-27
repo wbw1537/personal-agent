@@ -30,13 +30,21 @@ and pass the same secret to the Surface Runtime. The Agent serves
   in a private, absolute directory owned by the service.
 - For multi-model routing on the single foreground timeline, configure
   `HOMEVIEW_PI_MODELS` (JSON) or `HOMEVIEW_PI_MODELS_FILE` (JSON file path)
-  with named aliases (`provider`, `model`, optional `thinkingLevel`,
-  `maxTokens`, `baseUrl`, `apiKeyEnv`, `apiKeyFile`, `fallback`) plus optional
-  `HOMEVIEW_PI_ROUTES` (`voice`, `text`, `trigger`, `subagent`, `compact`).
+  with optional top-level `contextWindow` (or `HOMEVIEW_PI_CONTEXT_WINDOW` to
+  cap every model's compaction window, e.g. `272000`), named aliases
+  (`provider`, `model`, optional `thinkingLevel`, `maxTokens`, `contextWindow`,
+  `baseUrl`, `apiKeyEnv`, `apiKeyFile`, `fallback`) plus optional
+  `HOMEVIEW_PI_ROUTES` (`voice`, `text`, `trigger`, `subagent`).
   The Agent registers a Pi SDK virtual router (`homeview-router/auto`) that
   routes voice turns to `voice`, text-only turns to `text`, explicit per-turn
-  `model` overrides to the named alias, keeps tool continuations sticky, and
-  walks `fallback` chains automatically on `retry`.
+  `model` overrides to the named alias, keeps tool continuations sticky,
+  walks `fallback` chains automatically on `retry`, and runs both automatic
+  and manual compaction on whichever model is currently working in that session.
+- Manual context compaction is available both via `POST /v1/compact` (Bearer
+  authenticated with `HOMEVIEW_AGENT_TOKEN`, serialized per principal through
+  the mailbox, accepting optional `principalId`, `sessionId`, `instructions`,
+  `model`, and `keepRecentTokens`) and via the `compact_context` tool (which
+  schedules post-turn compaction on the active working model).
 - Background triggers (`POST /internal/v1/triggers`, accepting any validated
   source matching `^[a-z][a-z0-9_-]{0,31}$` except reserved `schedule`) and
   `spawn_subagent` run asynchronously in isolated in-memory subagents without

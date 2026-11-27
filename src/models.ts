@@ -27,7 +27,6 @@ const routesSchema = z.strictObject({
   text: aliasSchema.optional(),
   trigger: aliasSchema.optional(),
   subagent: aliasSchema.optional(),
-  compact: aliasSchema.optional(),
 });
 
 const modelsMapSchema = z.record(aliasSchema, modelSpecSchema).refine(
@@ -36,7 +35,11 @@ const modelsMapSchema = z.record(aliasSchema, modelSpecSchema).refine(
 );
 
 const modelsFileSchema = z.union([
-  z.strictObject({ models: modelsMapSchema, routes: routesSchema.optional() }),
+  z.strictObject({
+    contextWindow: z.number().int().min(4096).max(4_000_000).optional(),
+    models: modelsMapSchema,
+    routes: routesSchema.optional(),
+  }),
   modelsMapSchema,
 ]);
 
@@ -46,7 +49,6 @@ export type ModelRoutes = {
   text: string;
   trigger: string;
   subagent: string;
-  compact: string;
 };
 export type ResolvedModel = {
   alias: string;
@@ -73,7 +75,11 @@ export interface ModelPool {
   resolveAlias(alias: string): ResolvedModel;
   routeForTurn(turn: Turn): ResolvedModel;
   routeForSubagent(options: { model?: string; isTrigger?: boolean }): ResolvedModel;
-  compactionModel(): ResolvedModel;
+  resolveWorkingModel(hints?: {
+    alias?: string;
+    model?: { provider: string; id: string };
+    messages?: readonly ModelRouteRequest['messages'][number][];
+  }): ResolvedModel;
 }
 
 function validateBaseUrl(raw: string, provider: string, requireCompatProvider: boolean) {
@@ -152,6 +158,7 @@ function routeAliasFromMeta(text: string, entries: Map<string, ResolvedModel>, r
 export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelRuntime): Promise<ModelPool> {
   let rawSpecs: Record<string, ModelSpec>;
   let rawRoutes: z.infer<typeof routesSchema> = {};
+  let fileContextWindow: number | undefined;
   let legacyMode = false;
 
   if (env.HOMEVIEW_PI_MODELS || env.HOMEVIEW_PI_MODELS_FILE) {
@@ -164,9 +171,10 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     const parsed = modelsFileSchema.parse(parsedJson);
     if ('models' in parsed && typeof parsed.models === 'object' && parsed.models !== null
       && !('provider' in parsed.models)) {
-      const container = parsed as { models: Record<string, ModelSpec>; routes?: z.infer<typeof routesSchema> };
+      const container = parsed as { contextWindow?: number; models: Record<string, ModelSpec>; routes?: z.infer<typeof routesSchema> };
       rawSpecs = container.models;
       rawRoutes = container.routes ?? {};
+      fileContextWindow = container.contextWindow;
     } else {
       rawSpecs = parsed as Record<string, ModelSpec>;
     }
@@ -191,6 +199,9 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
       },
     };
   }
+
+  const envContextWindow = parseOptionalInt(env.HOMEVIEW_PI_CONTEXT_WINDOW, 'HOMEVIEW_PI_CONTEXT_WINDOW', 4096, 4_000_000);
+  const globalContextWindow = envContextWindow ?? fileContextWindow;
 
   if (env.HOMEVIEW_PI_ROUTES) {
     let parsedRoutes: unknown;
@@ -222,10 +233,38 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
         name: spec.model,
         input: ['text'],
         reasoning: spec.thinkingLevel !== 'off',
-        contextWindow: spec.contextWindow ?? 32_768,
+        contextWindow: spec.contextWindow ?? globalContextWindow ?? 32_768,
         maxTokens: spec.maxTokens ?? 16_384,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       })),
+    });
+  }
+
+  // Apply configured contextWindow caps to built-in providers so Pi's auto-compaction
+  // threshold and getContextUsage() enforce the pool limit across all routed models.
+  const builtinProviderModels = new Map<string, Map<string, Model<Api>>>();
+  const providersNeedingWindowOverride = new Set<string>();
+  for (const spec of Object.values(rawSpecs)) {
+    if (spec.baseUrl) continue;
+    const physical = modelRuntime.getPhysicalModel(spec.provider, spec.model);
+    if (!physical) continue;
+    const cap = spec.contextWindow ?? globalContextWindow;
+    const effectiveWindow = cap !== undefined ? Math.min(physical.contextWindow, cap) : physical.contextWindow;
+    if (effectiveWindow < physical.contextWindow) providersNeedingWindowOverride.add(spec.provider);
+    let group = builtinProviderModels.get(spec.provider);
+    if (!group) {
+      group = new Map();
+      builtinProviderModels.set(spec.provider, group);
+    }
+    const existing = group.get(spec.model);
+    const mergedWindow = existing ? Math.min(existing.contextWindow, effectiveWindow) : effectiveWindow;
+    group.set(spec.model, { ...physical, contextWindow: mergedWindow });
+  }
+  for (const providerId of providersNeedingWindowOverride) {
+    const models = [...(builtinProviderModels.get(providerId)?.values() ?? [])];
+    if (!models.length) continue;
+    modelRuntime.registerProvider(providerId, {
+      models: models.map(({ headers: _headers, ...rest }) => rest),
     });
   }
 
@@ -280,7 +319,6 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     text: textAlias,
     trigger: pickRoute(rawRoutes.trigger, 'trigger', textAlias),
     subagent: pickRoute(rawRoutes.subagent, 'subagent', textAlias),
-    compact: pickRoute(rawRoutes.compact, 'compact', voiceAlias),
   };
 
   const minContextWindow = Math.min(...[...entries.values()].map(entry => entry.model.contextWindow || 32_768));
@@ -288,6 +326,20 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
 
   const findByModel = (model?: { provider: string; id: string }) =>
     model && [...entries.values()].find(entry => entry.provider === model.provider && entry.modelId === model.id);
+
+  const resolveWorkingModel: ModelPool['resolveWorkingModel'] = hints => {
+    if (hints?.alias && entries.has(hints.alias)) return entries.get(hints.alias)!;
+    const matched = findByModel(hints?.model);
+    if (matched) return matched;
+    if (hints?.messages?.length) {
+      const userText = latestTurnMetaText(hints.messages);
+      if (userText) {
+        const routedAlias = routeAliasFromMeta(userText, entries, routes);
+        if (entries.has(routedAlias)) return entries.get(routedAlias)!;
+      }
+    }
+    return entries.get(routes.text)!;
+  };
 
   modelRuntime.registerVirtualModel({
     provider: 'homeview-router',
@@ -300,8 +352,12 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     route(request: ModelRouteRequest<RouterState>) {
       const currentState = request.state;
       if (request.reason === 'direct') {
-        const compact = entries.get(routes.compact)!;
-        return { model: compact.model, thinkingLevel: compact.thinkingLevel, state: currentState };
+        const active = resolveWorkingModel({
+          alias: currentState?.alias,
+          model: request.previous?.model,
+          messages: request.messages,
+        });
+        return { model: active.model, thinkingLevel: active.thinkingLevel, state: currentState };
       }
       if (request.reason === 'retry') {
         const failedAlias = currentState?.alias ?? findByModel(request.failed?.model)?.alias ?? defaultAlias;
@@ -365,6 +421,6 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
       if (model && entries.has(model)) return entries.get(model)!;
       return entries.get(isTrigger ? routes.trigger : routes.subagent)!;
     },
-    compactionModel: () => entries.get(routes.compact)!,
+    resolveWorkingModel,
   };
 }

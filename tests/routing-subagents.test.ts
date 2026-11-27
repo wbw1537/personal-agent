@@ -6,9 +6,12 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
+import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
+import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { AutomationStore } from '../src/automation.js';
 import type { ProactiveEvent } from '../src/contract.js';
 import { agentServer, parseJsonTurnTimeoutMs, parseSubagentTimeoutMs } from '../src/http.js';
+import { loadModelPool } from '../src/models.js';
 import { piRunner } from '../src/pi.js';
 
 const token = 'routing-subagents-fixture-token';
@@ -130,7 +133,7 @@ test('VirtualModel routes voice, text, explicit model overrides, sticky continua
       heavy: { provider: 'deep-provider', model: 'neon-fixture', thinkingLevel: 'high', baseUrl: deepUrl + '/v1',
         apiKeyEnv: 'DEEP_KEY', fallback: 'default' },
     },
-    routes: { voice: 'voice', text: 'default', trigger: 'default', subagent: 'default', compact: 'voice' },
+    routes: { voice: 'voice', text: 'default', trigger: 'default', subagent: 'default' },
   }));
 
   const run = await piRunner({
@@ -223,15 +226,17 @@ test('fork-context async subagent inherits settled history, notifies directly, s
       // Verify the subagent inherited the settled conversation context!
       const allText = body.messages.map((m: { content: string | { type: string; text: string }[] }) => plain(m.content)).join('\n');
       assert.match(allText, /secret-project-alpha/);
-      // Try nested spawn_subagent + notify_user
+      // Try nested spawn_subagent, disallowed compact_context, and notify_user
       return sseReply(res, body.model, undefined, [
         { name: 'spawn_subagent', args: { task: 'nested forbidden' } },
+        { name: 'compact_context', args: { instructions: 'forbidden in subagent' } },
         { name: 'notify_user', args: { urgency: 'normal', text: 'Alpha investigation complete: ALPHA_REPORT_VERIFIED', speakText: '' } },
       ]);
     }
-    // Verify nested spawn_subagent was blocked
-    const toolTexts = body.messages.slice(-2).map((m: { content: string | { type: string; text: string }[] }) => plain(m.content));
+    // Verify nested spawn_subagent and subagent compact_context were blocked
+    const toolTexts = body.messages.slice(-3).map((m: { content: string | { type: string; text: string }[] }) => plain(m.content));
     assert.ok(toolTexts.some((txt: string) => /Nested subagents are not permitted/.test(txt)));
+    assert.ok(toolTexts.some((txt: string) => /Manual context compaction is only available on the main conversation/.test(txt)));
     sseReply(res, body.model, 'Summary: ALPHA_REPORT_VERIFIED');
   });
 
@@ -432,4 +437,243 @@ test('timeout parsers and self-fallback detection validate configuration strictl
     }),
     K: 'fixture-key',
   }), /unknown fallback/);
+});
+
+test('pool contextWindow caps built-in models (272k) across ModelRuntime and VirtualModel', async () => {
+  const runtime = await ModelRuntime.create({
+    credentials: new InMemoryCredentialStore(),
+    modelsPath: null,
+    refreshOnCreate: false,
+  });
+  const pool = await loadModelPool({
+    HOMEVIEW_PI_MODELS: JSON.stringify({
+      contextWindow: 272_000,
+      models: {
+        voice: { provider: 'deepseek', model: 'deepseek-flash', thinkingLevel: 'off', fallback: 'default' },
+        default: { provider: 'google', model: 'gemini-4-hydrogen', thinkingLevel: 'medium', fallback: 'voice' },
+        heavy: { provider: 'google', model: 'gemini-4-neon', thinkingLevel: 'high', fallback: 'default' },
+      },
+      routes: { voice: 'voice', text: 'default', trigger: 'default', subagent: 'default' },
+    }),
+    HOMEVIEW_PI_DEEPSEEK_API_KEY: 'fixture-deepseek-key',
+    HOMEVIEW_PI_GOOGLE_API_KEY: 'fixture-google-key',
+  }, runtime);
+
+  assert.equal(pool.minContextWindow, 272_000);
+  assert.equal(pool.virtualModel.contextWindow, 272_000);
+  for (const alias of ['voice', 'default', 'heavy']) {
+    const resolved = pool.resolveAlias(alias);
+    assert.equal(resolved.model.contextWindow, 272_000);
+    assert.equal(runtime.getPhysicalModel(resolved.provider, resolved.modelId)?.contextWindow, 272_000);
+  }
+});
+
+test('POST /v1/compact and compact_context tool compact on the currently working model and serialize safely', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'homeview-manual-compact-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const compactionCalls: { model: string; kind: 'distill' | 'summary'; customInstructions?: string }[] = [];
+  const slowTurnStarted = Promise.withResolvers<void>();
+  const releaseSlowTurn = Promise.withResolvers<void>();
+  t.after(() => releaseSlowTurn.resolve());
+
+  const handleModelRequest = async (req: import('node:http').IncomingMessage, res: ServerResponse) => {
+    const body = await readJson(req);
+    const system = body.messages.filter((m: { role: string }) => m.role === 'system')
+      .map((m: { content: string | { type: string; text: string }[] }) => plain(m.content)).join('\n');
+    const last = body.messages.at(-1)!;
+    const text = plain(last.content);
+
+    if (/Distill new durable memories/.test(system)) {
+      compactionCalls.push({ model: body.model, kind: 'distill' });
+      return sseReply(res, body.model, '[]');
+    }
+    if (/personal-assistant timeline summary/.test(system)) {
+      const payload = JSON.parse(text) as { customInstructions?: string };
+      compactionCalls.push({ model: body.model, kind: 'summary', customInstructions: payload.customInstructions });
+      return sseReply(res, body.model, `Summary by ${body.model}${payload.customInstructions ? ` [${payload.customInstructions}]` : ''}`);
+    }
+    if (last.role === 'user' && text.includes('slow foreground turn')) {
+      slowTurnStarted.resolve();
+      await releaseSlowTurn.promise;
+      return sseReply(res, body.model, 'slow turn completed cleanly');
+    }
+    if (last.role === 'user' && text.includes('please compact via tool')) {
+      return sseReply(res, body.model, undefined, [{
+        name: 'compact_context',
+        args: { instructions: 'keep project omega' },
+      }]);
+    }
+    if (last.role === 'tool') {
+      return sseReply(res, body.model, '好的，本轮结束后立即压缩。');
+    }
+    if (last.role === 'user' && text.includes('check summary after tool')) {
+      const all = body.messages.map((m: { content: string | { type: string; text: string }[] }) => plain(m.content)).join('\n');
+      return sseReply(res, body.model, all.includes('keep project omega') ? 'saw_omega_summary' : 'missing_omega_summary');
+    }
+    sseReply(res, body.model, 'reply:' + body.model);
+  };
+
+  const fastServer = createServer((req, res) => { void handleModelRequest(req, res); });
+  const deepServer = createServer((req, res) => { void handleModelRequest(req, res); });
+  const fastUrl = await listen(t, fastServer);
+  const deepUrl = await listen(t, deepServer);
+
+  const run = await piRunner({
+    HOMEVIEW_PI_MODELS: JSON.stringify({
+      contextWindow: 272_000,
+      models: {
+        voice: { provider: 'fast-provider', model: 'flash-fixture', thinkingLevel: 'off', baseUrl: fastUrl + '/v1', apiKeyEnv: 'K' },
+        default: { provider: 'deep-provider', model: 'hydrogen-fixture', thinkingLevel: 'medium', baseUrl: deepUrl + '/v1', apiKeyEnv: 'K' },
+        heavy: { provider: 'deep-provider', model: 'neon-fixture', thinkingLevel: 'high', baseUrl: deepUrl + '/v1', apiKeyEnv: 'K' },
+      },
+      routes: { voice: 'voice', text: 'default', trigger: 'default', subagent: 'default' },
+    }),
+    HOMEVIEW_PI_SESSION_DIR: dir,
+    K: 'fixture-key',
+    HOMEVIEW_DEFAULT_PRINCIPAL: 'wbw1537',
+  });
+  t.after(() => run.close?.());
+  const base = await listen(t, agentServer(run, token));
+
+  const postTurn = (body: object) => fetch(base + '/v1/turn', {
+    method: 'POST', headers: agentAuth,
+    body: JSON.stringify({ version: 1, sessionId: 'test-manual', request: 'chat', ...body }),
+  });
+  const postCompact = (body: object, headers: Record<string, string> = agentAuth) => fetch(base + '/v1/compact', {
+    method: 'POST', headers, body: JSON.stringify(body),
+  });
+
+  // 1. Auth & validation checks
+  assert.equal((await postCompact({}, { 'Content-Type': 'application/json' })).status, 401);
+  assert.equal((await postCompact({ principalId: 'test-manual', model: 'bogus' })).status, 400);
+
+  // 2. Empty session -> nothing_to_compact
+  const emptyRes = await postCompact({ principalId: 'test-manual' });
+  assert.equal(emptyRes.status, 200);
+  assert.deepEqual(await emptyRes.json(), { compacted: false, principalId: 'test-manual', reason: 'nothing_to_compact' });
+
+  // 3. Two text turns (default = hydrogen-fixture) -> manual compact uses hydrogen-fixture & passes instructions
+  assert.equal((await postTurn({ text: 'First text turn about alpha.', inputMode: 'text', replyModes: ['text'] })).status, 200);
+  assert.equal((await postTurn({ text: 'Second text turn about beta.', inputMode: 'text', replyModes: ['text'] })).status, 200);
+
+  const compactDefault = await postCompact({ principalId: 'test-manual', instructions: 'preserve alpha' });
+  assert.equal(compactDefault.status, 200);
+  const compactDefaultBody = await compactDefault.json();
+  assert.equal(compactDefaultBody.compacted, true);
+  assert.equal(compactDefaultBody.modelAlias, 'default');
+  assert.equal(compactDefaultBody.model, 'deep-provider/hydrogen-fixture');
+  assert.match(compactDefaultBody.summary, /Summary by hydrogen-fixture \[preserve alpha\]/);
+
+  // 4. Repeat immediately -> already_compacted
+  const repeatRes = await postCompact({ principalId: 'test-manual' });
+  assert.equal(repeatRes.status, 200);
+  assert.deepEqual(await repeatRes.json(), { compacted: false, principalId: 'test-manual', reason: 'already_compacted' });
+
+  // 5. Switch working model to voice (flash-fixture), and test serialization with an in-flight turn
+  const inFlightTurn = postTurn({ text: 'slow foreground turn', inputMode: 'speech', replyModes: ['text', 'speech'] });
+  await slowTurnStarted.promise;
+  const queuedCompact = postCompact({ principalId: 'test-manual', instructions: 'voice compact' });
+  await delay(30);
+  releaseSlowTurn.resolve();
+
+  const [turnDone, voiceCompactRes] = await Promise.all([inFlightTurn, queuedCompact]);
+  assert.equal(turnDone.status, 200);
+  assert.equal((await turnDone.json()).text, 'slow turn completed cleanly');
+  assert.equal(voiceCompactRes.status, 200);
+  const voiceCompactBody = await voiceCompactRes.json();
+  assert.equal(voiceCompactBody.compacted, true);
+  assert.equal(voiceCompactBody.modelAlias, 'voice');
+  assert.equal(voiceCompactBody.model, 'fast-provider/flash-fixture');
+
+  // 6. Explicit model override (heavy = neon-fixture)
+  assert.equal((await postTurn({ text: 'Another turn before heavy compact.', inputMode: 'speech', replyModes: ['text', 'speech'] })).status, 200);
+  const heavyCompactRes = await postCompact({ principalId: 'test-manual', model: 'heavy' });
+  assert.equal(heavyCompactRes.status, 200);
+  const heavyCompactBody = await heavyCompactRes.json();
+  assert.equal(heavyCompactBody.compacted, true);
+  assert.equal(heavyCompactBody.modelAlias, 'heavy');
+  assert.equal(heavyCompactBody.model, 'deep-provider/neon-fixture');
+
+  // 7. Agent tool compact_context during a default text turn runs post-turn on hydrogen-fixture
+  assert.equal((await postTurn({ text: 'Discuss project omega details.', inputMode: 'text', replyModes: ['text'] })).status, 200);
+  const toolTurn = await postTurn({ text: 'please compact via tool', inputMode: 'text', replyModes: ['text'] });
+  assert.equal(toolTurn.status, 200);
+  assert.equal((await toolTurn.json()).text, '好的，本轮结束后立即压缩。');
+
+  const verifyAfterTool = await postTurn({ text: 'check summary after tool', inputMode: 'text', replyModes: ['text'] });
+  assert.equal(verifyAfterTool.status, 200);
+  assert.equal((await verifyAfterTool.json()).text, 'saw_omega_summary');
+
+  const summaryModels = compactionCalls.filter(c => c.kind === 'summary').map(c => c.model);
+  assert.deepEqual(summaryModels, ['hydrogen-fixture', 'flash-fixture', 'neon-fixture', 'hydrogen-fixture']);
+
+  // Verify persisted JSONL recorded compaction details with model metadata
+  const lines = (await readFile(join(dir, 'test-manual.jsonl'), 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+  const compactions = lines.filter(e => e.type === 'compaction');
+  assert.equal(compactions.length, 4);
+  assert.equal(compactions[0].details.modelAlias, 'default');
+  assert.equal(compactions[1].details.modelAlias, 'voice');
+  assert.equal(compactions[2].details.modelAlias, 'heavy');
+  assert.equal(compactions[3].details.modelAlias, 'default');
+});
+
+test('auto-compaction uses the currently working model rather than a separate compact model', async t => {
+  const compactionModels: string[] = [];
+  const huge = 'Detailed project discussion note. '.repeat(2600);
+  const handleReq = async (req: import('node:http').IncomingMessage, res: ServerResponse) => {
+    const body = await readJson(req);
+    const system = body.messages.filter((m: { role: string }) => m.role === 'system')
+      .map((m: { content: string | { type: string; text: string }[] }) => plain(m.content)).join('\n');
+    const last = body.messages.at(-1)!;
+    const text = plain(last.content);
+    if (/Distill new durable memories/.test(system)) {
+      compactionModels.push('distill:' + body.model);
+      return sseReply(res, body.model, '[]');
+    }
+    if (/personal-assistant timeline summary/.test(system)) {
+      compactionModels.push('summary:' + body.model);
+      return sseReply(res, body.model, 'Auto timeline by ' + body.model);
+    }
+    if (text.includes('trigger threshold')) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const send = (choices: unknown[], usage?: object) => res.write('data: ' + JSON.stringify({
+        id: 'fixture', object: 'chat.completion.chunk', created: 1, model: body.model, choices, usage,
+      }) + '\n\n');
+      send([{ index: 0, delta: { role: 'assistant', content: huge }, finish_reason: null }]);
+      send([{ index: 0, delta: {}, finish_reason: 'stop' }]);
+      send([], { prompt_tokens: 22_000, completion_tokens: 3_000, total_tokens: 25_000 });
+      return res.end('data: [DONE]\n\n');
+    }
+    sseReply(res, body.model, 'ok');
+  };
+  const fastServer = createServer((req, res) => { void handleReq(req, res); });
+  const deepServer = createServer((req, res) => { void handleReq(req, res); });
+  const fastUrl = await listen(t, fastServer);
+  const deepUrl = await listen(t, deepServer);
+
+  const run = await piRunner({
+    HOMEVIEW_PI_MODELS: JSON.stringify({
+      contextWindow: 32_768,
+      models: {
+        voice: { provider: 'fast-provider', model: 'flash-fixture', baseUrl: fastUrl + '/v1', apiKeyEnv: 'K' },
+        default: { provider: 'deep-provider', model: 'hydrogen-fixture', thinkingLevel: 'medium', baseUrl: deepUrl + '/v1', apiKeyEnv: 'K' },
+      },
+      routes: { voice: 'voice', text: 'default' },
+    }),
+    K: 'fixture-key',
+    HOMEVIEW_DEFAULT_PRINCIPAL: 'wbw1537',
+  });
+  t.after(() => run.close?.());
+
+  const ask = (text: string) => run({
+    version: 1, sessionId: 'test-auto-working', request: 'chat', inputMode: 'text', replyModes: ['text'], text, state: {},
+  }, AbortSignal.timeout(8000));
+
+  await ask('Initial user fact.');
+  await ask('trigger threshold');
+  await ask('Continue after auto-compaction');
+
+  assert.ok(compactionModels.includes('summary:hydrogen-fixture'), 'auto-compaction must run on the working default model');
+  assert.ok(!compactionModels.some(m => m.includes('flash-fixture')), 'voice model must not be called for text-lane compaction');
 });

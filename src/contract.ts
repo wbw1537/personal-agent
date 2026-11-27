@@ -94,10 +94,42 @@ export type TurnStreamEvent =
   // Internal delivery notifications, consumed by the HTTP stream.
   | { type: 'speech_cancel' }
   | { type: 'superseded'; output: Output };
+export const compactInput = z.strictObject({
+  principalId: z.string().regex(principalPattern).optional(),
+  sessionId: z.string().regex(/^[a-z0-9-]{1,80}$/).optional(),
+  instructions: z.string().trim().min(1).max(2000).optional(),
+  model: z.string().regex(modelAliasPattern).optional(),
+  keepRecentTokens: z.number().int().min(0).max(64_000).optional(),
+});
+export type CompactInput = z.infer<typeof compactInput>;
+export type CompactRequest = {
+  principalId: string;
+  instructions?: string;
+  model?: string;
+  keepRecentTokens?: number;
+};
+export type CompactResult =
+  | {
+    compacted: true;
+    principalId: string;
+    modelAlias: string;
+    model: string;
+    tokensBefore: number;
+    estimatedTokensAfter?: number;
+    extractedMemoriesCount: number;
+    summary: string;
+  }
+  | {
+    compacted: false;
+    principalId: string;
+    reason: 'already_compacted' | 'nothing_to_compact';
+  };
+
 export type TurnEventListener = (event: TurnStreamEvent) => void;
 export type Runner = ((turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output>) & {
   principalId?: (turn: Turn) => string;
   steer?: (turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output> | undefined;
+  compact?: (request: CompactRequest, signal: AbortSignal) => Promise<CompactResult>;
   runSubagent?: (request: SubagentRequest, signal: AbortSignal) => Promise<SubagentResult>;
   hasModelAlias?: (alias: string) => boolean;
   close?: () => Promise<void>;
