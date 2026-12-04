@@ -70,7 +70,7 @@ function finishTools(message: Message): Message {
     ? { ...call, running: false, isError: true } : call) };
 }
 
-function Console({ locked }: { locked: () => void }) {
+function Console({ locked, showLogout }: { locked: () => void; showLogout: boolean }) {
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [episodes, setEpisodes] = useState<Episode[]>([]);
   const [nextBefore, setNextBefore] = useState<string>();
@@ -329,8 +329,8 @@ function Console({ locked }: { locked: () => void }) {
   return <div className="console">
     <header className="topbar">
       <Brand />
-      <button type="button" className="icon-button logout" aria-label="退出" title="退出"
-        onClick={logout} disabled={loggingOut}><Icon name="logout" /></button>
+      {showLogout && <button type="button" className="icon-button logout" aria-label="退出" title="退出"
+        onClick={logout} disabled={loggingOut}><Icon name="logout" /></button>}
     </header>
     <main ref={viewport} className="viewport" aria-label="对话" onScroll={event => {
       const element = event.currentTarget;
@@ -365,20 +365,23 @@ function Console({ locked }: { locked: () => void }) {
 
 export function App() {
   const [auth, setAuth] = useState<'checking' | 'error' | 'locked' | 'unlocked'>('checking');
+  const [trustedLan, setTrustedLan] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const locked = useCallback(() => setAuth('locked'), []);
+  const locked = useCallback(() => { setTrustedLan(false); setAuth('locked'); }, []);
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
     void json<Auth>(authPath, { signal }).then(status => {
-      if (!signal.aborted) setAuth(status.authenticated ? 'unlocked' : 'locked');
+      if (signal.aborted) return;
+      setTrustedLan(status.authMode === 'trusted-lan');
+      setAuth(status.authenticated ? 'unlocked' : 'locked');
     }).catch(() => {
       if (!signal.aborted) setAuth('error');
     });
     return () => controller.abort();
   }, [attempt]);
 
-  if (auth === 'unlocked') return <Console locked={locked} />;
+  if (auth === 'unlocked') return <Console locked={locked} showLogout={!trustedLan} />;
   if (auth === 'locked') return <Unlock unlocked={() => setAuth('unlocked')} />;
   return <main className="unlock">
     <div className="unlock-content">

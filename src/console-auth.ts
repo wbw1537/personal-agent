@@ -8,7 +8,23 @@ const maxAge = absoluteTtl / 1000;
 export const hash = (value: string) => createHash('sha256').update(value).digest();
 
 type Session = { principalId: string; idleUntil: number; expiresAt: number };
-export type ConsoleAuth = { authenticated: false } | { authenticated: true; principalId: string; expiresAt: string };
+export type ConsoleAuthMode = 'token' | 'trusted-lan';
+export type ConsoleAuth =
+  | { authenticated: false }
+  | { authenticated: true; principalId: string; expiresAt: string }
+  | { authenticated: true; principalId: string; authMode: 'trusted-lan' };
+
+export function parseConsoleAuthMode(raw = '', allowedOrigins: ReadonlySet<string>): ConsoleAuthMode {
+  const value = raw.trim().toLowerCase();
+  if (!value || value === 'token') return 'token';
+  if (value === 'trusted-lan') {
+    if (!allowedOrigins.size) {
+      throw new Error('HOMEVIEW_CONSOLE_AUTH_MODE=trusted-lan requires HOMEVIEW_ALLOWED_ORIGINS');
+    }
+    return 'trusted-lan';
+  }
+  throw new Error('Invalid HOMEVIEW_CONSOLE_AUTH_MODE, expected token or trusted-lan');
+}
 
 function authStatus(session: Session): ConsoleAuth {
   return { authenticated: true, principalId: session.principalId,

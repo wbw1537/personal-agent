@@ -56,7 +56,7 @@ export type Proactive = {
   createdAt: string;
 };
 
-export type Auth = { authenticated: boolean };
+export type Auth = { authenticated: boolean; authMode?: 'token' | 'trusted-lan' };
 
 export class HttpError extends Error {
   constructor(readonly status: number) {

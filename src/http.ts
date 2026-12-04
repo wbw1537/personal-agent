@@ -6,7 +6,8 @@ import { compactInput, defaultAgentPrincipal, principalPattern, triggerInput, tu
 import { credential } from './credentials.js';
 import { audioError, audioFromEnv, isAudioPath, type AudioProxy } from './audio.js';
 import { AutomationStore } from './automation.js';
-import { bearerMatches, consoleCookie, ConsoleSessionStore, hash, parseAllowedOrigins } from './console-auth.js';
+import { bearerMatches, consoleCookie, ConsoleSessionStore, hash, parseAllowedOrigins, parseConsoleAuthMode,
+  type ConsoleAuthMode } from './console-auth.js';
 import { consoleStatic } from './console-static.js';
 import { PrincipalMailbox } from './mailbox.js';
 import { privateMemoryDirectory } from './private-storage.js';
@@ -178,7 +179,7 @@ function outboxStream(store: AutomationStore, defaultPrincipal: string) {
 type AutomationOptions = {
   triggerToken?: string; defaultPrincipal?: string; schedulerTickMs?: number; automation?: AutomationStore;
   sseTurnTimeoutMs?: number; jsonTurnTimeoutMs?: number; subagentTimeoutMs?: number;
-  allowedOrigins?: string; consoleDir?: string;
+  allowedOrigins?: string; consoleDir?: string; consoleAuthMode?: ConsoleAuthMode;
 };
 
 export function parseSseTurnTimeoutMs(value: string | number = 90_000) {
@@ -222,6 +223,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
   const jsonTurnTimeoutMs = parseJsonTurnTimeoutMs(options.jsonTurnTimeoutMs);
   const subagentTimeoutMs = parseSubagentTimeoutMs(options.subagentTimeoutMs);
   const allowedOrigins = parseAllowedOrigins(options.allowedOrigins ?? process.env.HOMEVIEW_ALLOWED_ORIGINS);
+  const consoleAuthMode = parseConsoleAuthMode(options.consoleAuthMode ?? process.env.HOMEVIEW_CONSOLE_AUTH_MODE, allowedOrigins);
   const httpsOrigin = [...allowedOrigins].some(origin => origin.startsWith('https:'));
   const sessions = new ConsoleSessionStore(defaultPrincipal);
   const serveConsole = consoleStatic(options.consoleDir ?? (process.env.HOMEVIEW_CONSOLE_DIR || undefined));
@@ -278,9 +280,20 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     }
     const authorized = bearerMatches(req.headers.authorization, bearer);
     const cookie = consoleCookie(req.headers, httpsOrigin);
-    const cookieForbidden = req.headers['sec-fetch-site'] === 'cross-site'
-      || mutatingMethods.has(req.method ?? '') && origin === undefined;
+    const fetchSite = req.headers['sec-fetch-site'];
+    const crossSite = fetchSite === 'cross-site' || fetchSite === 'same-site';
+    const isMutating = mutatingMethods.has(req.method ?? '');
+    const cookieForbidden = crossSite || isMutating && origin === undefined;
+    const trustedLan = consoleAuthMode === 'trusted-lan';
     if (isConsoleAuth) {
+      if (trustedLan && (req.method === 'GET' || req.method === 'POST' || req.method === 'DELETE')) {
+        if (!authorized && (crossSite || isMutating && origin === undefined)) return json(res, 403, { error: 'Forbidden' });
+        if (req.method === 'GET' && !authorized && !sessions.authenticate(cookie.id, false)) {
+          const session = sessions.issue();
+          res.setHeader('Set-Cookie', cookie.set(session.id));
+        }
+        return json(res, 200, { authenticated: true, principalId: defaultPrincipal, authMode: 'trusted-lan' });
+      }
       if (req.method === 'POST') {
         let verified = authorized;
         if (!verified && req.headers['content-type']?.split(';')[0] === 'application/json') {
@@ -305,12 +318,19 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       }
       return json(res, 404, { error: 'Unavailable' });
     }
-    const cookieAuth = !authorized && sessions.authenticate(cookie.id, !cookieForbidden);
-    if (!authorized && !cookieAuth) {
+    const cookieSession = !authorized && sessions.authenticate(cookie.id, !cookieForbidden);
+    const trustedLanAuth = !authorized && trustedLan && !crossSite
+      && (isMutating ? origin !== undefined : (fetchSite === 'same-origin' || origin !== undefined || Boolean(cookieSession)));
+    const browserAuth = Boolean(cookieSession || trustedLanAuth);
+    if (!authorized && !browserAuth) {
+      if (!authorized && trustedLan && crossSite) {
+        if (audioPath) return audioError(res, 403, 'Forbidden');
+        return json(res, 403, { error: 'Forbidden' });
+      }
       if (audioPath) return audioError(res, 401, 'Unauthorized');
       return json(res, 401, { error: 'Unauthorized' });
     }
-    if (cookieAuth && cookieForbidden) return json(res, 403, { error: 'Forbidden' });
+    if (browserAuth && cookieForbidden) return json(res, 403, { error: 'Forbidden' });
     if (isBootstrap) {
       if (!run.console) return json(res, 503, { error: 'Console unavailable' });
       const { timezone, lifecycle, models, presets, routes, a2ui } = run.console.bootstrap;
@@ -332,7 +352,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     if (isOutbox) {
       if (!triggers || store.signal.aborted) return json(res, 503, { error: 'Event stream unavailable' });
       const principal = new URLSearchParams(query).get('principal');
-      if (cookieAuth && principal !== null && principal !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
+      if (browserAuth && principal !== null && principal !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
       return events.open(req, res, query);
     }
     if (audioPath) {
@@ -349,8 +369,8 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       } catch {
         return json(res, 400, { error: 'Invalid compact request' });
       }
-      if (cookieAuth && input.principalId && input.principalId !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
-      const principalId = cookieAuth ? defaultPrincipal : input.principalId
+      if (browserAuth && input.principalId && input.principalId !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
+      const principalId = browserAuth ? defaultPrincipal : input.principalId
         ?? (input.sessionId
           ? mailbox.principalId({ version: 1, sessionId: input.sessionId, text: 'compact', request: 'chat', state: {} })
           : defaultPrincipal);
@@ -389,7 +409,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     let turn: ReturnType<typeof turnInput.parse>;
     try { turn = turnInput.parse(await body(req)); }
     catch { return json(res, 400, { error: 'Invalid turn' }); }
-    if (cookieAuth) {
+    if (browserAuth) {
       if (turn.principalId && turn.principalId !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
       turn.principalId = defaultPrincipal;
     }

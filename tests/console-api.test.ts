@@ -423,3 +423,59 @@ test('console static serves secured navigation and immutable assets while blocki
   const missing = await listen(t, agentServer(runner, token, undefined, { consoleDir: join(root, 'missing') }));
   assert.equal((await fetch(missing + '/')).status, 404);
 });
+
+test('trusted-lan console auth admits same-origin LAN browsers without tokens while enforcing CSRF and principal bounds', async t => {
+  const origin = 'https://console.lan:4443';
+  const seen: string[] = [];
+  const runner: Runner = Object.assign(async (turn: Parameters<Runner>[0]) => {
+    seen.push(turn.principalId ?? '');
+    return { version: 1 as const, text: 'ok' };
+  }, {
+    console: {
+      defaultPrincipal: principal,
+      bootstrap: {
+        timezone: 'Asia/Shanghai', lifecycle: 'episode' as const, models: [], presets: [],
+        routes: { voice: 'voice', text: 'text', trigger: 'text', subagent: 'text' },
+        a2ui: { version: '1.0' as const, catalogId: 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json' },
+      },
+      episodes: async () => ({ episodes: [], hasMore: false }),
+    },
+  });
+  assert.throws(() => agentServer(runner, token, undefined, { consoleAuthMode: 'trusted-lan' }),
+    /HOMEVIEW_ALLOWED_ORIGINS/);
+  assert.throws(() => agentServer(runner, token, undefined, {
+    allowedOrigins: origin, consoleAuthMode: 'invalid' as 'token',
+  }), /Invalid HOMEVIEW_CONSOLE_AUTH_MODE/);
+
+  const base = await listen(t, agentServer(runner, token, undefined, {
+    defaultPrincipal: principal, allowedOrigins: origin, consoleAuthMode: 'trusted-lan',
+  }));
+  // Same-origin browser enters immediately without a token.
+  const authRes = await fetch(base + '/v1/console/auth', { headers: { 'Sec-Fetch-Site': 'same-origin' } });
+  assert.equal(authRes.status, 200);
+  assert.deepEqual(await authRes.json(), { authenticated: true, principalId: principal, authMode: 'trusted-lan' });
+  const cookie = authRes.headers.get('set-cookie')?.split(';', 1)[0];
+  assert.ok(cookie?.startsWith('__Host-pa_session='));
+
+  assert.equal((await fetch(base + '/v1/console/bootstrap', { headers: { 'Sec-Fetch-Site': 'same-origin' } })).status, 200);
+  assert.equal((await fetch(base + '/v1/console/bootstrap', { headers: { Cookie: cookie! } })).status, 200);
+  assert.equal((await fetch(base + '/v1/console/episodes', { headers: { 'Sec-Fetch-Site': 'same-origin' } })).status, 200);
+
+  // Raw requests without browser same-origin proof remain 401; cross-site/disallowed origin remain 403.
+  assert.equal((await fetch(base + '/v1/console/bootstrap')).status, 401);
+  assert.equal((await fetch(base + '/v1/console/bootstrap', { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  assert.equal((await fetch(base + '/v1/console/auth', { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  assert.equal((await postTurn(base, { text: 'no origin' }, {})).status, 401);
+  assert.equal((await postTurn(base, { text: 'evil' }, { Origin: 'https://evil.example' })).status, 403);
+  assert.equal((await postTurn(base, { text: 'cross' }, { Origin: origin, 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+
+  // Same-origin browser POST /v1/turn succeeds pinned to defaultPrincipal; cross-principal is 403.
+  assert.equal((await postTurn(base, { text: 'hi' }, { Origin: origin, 'Sec-Fetch-Site': 'same-origin' })).status, 200);
+  assert.equal((await postTurn(base, { text: 'other', principalId: 'someone-else' },
+    { Origin: origin, 'Sec-Fetch-Site': 'same-origin' })).status, 403);
+  assert.deepEqual(seen, [principal]);
+
+  // Origin-free Bearer clients remain unaffected.
+  assert.equal((await postTurn(base, { text: 'bearer', principalId: 'other-client' }, bearer)).status, 200);
+  assert.deepEqual(seen, [principal, 'other-client']);
+});
