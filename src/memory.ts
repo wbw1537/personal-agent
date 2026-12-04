@@ -1,205 +1,406 @@
-import { randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { defineTool } from '@earendil-works/pi-coding-agent';
-import Type from 'typebox';
-import { initializeFile, privateMemoryDirectory } from './private-storage.js';
+import { initializeFile, privateMemoryDirectory, readPrivateDocument } from './private-storage.js';
+import { memoryBullet, memoryBytes, memorySections, renderMemory, StateDocuments, StateInputError,
+  transaction, utcMonth, workingBytes, type ReflectionChanges, type ReflectionState } from './state-documents.js';
 
-export const memoryCategories = ['profile', 'preference', 'fact', 'commitment', 'device_note', 'episode'] as const;
-export type MemoryCategory = typeof memoryCategories[number];
-export type MemoryInput = { category: MemoryCategory; key: string; content: string; expires_at?: number; source_entry_id?: string };
-type Memory = {
-  id: string; category: MemoryCategory; key: string; content: string; confidence: number;
-  created_at: number; updated_at: number; expires_at: number | null;
+export type Transcript = {
+  entry_id: string; episode_id?: string | null; timestamp: number; role: 'user' | 'assistant'; text: string;
 };
-type Transcript = { entry_id: string; timestamp: number; role: 'user' | 'assistant'; text: string };
 
-const profileBytes = 2048;
+export type Episode = {
+  episode_id: string; principal: string; started_at: number; closed_at: number | null;
+  status: string; summary: string; turn_count: number; updated_at: number;
+  token_estimate: number; wrote_state: number; recent_tail: string; jsonl_path: string | null; managed: number;
+};
 
-function termMatch(term: string, index: string, columns: readonly string[]) {
-  if ([...term].length >= 3) {
-    return {
-      sql: `rowid IN (SELECT rowid FROM ${index} WHERE ${index} MATCH ?)`,
-      values: ['"' + term.replaceAll('"', '""') + '"'],
-    };
-  }
-  const pattern = '%' + term.replace(/[\\%_]/g, '\\$&') + '%';
-  return {
-    sql: '(' + columns.map(column => `${column} LIKE ? ESCAPE '\\'`).join(' OR ') + ')',
-    values: columns.map(() => pattern),
-  };
+export type HistoryMatch = { episode_id: string | null; episode: Episode | null; transcripts: Transcript[] };
+
+export type InboxEvent = {
+  id: string; principal: string; source: string; kind: 'trigger' | 'subagent'; subagent_id: string;
+  status: 'completed' | 'failed'; notified_user: 0 | 1; summary: string; created_at: number;
+  consumed_at: number | null; consumed_episode_id: string | null;
+};
+
+type LegacyMemory = {
+  category: string; key: string; content: string; updated_at: number; expires_at: number | null;
+};
+
+const migrationName = 'four_quadrant_storage_v1';
+const inline = (text: string) => text.replace(/[\s\u0000]+/g, ' ').trim();
+
+function hasTable(db: DatabaseSync, name: string) {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
 }
 
-// The backing tables hold canonical records. Triggers keep each external-content index
-// consistent with its table even when a write is retried.
-function searchIndex(table: 'memories' | 'transcripts', index: string, ...columns: string[]) {
-  const names = columns.join(', ');
-  const values = (row: string) => columns.map(column => row + '.' + column).join(', ');
-  return `
-    CREATE VIRTUAL TABLE IF NOT EXISTS ${index} USING fts5(${names}, content='${table}', tokenize='trigram');
-    CREATE TRIGGER IF NOT EXISTS ${table}_insert AFTER INSERT ON ${table} BEGIN
-      INSERT INTO ${index}(rowid, ${names}) VALUES (new.rowid, ${values('new')});
+function setupSearchIndex(db: DatabaseSync, table: 'episodes' | 'transcripts', column: 'summary' | 'text') {
+  const index = table + '_fts';
+  const schema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(index)?.sql;
+  const rebuild = typeof schema !== 'string' || !/tokenize\s*=\s*['"]?trigram\b/i.test(schema);
+  if (rebuild && schema) db.exec(`DROP TABLE ${index}`);
+  db.exec(`
+    CREATE VIRTUAL TABLE IF NOT EXISTS ${index} USING fts5(${column}, content='${table}', tokenize='trigram');
+    CREATE TRIGGER IF NOT EXISTS ${index}_insert AFTER INSERT ON ${table} BEGIN
+      INSERT INTO ${index}(rowid, ${column}) VALUES (new.rowid, new.${column});
     END;
-    CREATE TRIGGER IF NOT EXISTS ${table}_update AFTER UPDATE ON ${table} BEGIN
-      INSERT INTO ${index}(${index}, rowid, ${names}) VALUES ('delete', old.rowid, ${values('old')});
-      INSERT INTO ${index}(rowid, ${names}) VALUES (new.rowid, ${values('new')});
-    END;`;
+    CREATE TRIGGER IF NOT EXISTS ${index}_update AFTER UPDATE OF ${column} ON ${table} BEGIN
+      INSERT INTO ${index}(${index}, rowid, ${column}) VALUES ('delete', old.rowid, old.${column});
+      INSERT INTO ${index}(rowid, ${column}) VALUES (new.rowid, new.${column});
+    END;
+    CREATE TRIGGER IF NOT EXISTS ${index}_delete AFTER DELETE ON ${table} BEGIN
+      INSERT INTO ${index}(${index}, rowid, ${column}) VALUES ('delete', old.rowid, old.${column});
+    END;
+  `);
+  if (rebuild) db.exec(`INSERT INTO ${index}(${index}) VALUES ('rebuild')`);
+}
+
+function setupSchema(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS doc_revisions (
+      id INTEGER PRIMARY KEY, principal TEXT NOT NULL, doc_name TEXT NOT NULL,
+      content TEXT NOT NULL, bytes INTEGER NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS doc_revisions_recent ON doc_revisions (principal, doc_name, id DESC);
+    CREATE TABLE IF NOT EXISTS doc_pending (
+      doc_name TEXT PRIMARY KEY CHECK (doc_name IN ('MEMORY.md', 'WORKING.md')), content TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS episodes (
+      episode_id TEXT PRIMARY KEY, principal TEXT NOT NULL, started_at INTEGER NOT NULL,
+      closed_at INTEGER, status TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+      turn_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS transcripts (
+      entry_id TEXT PRIMARY KEY, principal TEXT NOT NULL, timestamp INTEGER NOT NULL,
+      role TEXT NOT NULL, text TEXT NOT NULL, episode_id TEXT
+    );
+    CREATE TABLE IF NOT EXISTS inbox_events (
+      id TEXT PRIMARY KEY, principal TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL,
+      subagent_id TEXT, status TEXT NOT NULL CHECK (status IN ('completed', 'failed')),
+      notified_user INTEGER NOT NULL CHECK (notified_user IN (0, 1)), summary TEXT NOT NULL,
+      created_at INTEGER NOT NULL, consumed_at INTEGER, consumed_episode_id TEXT,
+      CHECK (kind='subagent' OR (kind='trigger' AND notified_user=1))
+    );
+    CREATE INDEX IF NOT EXISTS episodes_recent ON episodes (principal, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS inbox_unseen ON inbox_events (principal, created_at, id) WHERE consumed_at IS NULL;
+  `);
+  const columns = db.prepare('PRAGMA table_info(transcripts)').all();
+  if (!columns.some(column => column.name === 'episode_id')) db.exec('ALTER TABLE transcripts ADD COLUMN episode_id TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS transcripts_episode ON transcripts (principal, episode_id, timestamp)');
+  const episodeColumns = new Set(db.prepare('PRAGMA table_info(episodes)').all().map(column => column.name));
+  for (const [name, definition] of Object.entries({
+    token_estimate: 'INTEGER NOT NULL DEFAULT 0', wrote_state: 'INTEGER NOT NULL DEFAULT 0',
+    recent_tail: "TEXT NOT NULL DEFAULT ''", jsonl_path: 'TEXT', managed: 'INTEGER NOT NULL DEFAULT 0',
+  })) {
+    if (!episodeColumns.has(name)) db.exec(`ALTER TABLE episodes ADD COLUMN ${name} ${definition}`);
+  }
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS episodes_active_managed ON episodes (principal)
+    WHERE managed=1 AND status IN ('open', 'reflecting')`);
+  if (hasTable(db, 'transcript_fts')) {
+    db.exec(`
+      DROP TRIGGER IF EXISTS transcripts_insert;
+      DROP TRIGGER IF EXISTS transcripts_update;
+      DROP TRIGGER IF EXISTS transcripts_delete;
+      DROP TABLE transcript_fts;
+    `);
+  }
+  setupSearchIndex(db, 'episodes', 'summary');
+  setupSearchIndex(db, 'transcripts', 'text');
+}
+
+function matchScore(terms: string[], index: 'episodes_fts' | 'transcripts_fts', column: 'summary' | 'text') {
+  const args: string[] = [];
+  const score = terms.map(term => {
+    if ([...term].length >= 3) {
+      args.push('"' + term.replaceAll('"', '""') + '"');
+      return `CASE WHEN rowid IN (SELECT rowid FROM ${index} WHERE ${index} MATCH ?) THEN 1 ELSE 0 END`;
+    }
+    args.push('%' + term.replace(/[\\%_]/g, '\\$&') + '%');
+    return `CASE WHEN ${column} LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END`;
+  }).join(' + ');
+  return { score, args };
 }
 
 export class MemoryStore {
   private readonly db: DatabaseSync;
-  private readonly profilePath?: string;
-  private profile = '';
+  readonly documents: StateDocuments;
 
-  constructor(readonly principal: string, directory?: string) {
-    // Also accept the original v1 session alphabet, which permits a leading hyphen.
+  constructor(readonly principal: string, directory?: string, now = Date.now()) {
+    // The original v1 session alphabet permits a leading hyphen.
     if (!/^(?:[a-z0-9][a-z0-9_-]{0,79}|[a-z0-9-]{1,80})$/.test(principal)) throw new Error('Invalid memory principal');
     const path = directory ? join(directory, principal + '.sqlite3') : ':memory:';
-    if (directory) {
-      initializeFile(path);
-      this.profilePath = join(directory, principal + '.profile.md');
-    }
+    if (directory) initializeFile(path);
     this.db = new DatabaseSync(path);
     try {
-      this.db.exec(`
-        CREATE TABLE IF NOT EXISTS memories (
-          id TEXT PRIMARY KEY, principal TEXT NOT NULL, category TEXT NOT NULL,
-          key TEXT NOT NULL, content TEXT NOT NULL, confidence REAL NOT NULL DEFAULT 1.0,
-          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, expires_at INTEGER,
-          source_entry_id TEXT, deleted_at INTEGER, UNIQUE(principal, key)
-        );
-        CREATE TABLE IF NOT EXISTS transcripts (
-          entry_id TEXT PRIMARY KEY, principal TEXT NOT NULL, timestamp INTEGER NOT NULL,
-          role TEXT NOT NULL, text TEXT NOT NULL
-        );
-        ${searchIndex('memories', 'memories_fts', 'key', 'content')}
-        ${searchIndex('transcripts', 'transcript_fts', 'text')}
-      `);
+      this.db.exec('PRAGMA busy_timeout=5000');
+      this.documents = new StateDocuments(this.db, principal, directory);
+      transaction(this.db, () => setupSchema(this.db));
+      transaction(this.db, () => this.migrateLegacy(directory, now));
+      transaction(this.db, () => this.documents.applyPending());
     } catch (error) {
       this.db.close();
       throw error;
     }
   }
 
-  upsert(input: MemoryInput) {
-    if (!memoryCategories.includes(input.category) || !input.key.trim() || input.key.length > 128
-      || !input.content.trim() || input.content.length > 2000
-      || (input.expires_at !== undefined && !Number.isSafeInteger(input.expires_at))) {
-      throw new Error('Invalid memory');
-    }
-    const now = Date.now();
-    return this.db.prepare(`
-      INSERT INTO memories (id, principal, category, key, content, created_at, updated_at, expires_at, source_entry_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (principal, key) DO UPDATE SET category=excluded.category, content=excluded.content,
-        updated_at=excluded.updated_at, expires_at=excluded.expires_at, source_entry_id=excluded.source_entry_id, deleted_at=NULL
-      RETURNING id, category, key, content, confidence, created_at, updated_at, expires_at
-    `).get(randomUUID(), this.principal, input.category, input.key.trim(), input.content.trim(),
-      now, now, input.expires_at ?? null, input.source_entry_id ?? null) as Memory;
-  }
+  private migrateLegacy(directory: string | undefined, now: number) {
+    if (this.db.prepare('SELECT 1 FROM schema_meta WHERE key=?').get(migrationName)) return;
+    const memoryExists = this.documents.read('MEMORY.md') !== undefined;
+    const workingExists = this.documents.read('WORKING.md') !== undefined;
+    const rows = hasTable(this.db, 'memories') ? this.db.prepare(`
+      SELECT category, key, content, updated_at, expires_at FROM memories WHERE principal=? AND deleted_at IS NULL
+        AND (expires_at IS NULL OR expires_at>?) ORDER BY updated_at DESC, id
+    `).all(this.principal, now) as LegacyMemory[] : [];
+    const profile = directory
+      ? readPrivateDocument(join(directory, this.principal + '.profile.md'), 1_048_576, true) ?? ''
+      : '';
 
-  hasKey(key: string) {
-    return Boolean(this.db.prepare('SELECT 1 FROM memories WHERE principal=? AND key=?').get(this.principal, key));
-  }
-
-  recentKeys() {
-    return this.db.prepare('SELECT key FROM memories WHERE principal=? ORDER BY updated_at DESC LIMIT 50')
-      .all(this.principal).map(row => row.key);
-  }
-
-  forget(idOrKey: string) {
-    const now = Date.now();
-    return this.db.prepare(`
-      UPDATE memories SET deleted_at=?, updated_at=? WHERE principal=? AND deleted_at IS NULL
-        AND id=(SELECT id FROM memories WHERE principal=? AND (id=? OR key=?) ORDER BY id=? DESC LIMIT 1)
-    `).run(now, now, this.principal, this.principal, idOrKey, idOrKey, idOrKey).changes > 0;
-  }
-
-  search(query: string, options: { category?: MemoryCategory; include_transcripts?: boolean; limit?: number } = {}) {
-    const terms = [...new Set(query.replaceAll('\0', '').split(/\s+/).filter(Boolean))].slice(0, 8);
-    if (!terms.length) return { memories: [], transcripts: [] };
-    const limit = Math.min(20, Math.max(1, options.limit ?? 8));
-    const category = options.category ?? null;
-    const memories = this.searchRecords<Memory>(terms, limit, {
-      index: 'memories_fts', columns: ['key', 'content'],
-      select: 'id, category, key, content, confidence, created_at, updated_at, expires_at',
-      from: 'memories WHERE principal=? AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND (? IS NULL OR category=?)',
-      filter: [this.principal, Date.now(), category, category], order: 'updated_at DESC, id',
-    });
-    const transcripts = options.include_transcripts && memories.length < limit
-      ? this.searchRecords<Transcript>(terms, limit - memories.length, {
-        index: 'transcript_fts', columns: ['text'], select: 'entry_id, timestamp, role, text',
-        from: 'transcripts WHERE principal=?', filter: [this.principal], order: 'timestamp DESC, rowid DESC',
-      }) : [];
-    return { memories, transcripts };
-  }
-
-  private searchRecords<T>(terms: string[], limit: number, table: {
-    index: string; columns: string[]; select: string; from: string; filter: (string | number | null)[]; order: string;
-  }) {
-    const matches = terms.map(term => termMatch(term, table.index, table.columns));
-    const where = matches.map(match => match.sql).join(' AND ');
-    const values = matches.flatMap(match => match.values);
-    const exact = this.db.prepare(`
-      SELECT ${table.select} FROM ${table.from} AND ${where} ORDER BY ${table.order} LIMIT ?
-    `).all(...table.filter, ...values, limit) as T[];
-    if (terms.length === 1 || exact.length === limit) return exact;
-
-    // Every full match is already in exact. Rank the remaining records by their partial match count.
-    const score = matches.map(match => `CASE WHEN ${match.sql} THEN 1 ELSE 0 END`).join(' + ');
-    const partial = this.db.prepare(`
-      WITH ranked AS (
-        SELECT ${table.select}, rowid AS rowid, ${score} AS matched_terms FROM ${table.from}
-      )
-      SELECT ${table.select} FROM ranked WHERE matched_terms BETWEEN 1 AND ?
-      ORDER BY matched_terms DESC, ${table.order} LIMIT ?
-    `).all(...values, ...table.filter, terms.length - 1, limit - exact.length) as T[];
-    return [...exact, ...partial];
-  }
-
-  recordTranscript(entry: Transcript) {
-    if (!entry.text.trim()) return;
-    this.db.prepare('INSERT OR IGNORE INTO transcripts (entry_id, principal, timestamp, role, text) VALUES (?, ?, ?, ?, ?)')
-      .run(entry.entry_id, this.principal, entry.timestamp, entry.role, entry.text);
-  }
-
-  getProfile() {
-    if (!this.profilePath) return this.profile;
-    let fd: number;
-    try {
-      fd = openSync(this.profilePath, constants.O_RDONLY | constants.O_NOFOLLOW);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '';
-      throw error;
-    }
-    try {
-      const info = fstatSync(fd);
-      if (!info.isFile() || info.size > profileBytes) throw new Error('Invalid memory profile');
-      return readFileSync(fd, 'utf8');
-    } finally {
-      closeSync(fd);
-    }
-  }
-
-  updateProfile(content: string) {
-    if (Buffer.byteLength(content, 'utf8') > profileBytes) throw new Error('Profile exceeds 2048 UTF-8 bytes');
-    if (!this.profilePath) this.profile = content;
-    else {
-      const temp = this.profilePath + '.' + randomUUID();
-      try {
-        writeFileSync(temp, content, { mode: 0o600, flag: 'wx' });
-        renameSync(temp, this.profilePath);
-      } finally {
-        rmSync(temp, { force: true });
+    const sections: string[][] = memorySections.map(() => []);
+    const pending: LegacyMemory[] = [];
+    function addMemory(section: number, text: string, row: LegacyMemory) {
+      if (memoryExists || !text) {
+        pending.push(row);
+        return;
+      }
+      const bullets = sections[section]!;
+      bullets.push(memoryBullet(text, utcMonth(row.updated_at)));
+      if (Buffer.byteLength(renderMemory(sections)) > memoryBytes) {
+        bullets.pop();
+        pending.push(row);
       }
     }
-    return content;
+
+    let section = 0;
+    for (const line of profile.split(/\r?\n/)) {
+      const body = inline(line);
+      if (!body) continue;
+      if (body.startsWith('## ')) {
+        section = memorySections.findIndex(name => body.slice(3).toLowerCase() === name.toLowerCase());
+        continue;
+      }
+      const row = { key: 'legacy profile', category: 'profile', content: line, updated_at: now, expires_at: null };
+      if (section === -1) pending.push(row);
+      else addMemory(section, body, row);
+    }
+
+    const commitments: LegacyMemory[] = [];
+    for (const row of rows) {
+      if (row.category === 'profile' || row.category === 'preference') {
+        addMemory(row.category === 'profile' ? 0 : 1, inline(row.content), row);
+      } else if (row.category === 'commitment' && !workingExists) commitments.push(row);
+      else pending.push(row);
+    }
+    if (!memoryExists) this.documents.stage('MEMORY.md', renderMemory(sections), migrationName, now);
+
+    const work: string[] = [];
+    const commitmentBytes = commitments.reduce((total, row) => total + Buffer.byteLength(inline(row.content)) + 3, 0);
+    const commitmentBudget = pending.length || commitmentBytes > workingBytes ? workingBytes - 512 : workingBytes;
+    let workBytes = 0;
+    for (const row of commitments) {
+      const line = '- ' + inline(row.content) + '\n';
+      // Reserve space for the archive link when any legacy entries need follow-up.
+      if (workBytes + Buffer.byteLength(line) <= commitmentBudget) {
+        work.push(line);
+        workBytes += Buffer.byteLength(line);
+      } else pending.push(row);
+    }
+    if (pending.length) {
+      const episodeId = this.legacyMigrationEpisodeId;
+      const summary = `Legacy memory migration needs review. ${pending.length} entries are preserved. Reconcile objective facts, device notes and episodes with knowledge-service. Review overflow profile and commitments for the appropriate state document.`;
+      this.ensureEpisode(episodeId, now);
+      this.finishEpisode(episodeId, summary, now);
+      for (const [index, row] of pending.entries()) {
+        const expiry = row.expires_at === null ? '' : '\nLegacy expires_at (Unix ms): ' + row.expires_at;
+        this.recordTranscript({
+          entry_id: `${episodeId}:${index}`, episode_id: episodeId, timestamp: row.updated_at,
+          role: 'assistant', text: `[${row.category}] ${row.key}\n${row.content}${expiry}`,
+        });
+      }
+      work.push(`\n${summary}\nUse history_search with episode_id "${episodeId}" to review the records.\n`);
+    }
+    if (!workingExists) this.documents.stage('WORKING.md', work.join('').trim(), migrationName, now);
+    this.db.prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)').run(migrationName, String(now));
   }
 
-  close() {
-    this.db.close();
+  get legacyMigrationEpisodeId() { return 'legacy-memory-' + this.principal; }
+
+  state() { return this.documents.snapshot(); }
+
+  ensureEpisode(episodeId: string, startedAt = Date.now()) {
+    this.db.prepare(`
+      INSERT OR IGNORE INTO episodes (episode_id, principal, started_at, status, updated_at)
+      VALUES (?, ?, ?, 'open', ?)
+    `).run(episodeId, this.principal, startedAt, startedAt);
   }
+
+  updateEpisodeSummary(episodeId: string, summary: string, now = Date.now()) {
+    this.db.prepare('UPDATE episodes SET summary=?, updated_at=? WHERE principal=? AND episode_id=?')
+      .run(summary, now, this.principal, episodeId);
+  }
+
+  finishEpisode(episodeId: string, summary: string, closedAt = Date.now()) {
+    this.db.prepare(`
+      UPDATE episodes SET summary=?, status='closed', closed_at=?, updated_at=? WHERE principal=? AND episode_id=?
+    `).run(summary, closedAt, closedAt, this.principal, episodeId);
+  }
+
+  episode(episodeId: string) {
+    return this.db.prepare('SELECT * FROM episodes WHERE principal=? AND episode_id=?')
+      .get(this.principal, episodeId) as Episode | undefined;
+  }
+
+  startManagedEpisode(id: string, path: string | undefined, now = Date.now()) {
+    this.db.prepare(`INSERT INTO episodes (episode_id, principal, started_at, status, updated_at, jsonl_path, managed)
+      VALUES (?, ?, ?, 'open', ?, ?, 1)`).run(id, this.principal, now, now, path ?? null);
+  }
+
+  managedEpisodes(status: 'active' | 'closing' | 'closed', limit = 1): Episode[] {
+    const condition = status === 'active' ? "status IN ('open', 'reflecting')" : 'status=?';
+    const filter = status === 'active' ? [] : [status];
+    return this.db.prepare(`SELECT * FROM episodes WHERE principal=? AND managed=1 AND ${condition}
+      ORDER BY started_at DESC, rowid DESC LIMIT ?`).all(this.principal, ...filter, limit) as Episode[];
+  }
+
+  setEpisodeStatus(id: string, status: 'open' | 'reflecting' | 'closing', tail?: string) {
+    this.db.prepare(`UPDATE episodes SET status=?, recent_tail=COALESCE(?, recent_tail)
+      WHERE principal=? AND episode_id=? AND status<>'closed'`).run(status, tail ?? null, this.principal, id);
+  }
+
+  updateEpisodeActivity(id: string, options: { tokens?: number; wroteState?: boolean; settledAt?: number }) {
+    this.db.prepare(`UPDATE episodes SET token_estimate=token_estimate+?, wrote_state=MAX(wrote_state, ?),
+      updated_at=MAX(updated_at, ?) WHERE principal=? AND episode_id=? AND status='open'`)
+      .run(options.tokens ?? 0, Number(options.wroteState ?? false), options.settledAt ?? 0, this.principal, id);
+  }
+
+  recentEpisodeTranscripts(id: string, limit: number): Transcript[] {
+    const rows = this.db.prepare(`SELECT entry_id, episode_id, timestamp, role, text FROM transcripts
+      WHERE principal=? AND episode_id=? ORDER BY timestamp DESC, rowid DESC LIMIT ?`)
+      .all(this.principal, id, limit) as Transcript[];
+    return rows.reverse();
+  }
+
+  commitEpisode(id: string, summary: string, tail: string, expectedStatus: 'open' | 'reflecting' | 'closing',
+    proposal?: { state: ReflectionState; changes: ReflectionChanges }, now = Date.now()) {
+    const closed = transaction(this.db, () => {
+      const result = this.db.prepare(`UPDATE episodes SET status='closed', summary=?, recent_tail=?, closed_at=?, updated_at=?
+        WHERE principal=? AND episode_id=? AND status=?`).run(summary, tail, now, now, this.principal, id, expectedStatus);
+      if (result.changes && proposal) {
+        this.documents.applyPending();
+        this.documents.stageReflection(proposal.state, proposal.changes, now);
+      }
+      return Boolean(result.changes);
+    });
+    if (closed && proposal) transaction(this.db, () => this.documents.applyPending());
+    return closed;
+  }
+
+  recordTranscript(entry: Transcript, tokenEstimate = Math.ceil(entry.text.length / 4)) {
+    if (!entry.text.trim()) return;
+    const insert = () => {
+      const outcome = this.db.prepare(`
+        INSERT OR IGNORE INTO transcripts (entry_id, principal, timestamp, role, text, episode_id) VALUES (?, ?, ?, ?, ?, ?)
+      `).run(entry.entry_id, this.principal, entry.timestamp, entry.role, entry.text, entry.episode_id ?? null);
+      if (entry.episode_id && outcome.changes) this.db.prepare(`
+        UPDATE episodes SET updated_at=MAX(updated_at, ?), turn_count=turn_count+?, token_estimate=token_estimate+?
+        WHERE principal=? AND episode_id=?
+      `).run(entry.timestamp, entry.role === 'user' ? 1 : 0, tokenEstimate, this.principal, entry.episode_id);
+    };
+    if (this.db.isTransaction) insert();
+    else transaction(this.db, insert);
+  }
+
+  historySearch(options: { query?: string; episode_id?: string; limit?: number; after?: string } = {}):
+    { episodes: HistoryMatch[]; next_after?: string } {
+    const limit = Math.min(20, Math.max(1, options.limit ?? (options.episode_id ? 20 : 8)));
+    if (options.episode_id) {
+      const episode = this.episode(options.episode_id) ?? null;
+      const cursor = options.after ? this.db.prepare(`
+        SELECT timestamp, rowid FROM transcripts WHERE principal=? AND episode_id=? AND entry_id=?
+      `).get(this.principal, options.episode_id, options.after) as { timestamp: number; rowid: number } | undefined : undefined;
+      if (options.after && !cursor) throw new StateInputError('Unknown history page cursor.');
+      const transcripts = this.db.prepare(`
+        SELECT entry_id, episode_id, timestamp, role, text FROM transcripts WHERE principal=? AND episode_id=?
+        ${cursor ? 'AND (timestamp, rowid) > (?, ?)' : ''}
+        ORDER BY timestamp, rowid LIMIT ?
+      `).all(this.principal, options.episode_id, ...(cursor ? [cursor.timestamp, cursor.rowid] : []), limit + 1) as Transcript[];
+      const hasMore = transcripts.length > limit;
+      if (hasMore) transcripts.pop();
+      return {
+        episodes: episode || transcripts.length ? [{ episode_id: options.episode_id, episode, transcripts }] : [],
+        ...(hasMore && { next_after: transcripts.at(-1)!.entry_id }),
+      };
+    }
+    if (options.after) throw new StateInputError('History pagination requires an episode_id.');
+    const terms = [...new Set(options.query?.replaceAll('\0', '').split(/\s+/).filter(Boolean))].slice(0, 8);
+    const summaryMatch = matchScore(terms, 'episodes_fts', 'summary');
+    const rows = terms.length ? this.db.prepare(`
+      WITH ranked AS (SELECT *, ${summaryMatch.score} AS score FROM episodes WHERE principal=?)
+      SELECT episode_id, principal, started_at, closed_at, status, summary, turn_count, updated_at,
+        token_estimate, wrote_state, recent_tail, jsonl_path, managed
+      FROM ranked WHERE score>0 ORDER BY score DESC, updated_at DESC, episode_id LIMIT ?
+    `).all(...summaryMatch.args, this.principal, limit) as Episode[] :
+      this.db.prepare('SELECT * FROM episodes WHERE principal=? ORDER BY updated_at DESC, episode_id LIMIT ?')
+        .all(this.principal, limit) as Episode[];
+    const found = new Map<string | null, HistoryMatch>(rows.map(episode =>
+      [episode.episode_id, { episode_id: episode.episode_id, episode, transcripts: [] }]));
+    if (terms.length && found.size < limit) {
+      const transcriptMatch = matchScore(terms, 'transcripts_fts', 'text');
+      const matches = this.db.prepare(`
+        WITH ranked AS (
+          SELECT rowid, entry_id, episode_id, timestamp, role, text, ${transcriptMatch.score} AS score
+          FROM transcripts WHERE principal=?
+        ), groups AS (
+          SELECT episode_id FROM ranked WHERE score>0 GROUP BY episode_id
+          ORDER BY MAX(score) DESC, MAX(timestamp) DESC, MAX(rowid) DESC LIMIT ?
+        ), snippets AS (
+          SELECT *, ROW_NUMBER() OVER (PARTITION BY episode_id ORDER BY score DESC, timestamp DESC, rowid DESC) AS position
+          FROM ranked WHERE score>0 AND EXISTS (SELECT 1 FROM groups WHERE groups.episode_id IS ranked.episode_id)
+        )
+        SELECT entry_id, episode_id, timestamp, role, text FROM snippets WHERE position<=6
+        ORDER BY score DESC, timestamp DESC, rowid DESC
+      `).all(...transcriptMatch.args, this.principal, limit) as (Transcript & { episode_id: string | null })[];
+      for (const match of matches) {
+        const id = match.episode_id;
+        let group = found.get(id);
+        if (!group && found.size < limit) {
+          group = { episode_id: id, episode: id ? this.episode(id) ?? null : null, transcripts: [] };
+          found.set(id, group);
+        }
+        group?.transcripts.push(match);
+      }
+      for (const group of found.values()) group.transcripts.sort((a, b) => a.timestamp - b.timestamp);
+    }
+    return { episodes: [...found.values()] };
+  }
+
+  recordInboxEvent(input: {
+    id: string; source: string; isTrigger: boolean; notified: boolean;
+    status: InboxEvent['status']; summary: string; createdAt?: number;
+  }) {
+    if (input.isTrigger && !input.notified) return false;
+    return Boolean(this.db.prepare(`
+      INSERT OR IGNORE INTO inbox_events (id, principal, source, kind, subagent_id, status, notified_user, summary, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(input.id, this.principal, input.source, input.isTrigger ? 'trigger' : 'subagent',
+      input.id, input.status, Number(input.notified), input.summary, input.createdAt ?? Date.now()).changes);
+  }
+
+  listUnseenInbox(principal: string, limit = 20): InboxEvent[] {
+    if (principal !== this.principal) return [];
+    return this.db.prepare(`
+      SELECT * FROM inbox_events WHERE principal=? AND consumed_at IS NULL ORDER BY created_at, id LIMIT ?
+    `).all(principal, limit) as InboxEvent[];
+  }
+
+  markInboxConsumed(principal: string, ids: readonly string[], episodeId: string, now = Date.now()) {
+    if (principal !== this.principal || !ids.length) return;
+    const update = this.db.prepare(`
+      UPDATE inbox_events SET consumed_at=?, consumed_episode_id=? WHERE principal=? AND id=? AND consumed_at IS NULL
+    `);
+    transaction(this.db, () => { for (const id of ids) update.run(now, episodeId, principal, id); });
+  }
+
+  close() { this.db.close(); }
 }
 
 export class MemoryManager {
@@ -222,7 +423,6 @@ export class MemoryManager {
   }
 
   release(principal: string) {
-    // In-memory stores retain long-term records when the live Pi session is evicted.
     if (!this.directory) return;
     this.stores.get(principal)?.close();
     this.stores.delete(principal);
@@ -232,49 +432,4 @@ export class MemoryManager {
     for (const store of this.stores.values()) store.close();
     this.stores.clear();
   }
-}
-
-const category = Type.Union(memoryCategories.map(value => Type.Literal(value)));
-const result = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data) }], details: {} });
-const unavailable = () => ({ ...result({ error: 'Memory operation unavailable' }), isError: true });
-
-export function memoryTools(store: MemoryStore, available: () => boolean = () => true) {
-  function perform(operation: () => unknown) {
-    if (!available()) return unavailable();
-    try { return result(operation()); }
-    catch { return unavailable(); }
-  }
-  return [
-    defineTool({
-      name: 'memory_search', label: 'Search memory', description: 'Search durable memories and optionally earlier conversation text using literal keywords.',
-      parameters: Type.Object({ query: Type.String({ minLength: 1, maxLength: 200 }), category: Type.Optional(category),
-        include_transcripts: Type.Optional(Type.Boolean()), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })) },
-      { additionalProperties: false }),
-      async execute(_id, { query, ...options }) { return perform(() => store.search(query, options)); },
-    }),
-    defineTool({
-      name: 'memory_upsert', label: 'Save memory', description: 'Save or update a durable personal memory (preferences, commitments, episodic notes) by stable key. For durable entities and cross-entity relationships, use knowledge_mutate instead. Expiration is Unix epoch milliseconds.',
-      parameters: Type.Object({ category, key: Type.String({ minLength: 1, maxLength: 128 }),
-        content: Type.String({ minLength: 1, maxLength: 2000 }), expires_at: Type.Optional(Type.Integer()) },
-      { additionalProperties: false }),
-      async execute(_id, input) { return perform(() => store.upsert(input)); },
-    }),
-    defineTool({
-      name: 'memory_forget', label: 'Forget memory', description: 'Soft-delete the requested memory by ID or exact key.',
-      parameters: Type.Object({ id_or_key: Type.String({ minLength: 1, maxLength: 128 }),
-        reason: Type.String({ minLength: 1, maxLength: 500 }) }, { additionalProperties: false }),
-      async execute(_id, { id_or_key }) { return perform(() => ({ forgotten: store.forget(id_or_key) })); },
-    }),
-    defineTool({
-      name: 'memory_profile', label: 'Core profile', description: 'Read or replace the core personal profile (up to 2048 UTF-8 bytes).',
-      parameters: Type.Object({ action: Type.Union([Type.Literal('get'), Type.Literal('update')]),
-        content: Type.Optional(Type.String({ maxLength: 2048 })) }, { additionalProperties: false }),
-      async execute(_id, { action, content }) {
-        if (action === 'update' && (content === undefined || Buffer.byteLength(content) > profileBytes)) {
-          return { ...result({ error: 'Profile update requires content up to 2048 UTF-8 bytes' }), isError: true };
-        }
-        return perform(() => ({ content: action === 'get' ? store.getProfile() : store.updateProfile(content!) }));
-      },
-    }),
-  ];
 }

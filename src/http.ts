@@ -12,6 +12,7 @@ import { normalizeTrigger, startTriggers } from './triggers.js';
 import { abortError, AgentTurnError, resolveReplyModes } from './turn.js';
 
 const hash = (value: string) => createHash('sha256').update(value).digest();
+const isolatedModelMessage = 'Model alias requires an isolated subagent. Use spawn_subagent.';
 function json(res: ServerResponse, status: number, data: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(data));
 }
@@ -220,6 +221,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
   const events = outboxStream(store, defaultPrincipal);
   if (audio?.synthesize) store.setSynthesizer(audio.synthesize.bind(audio));
   const mailbox = new PrincipalMailbox(run);
+  run.bindMailbox?.(mailbox);
   let triggers: ReturnType<typeof startTriggers> | undefined;
   const server = createServer({ requestTimeout: 8000, headersTimeout: 5000 }, async (req, res) => {
     const address = server.address();
@@ -296,6 +298,10 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
         }, signal));
         if (!res.destroyed) json(res, 200, result);
       } catch (error) {
+        if (error instanceof AgentTurnError && error.category === 'isolated_model') {
+          if (!res.destroyed) json(res, 400, { error: isolatedModelMessage });
+          return;
+        }
         const category = error instanceof AgentTurnError ? error.category : signal.aborted ? abortError(signal).category : 'model_error';
         const status = category === 'capacity' ? 429 : category === 'timeout' ? 504 : category === 'aborted' ? 499 : 502;
         console.error(JSON.stringify({ event: 'compact_error', category, status, durationMs: Math.round(performance.now() - started),
@@ -312,6 +318,13 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     catch { return json(res, 400, { error: 'Invalid turn' }); }
     if (turn.model && run.hasModelAlias && !run.hasModelAlias(turn.model)) {
       return json(res, 400, { error: 'Unknown model alias' });
+    }
+    try { run.validateTurn?.(turn); }
+    catch (error) {
+      if (error instanceof AgentTurnError && error.category === 'isolated_model') {
+        return json(res, 400, { error: isolatedModelMessage });
+      }
+      throw error;
     }
     if (req.headers.accept?.split(',').some(value => value.split(';', 1)[0]?.trim().toLowerCase() === 'text/event-stream')) {
       return streamTurn(res, mailbox, turn, sseTurnTimeoutMs, audio);

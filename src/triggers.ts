@@ -23,7 +23,7 @@ export function startTriggers(
 
   function enqueue(job: TriggerJob) {
     if (signal.aborted) return;
-    const { event, eventId, ruleId, instruction, schedulePrompt, priority, respectQuietHours, model, inheritContext } = job;
+    const { event, eventId, ruleId, instruction, schedulePrompt, priority, respectQuietHours, model } = job;
     const policy = store.getPolicy(event.principal);
     const quietHours = quietHoursActive(policy, store.now());
     const text = [
@@ -34,11 +34,9 @@ export function startTriggers(
       framedJson({ eventId, summary: event.summary, timestamp: event.timestamp, payload: event.payload }),
       '</untrusted_trigger_event>',
     ].join('\n');
-    const resolvedInheritContext = inheritContext ?? (event.source !== 'schedule');
     const triggerMeta: NonNullable<Turn['trigger']> = {
       source: event.source, kind: event.kind, ruleId, quietHours, eventId,
       ...(model !== undefined && { model }),
-      inheritContext: resolvedInheritContext,
     };
     if (runSubagent) {
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(subagentTimeoutMs)]);
@@ -46,7 +44,7 @@ export function startTriggers(
         principalId: event.principal,
         task: text,
         source: `trigger:${event.source}:${event.kind}`,
-        inheritContext: resolvedInheritContext,
+        inheritContext: false,
         model,
         timezone: job.timezone ?? policy.timezone,
         isTrigger: true,

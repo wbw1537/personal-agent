@@ -73,3 +73,25 @@ test('interactive jobs take the next slot before background work', async () => {
   await Promise.all([first, background, interactive]);
   assert.deepEqual(order, ['active', 'interactive', 'background']);
 });
+
+test('a queued preemptible reflection is dropped when the same principal sends an interactive job', async () => {
+  const order: string[] = [];
+  const release = Promise.withResolvers<void>();
+  const mailbox = new PrincipalMailbox(async turn => {
+    order.push(turn.text);
+    if (turn.text === 'other active') await release.promise;
+    return { version: 1, text: turn.text };
+  }, 1);
+  const blocker = mailbox.submit(turn('other', 'other active'), AbortSignal.timeout(5000));
+  const reflection = new AbortController();
+  const pending = mailbox.runExclusive('a', reflection.signal, async () => {
+    order.push('reflection');
+  }, 'background', () => reflection.abort());
+  const cancelled = assert.rejects(pending, { category: 'aborted' });
+  const foreground = mailbox.submit(turn('a', 'new foreground'), AbortSignal.timeout(5000));
+  assert.equal(reflection.signal.aborted, true);
+  await cancelled;
+  release.resolve();
+  await Promise.all([blocker, foreground]);
+  assert.deepEqual(order, ['other active', 'new foreground']);
+});

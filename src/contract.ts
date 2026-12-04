@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 export const principalPattern = /^[a-z0-9][a-z0-9_-]{0,79}$/;
 export const modelAliasPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const maxContextBriefBytes = 4096;
 
 export const turnInput = z.strictObject({
   version: z.literal(1), sessionId: z.string().regex(/^[a-z0-9-]{1,80}$/),
@@ -56,20 +57,21 @@ export type Turn = z.infer<typeof turnInput> & {
   // Internal-only metadata. The strict HTTP turn schema never accepts this field.
   trigger?: {
     source: TriggerSource; kind: string; ruleId?: string; quietHours: boolean;
-    model?: string; inheritContext?: boolean; eventId?: string;
+    model?: string; eventId?: string;
   };
 };
 export type SubagentRequest = {
   principalId: string;
   task: string;
   source: string;
-  inheritContext: boolean;
+  contextBrief?: string;
+  /** @deprecated Background sessions are always isolated. */
+  inheritContext?: boolean;
   model?: string;
   timezone?: string;
   isTrigger?: boolean;
   notifyOnComplete?: boolean;
   trigger?: Turn['trigger'];
-  foregroundPrompt?: string;
 };
 export type SubagentResult = {
   subagentId: string;
@@ -128,6 +130,8 @@ export type CompactResult =
 export type TurnEventListener = (event: TurnStreamEvent) => void;
 export type Runner = ((turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output>) & {
   principalId?: (turn: Turn) => string;
+  validateTurn?: (turn: Turn) => void;
+  bindMailbox?: (mailbox: import('./mailbox.js').PrincipalMailbox) => void;
   steer?: (turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output> | undefined;
   compact?: (request: CompactRequest, signal: AbortSignal) => Promise<CompactResult>;
   runSubagent?: (request: SubagentRequest, signal: AbortSignal) => Promise<SubagentResult>;

@@ -47,7 +47,7 @@ Reviewed against the installed Pi SDK packages at version 1.6.0.
 | Capability | Pi SDK provides | Personal Agent service owns |
 | --- | --- | --- |
 | Model and tools | Model catalog, provider auth, streaming transport, typed tools, model/tool loop | Model selection and budget, tool allowlists, argument constraints, approval and audit |
-| Conversation | `AgentSession`, persistent JSONL `SessionManager`, compaction, branching and reconstruction | Channel principal mapping, stable conversation IDs, retention and backup |
+| Conversation | `AgentSession`, persistent JSONL `SessionManager`, compaction, branching and reconstruction | Channel principal mapping, `EpisodeManager`, episode metadata, retention and backup |
 | Concurrency | Steer, follow-up, abort, idle and settled events within an SDK session | Admission control, request identity, deadlines, retries for side effects and reconnect behavior |
 | MCP | Native discovery, transport and cancellation | In-memory endpoint and bearer config, explicit namespace allowlist, treatment of returned data |
 | Output | Text deltas, tool and lifecycle events, custom tools | Public response contract, channel targeting, speech intent and artifact validation hand-off |
@@ -59,6 +59,14 @@ principals after the first discovery window. Tool execution uses the current
 session's connection. Codemode uses a static declaration and discovers its callable
 inventory when a script runs. A tool-call guard covers model and nested
 calls, and active turn cancellation propagates to remote operations.
+
+`EpisodeManager` owns foreground episode files and idle deadlines. A new
+episode appends one hidden snapshot before the first user message. Pi owns
+the subsequent model, reasoning and tool-result entries. The principal
+mailbox lets interactive work preempt idle reflection. Episode close,
+state revisions and the document write journal commit together in SQLite.
+Restart catch-up can close an older episode while the foreground continues
+and applies document updates only when its state revision is current.
 
 ## Acceptance increments
 

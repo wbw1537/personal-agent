@@ -4,7 +4,9 @@ import type { ModelRouteRequest, ModelRuntime } from '@earendil-works/pi-coding-
 import { z } from 'zod';
 import { modelAliasPattern, type Turn } from './contract.js';
 import { credential } from './credentials.js';
-import { parseTurnMeta, resolveReplyModes } from './turn.js';
+import { AgentTurnError, parseTurnMeta, resolveReplyModes } from './turn.js';
+
+const flashContextWindow = 268_000;
 
 export const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 const thinkingLevelSchema = z.enum(thinkingLevels);
@@ -68,17 +70,21 @@ type RouterState = {
 
 export interface ModelPool {
   readonly virtualModel: Model<Api>;
+  readonly backgroundModel: Model<Api>;
   readonly aliases: readonly string[];
   readonly routes: Readonly<ModelRoutes>;
   readonly minContextWindow: number;
   hasAlias(alias: string): boolean;
   resolveAlias(alias: string): ResolvedModel;
+  resolveForegroundAlias(alias: string): ResolvedModel;
   routeForTurn(turn: Turn): ResolvedModel;
   routeForSubagent(options: { model?: string; isTrigger?: boolean }): ResolvedModel;
   resolveWorkingModel(hints?: {
     alias?: string;
     model?: { provider: string; id: string };
     messages?: readonly ModelRouteRequest['messages'][number][];
+    turnAlias?: string;
+    foreground?: boolean;
   }): ResolvedModel;
 }
 
@@ -146,6 +152,7 @@ function latestTurnMetaText(messages: readonly ModelRouteRequest['messages'][num
 }
 
 function routeAliasFromMeta(text: string, entries: Map<string, ResolvedModel>, routes: ModelRoutes) {
+  if (!text) return undefined;
   const meta = parseTurnMeta(text);
   if (meta.model_alias && entries.has(meta.model_alias)) return meta.model_alias;
   if (meta.kind === 'trigger') return routes.trigger;
@@ -202,6 +209,8 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
 
   const envContextWindow = parseOptionalInt(env.HOMEVIEW_PI_CONTEXT_WINDOW, 'HOMEVIEW_PI_CONTEXT_WINDOW', 4096, 4_000_000);
   const globalContextWindow = envContextWindow ?? fileContextWindow;
+  const contextWindowFor = (spec: ModelSpec) => spec.contextWindow ?? globalContextWindow
+    ?? (spec.provider === 'deepseek' && spec.model === 'deepseek-flash' ? flashContextWindow : undefined);
 
   if (env.HOMEVIEW_PI_ROUTES) {
     let parsedRoutes: unknown;
@@ -223,20 +232,28 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
   }
 
   for (const [providerId, group] of providerGroups) {
-    const unique = new Map<string, ModelSpec>();
-    for (const spec of group.models) unique.set(spec.model, spec);
+    const models = group.models.map(spec => ({
+      id: spec.model,
+      name: spec.model,
+      input: ['text' as const],
+      reasoning: spec.thinkingLevel !== 'off',
+      contextWindow: contextWindowFor(spec) ?? 32_768,
+      maxTokens: spec.maxTokens ?? 16_384,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    }));
+    const unique = new Map<string, (typeof models)[number]>();
+    for (const model of models) {
+      const existing = unique.get(model.id);
+      if (existing) {
+        existing.reasoning ||= model.reasoning;
+        existing.contextWindow = Math.min(existing.contextWindow, model.contextWindow);
+        existing.maxTokens = Math.max(existing.maxTokens, model.maxTokens);
+      } else unique.set(model.id, model);
+    }
     modelRuntime.registerProvider(providerId, {
       baseUrl: group.baseUrl,
       api: 'openai-completions',
-      models: [...unique.values()].map(spec => ({
-        id: spec.model,
-        name: spec.model,
-        input: ['text'],
-        reasoning: spec.thinkingLevel !== 'off',
-        contextWindow: spec.contextWindow ?? globalContextWindow ?? 32_768,
-        maxTokens: spec.maxTokens ?? 16_384,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      })),
+      models: [...unique.values()],
     });
   }
 
@@ -248,7 +265,7 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     if (spec.baseUrl) continue;
     const physical = modelRuntime.getPhysicalModel(spec.provider, spec.model);
     if (!physical) continue;
-    const cap = spec.contextWindow ?? globalContextWindow;
+    const cap = contextWindowFor(spec);
     const effectiveWindow = cap !== undefined ? Math.min(physical.contextWindow, cap) : physical.contextWindow;
     if (effectiveWindow < physical.contextWindow) providersNeedingWindowOverride.add(spec.provider);
     let group = builtinProviderModels.get(spec.provider);
@@ -313,7 +330,7 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     return target;
   };
   const textAlias = pickRoute(rawRoutes.text, 'text', defaultAlias);
-  const voiceAlias = pickRoute(rawRoutes.voice, 'voice', defaultAlias);
+  const voiceAlias = pickRoute(rawRoutes.voice, 'voice', textAlias);
   const routes: ModelRoutes = {
     voice: voiceAlias,
     text: textAlias,
@@ -321,105 +338,116 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     subagent: pickRoute(rawRoutes.subagent, 'subagent', textAlias),
   };
 
-  const minContextWindow = Math.min(...[...entries.values()].map(entry => entry.model.contextWindow || 32_768));
-  const maxOutputTokens = Math.max(...[...entries.values()].map(entry => entry.maxTokens || 16_384));
-
-  const findByModel = (model?: { provider: string; id: string }) =>
-    model && [...entries.values()].find(entry => entry.provider === model.provider && entry.modelId === model.id);
-
-  const resolveWorkingModel: ModelPool['resolveWorkingModel'] = hints => {
-    if (hints?.alias && entries.has(hints.alias)) return entries.get(hints.alias)!;
-    const matched = findByModel(hints?.model);
-    if (matched) return matched;
-    if (hints?.messages?.length) {
-      const userText = latestTurnMetaText(hints.messages);
-      if (userText) {
-        const routedAlias = routeAliasFromMeta(userText, entries, routes);
-        if (entries.has(routedAlias)) return entries.get(routedAlias)!;
-      }
-    }
-    return entries.get(routes.text)!;
-  };
-
-  modelRuntime.registerVirtualModel({
-    provider: 'homeview-router',
-    id: 'auto',
-    name: 'HomeView Model Router',
-    thinkingLevels,
-    contextWindow: minContextWindow,
-    maxTokens: maxOutputTokens,
-    input: ['text'],
-    route(request: ModelRouteRequest<RouterState>) {
-      const currentState = request.state;
-      if (request.reason === 'direct') {
-        const active = resolveWorkingModel({
-          alias: currentState?.alias,
-          model: request.previous?.model,
-          messages: request.messages,
-        });
-        return { model: active.model, thinkingLevel: active.thinkingLevel, state: currentState };
-      }
-      if (request.reason === 'retry') {
-        const failedAlias = currentState?.alias ?? findByModel(request.failed?.model)?.alias ?? defaultAlias;
-        const tried = new Set<string>(currentState?.tried ?? []);
-        tried.add(failedAlias);
-        let candidate = entries.get(failedAlias)?.fallback;
-        while (candidate && tried.has(candidate)) candidate = entries.get(candidate)?.fallback;
-        const next = (candidate && entries.get(candidate)) || entries.get(failedAlias) || entries.get(defaultAlias)!;
-        return {
-          model: next.model,
-          thinkingLevel: next.thinkingLevel,
-          state: { alias: next.alias, tried: [...tried] },
-        };
-      }
-      if (request.reason === 'continuation') {
-        const sticky = (currentState?.alias && entries.get(currentState.alias))
-          || findByModel(request.previous?.model)
-          || entries.get(defaultAlias)!;
-        return {
-          model: sticky.model,
-          thinkingLevel: sticky.thinkingLevel,
-          state: { alias: sticky.alias, tried: currentState?.tried ?? [] },
-        };
-      }
-      const userText = latestTurnMetaText(request.messages);
-      const targetAlias = routeAliasFromMeta(userText, entries, routes);
-      const target = entries.get(targetAlias) ?? entries.get(defaultAlias)!;
-      return {
-        model: target.model,
-        thinkingLevel: target.thinkingLevel,
-        state: { alias: target.alias, tried: [] },
-      };
-    },
-  });
-
-  const virtualModel = modelRuntime.getModel('homeview-router', 'auto');
-  if (!virtualModel) throw new Error('Failed to register virtual model router');
+  for (const name of ['text', 'trigger', 'subagent'] as const) {
+    if (routes[name] === 'heavy') throw new Error(`The heavy model cannot be the default ${name} route`);
+  }
 
   const resolveAlias = (alias: string) => {
     const resolved = entries.get(alias);
     if (!resolved) throw new Error(`Unknown model alias "${alias}"`);
     return resolved;
   };
+  const textModel = resolveAlias(routes.text);
+  const isForeground = (entry: ResolvedModel) => entry.alias !== 'heavy' && entry.provider === textModel.provider;
+  const foregroundEntries = [...entries.values()].filter(isForeground);
+  const resolveForegroundAlias = (alias: string) => {
+    const target = resolveAlias(alias);
+    if (!isForeground(target)) throw new AgentTurnError('isolated_model');
+    return target;
+  };
+
+  const findByModel = (model?: { provider: string; id: string }) => {
+    if (!model) return;
+    const matches = [...entries.values()].filter(entry => entry.provider === model.provider && entry.modelId === model.id);
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+
+  const resolveWorkingModel: ModelPool['resolveWorkingModel'] = hints => {
+    const eligible = (alias?: string) => {
+      const entry = alias ? entries.get(alias) : undefined;
+      return entry && (!hints?.foreground || isForeground(entry)) ? entry : undefined;
+    };
+    return eligible(hints?.alias)
+      ?? eligible(hints?.messages && routeAliasFromMeta(latestTurnMetaText(hints.messages), entries, routes))
+      ?? eligible(hints?.turnAlias)
+      ?? eligible(findByModel(hints?.model)?.alias)
+      ?? textModel;
+  };
+
+  const contextWindow = (models: readonly ResolvedModel[]) => Math.min(...models.map(entry => entry.model.contextWindow));
+  const minContextWindow = contextWindow(foregroundEntries);
+  function registerRouter(id: string, foreground: boolean) {
+    const models = foreground ? foregroundEntries : [...entries.values()];
+    const provider = 'homeview-router';
+    modelRuntime.registerVirtualModel({
+      provider,
+      id,
+      name: 'HomeView Model Router',
+      thinkingLevels,
+      contextWindow: contextWindow(models),
+      maxTokens: Math.max(...models.map(entry => entry.maxTokens)),
+      input: ['text'],
+      route(request: ModelRouteRequest<RouterState>) {
+        const state = request.state;
+        if (request.reason === 'user') {
+          const alias = routeAliasFromMeta(latestTurnMetaText(request.messages), entries, routes) ?? routes.text;
+          const target = foreground ? resolveForegroundAlias(alias) : resolveAlias(alias);
+          return { model: target.model, thinkingLevel: target.thinkingLevel, state: { alias, tried: [] } };
+        }
+
+        const active = resolveWorkingModel({
+          alias: state?.alias,
+          model: request.failed?.model ?? request.previous?.model,
+          messages: request.messages,
+          foreground,
+        });
+        const tried = new Set(state?.tried);
+        let next = active;
+        if (request.reason === 'retry') {
+          tried.add(active.alias);
+          const visited = new Set<string>();
+          let fallback = active.fallback;
+          while (fallback && !visited.has(fallback)) {
+            visited.add(fallback);
+            const candidate = resolveAlias(fallback);
+            if (!tried.has(fallback) && candidate.alias !== 'heavy' && (!foreground || isForeground(candidate))) {
+              next = candidate;
+              break;
+            }
+            fallback = candidate.fallback;
+          }
+        }
+        return {
+          model: next.model,
+          thinkingLevel: next.thinkingLevel,
+          state: request.reason === 'direct' ? state : { alias: next.alias, tried: [...tried] },
+        };
+      },
+    });
+    const model = modelRuntime.getModel(provider, id);
+    if (!model) throw new Error('Failed to register virtual model router');
+    return model;
+  }
+  const virtualModel = registerRouter('auto', true);
+  const backgroundModel = registerRouter('background', false);
 
   return {
     virtualModel,
+    backgroundModel,
     aliases,
     routes,
     minContextWindow,
     hasAlias: alias => entries.has(alias),
     resolveAlias,
+    resolveForegroundAlias,
     routeForTurn(turn: Turn) {
-      const requested = turn.model ?? turn.trigger?.model;
-      if (requested && entries.has(requested)) return entries.get(requested)!;
-      if (turn.trigger) return entries.get(routes.trigger)!;
       const modes = resolveReplyModes(turn);
-      if (turn.inputMode === 'speech' || modes.includes('speech')) return entries.get(routes.voice)!;
-      return entries.get(routes.text)!;
+      const defaultRoute = turn.trigger ? routes.trigger
+        : turn.inputMode === 'speech' || modes.includes('speech') ? routes.voice : routes.text;
+      return resolveForegroundAlias(turn.model ?? turn.trigger?.model ?? defaultRoute);
     },
     routeForSubagent({ model, isTrigger }) {
-      if (model && entries.has(model)) return entries.get(model)!;
-      return entries.get(isTrigger ? routes.trigger : routes.subagent)!;
+      return (model && entries.get(model)) || resolveAlias(isTrigger ? routes.trigger : routes.subagent);
     },
     resolveWorkingModel,
   };

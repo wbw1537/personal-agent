@@ -125,10 +125,9 @@ const knownArguments: Record<string, readonly string[]> = {
   get_surface_state: [], codemode: ['code'], bash: ['command', 'timeout'], web_search: ['query', 'limit'],
   speak: ['text'], present_scene: ['xml', 'ttlSeconds'],
   compact_context: ['instructions', 'keepRecentTokens'],
-  spawn_subagent: ['task', 'model', 'inheritContext', 'notifyOnComplete'],
-  memory_search: ['query', 'category', 'include_transcripts', 'limit'],
-  memory_upsert: ['category', 'key', 'content', 'expires_at'],
-  memory_forget: ['id_or_key', 'reason'], memory_profile: ['action', 'content'],
+  spawn_subagent: ['task', 'model', 'contextBrief', 'notifyOnComplete'],
+  update_state: ['action', 'section', 'op', 'match', 'content'],
+  history_search: ['query', 'episode_id', 'limit', 'after'],
 };
 
 function redactedToolArguments(keys: readonly string[], args: unknown) {

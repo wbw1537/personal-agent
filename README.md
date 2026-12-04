@@ -48,11 +48,11 @@ and pass the same secret to the Surface Runtime. The Agent serves
 - Background triggers (`POST /internal/v1/triggers`, accepting any validated
   source matching `^[a-z][a-z0-9_-]{0,31}$` except reserved `schedule`) and
   `spawn_subagent` run asynchronously in isolated in-memory subagents without
-  blocking the foreground lane. Subagents can fork the settled foreground
-  context (`inheritContext: true`) or run clean (`inheritContext: false`),
-  deliver proactive notifications directly via `notify_user`, suppress `[NOOP]`
-  triggers without cluttering the main transcript, and silently append a
-  compact `<subagent_report>` back to the main session (`triggerTurn: false`).
+  blocking the foreground lane. A delegated task can carry an explicit
+  `contextBrief` of up to 4,096 UTF-8 bytes. The foreground receives an inbox
+  item for delegated outcomes and for background work that delivered a
+  notification through `notify_user`. Silent maintenance stays in the audit
+  trail and transcript history, with `[NOOP]` outcomes omitted.
 
 Each turn supplies its delivery settings in a `<turn_meta>` header inside
 the user message. In chat, `get_surface_state` returns an empty object and
@@ -194,23 +194,46 @@ and TLS fixtures.
 
 ## Memory and telemetry
 
-Pi stores conversation history as `<principal>.jsonl`. On first startup
-with existing v1 files, it archives hashed transcripts under
-`.legacy-sessions`. A principal whose ID matches the original session key
-adopts its transcript on first use. Mapping several legacy session IDs to
-one default principal shares future history and keeps each unmatched old
-transcript in the archive.
+`HOMEVIEW_LIFECYCLE=episode` is the default. Pi writes each foreground
+episode to `episodes/<principal>/<episodeId>.jsonl` under
+`HOMEVIEW_PI_SESSION_DIR`. The first episode-mode startup moves existing
+flat timeline files into `.legacy-sessions/`. A separate migration marker
+keeps later starts from archiving rollback timelines again.
+
+`HOMEVIEW_LIFECYCLE=timeline` uses the single `<principal>.jsonl` timeline.
+On first use it copies an available archived timeline to that path. Both
+modes share the principal's state documents and searchable history.
+
+`HOMEVIEW_EPISODE_IDLE_MS` sets how long an episode stays open after a
+foreground turn settles. The default is `1500000` (25 minutes). A light
+episode closes with a short recent conversation tail and no model call.
+Substantive episodes use one reflection request through the principal
+mailbox. Interactive requests abort pending reflection and reuse the open
+episode. On restart, a recent episode resumes from JSONL. A stale episode
+supplies the new episode's recent tail while its reflection runs in the
+background. State revision checks protect newer work from stale updates.
 
 `HOMEVIEW_MEMORY_DIR` selects an absolute, service-owned directory with mode
-0700. By default, durable memory lives in the `memory` subdirectory of
-`HOMEVIEW_PI_SESSION_DIR`. With neither directory set, memory and profiles
-last for the life of the process. Each principal has a SQLite database and
-an optional Markdown profile of up to 2048 UTF-8 bytes. The database indexes
-durable records and new plain-text transcripts, including turns that Pi later
-compacts. Memory search accepts up to eight distinct whitespace-separated
-keywords. It returns full matches first, then partial matches ranked by
-matched terms and recency. Compaction attempts to save new durable memories
-and records a personal timeline summary in the conversation.
+0700. It defaults to the `memory` subdirectory of `HOMEVIEW_PI_SESSION_DIR`.
+Each principal has a SQLite database and a private subdirectory with
+`MEMORY.md` (6,144 UTF-8 bytes) and `WORKING.md` (4,096 UTF-8 bytes). With
+neither directory set, state lasts for the life of the process. The
+foreground `update_state` tool edits individual memory bullets or replaces
+working state. SQLite keeps the last 20 revisions of each document.
+
+`history_search` looks up episode summaries and original transcript text,
+including turns Pi later compacts. Expanding an episode returns chronological
+messages. Use `next_after` as `after` to continue. Compaction saves a timeline
+summary and can refresh working state. New episodes receive one hidden
+bootstrap with core memory, working state, unseen inbox items and recent
+dialogue in that order. Inbox items that arrive during an episode wait for
+the next bootstrap. On upgrade, a working-state notice
+points to archived legacy records that still need review.
+
+Tool results above 16 KiB of UTF-8 text retain a 6 KiB head and 4 KiB tail,
+with the original output written to a private spill file. `HOMEVIEW_SPILL_DIR`
+overrides the path. The default is `spill` under `HOMEVIEW_PI_SESSION_DIR`,
+or `/var/lib/homeview-agent/spill` when no session directory is set.
 
 Set `HOMEVIEW_LANGFUSE_URL` to the Langfuse OTLP HTTP traces endpoint and
 provide `HOMEVIEW_LANGFUSE_AUTH` or the mounted

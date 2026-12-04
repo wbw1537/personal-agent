@@ -1,138 +1,198 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
-import { MemoryManager, MemoryStore, memoryTools, type MemoryCategory } from '../src/memory.js';
+import { DatabaseSync } from 'node:sqlite';
+import { test, type TestContext } from 'node:test';
+import { MemoryManager, MemoryStore } from '../src/memory.js';
+import { emptyMemory, memorySections } from '../src/state-documents.js';
+import { historySearchTool, updateStateTool } from '../src/state-tools.js';
 
-test('static memory tools search CJK and English, forget and revive keys, and persist the bounded profile', async t => {
-  const directory = await mkdtemp(join(process.cwd(), 'homeview-memory-test-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const env = { HOMEVIEW_PI_SESSION_DIR: directory };
-  const manager = await MemoryManager.open(env);
+const principal = 'house_owner';
+const now = Date.UTC(2026, 11, 3);
+
+async function directory(t: TestContext) {
+  const path = await mkdtemp(join(tmpdir(), 'homeview-state-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  return path;
+}
+
+test('legacy state and transcripts migrate once, preserve private files and stage objective and overflow records', async t => {
+  const path = await directory(t);
+  const dbPath = join(path, principal + '.sqlite3');
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(`
+    CREATE TABLE memories (id TEXT PRIMARY KEY, principal TEXT NOT NULL, category TEXT NOT NULL, key TEXT NOT NULL,
+      content TEXT NOT NULL, updated_at INTEGER NOT NULL, expires_at INTEGER, deleted_at INTEGER);
+    CREATE TABLE transcripts (entry_id TEXT PRIMARY KEY, principal TEXT NOT NULL, timestamp INTEGER NOT NULL,
+      role TEXT NOT NULL, text TEXT NOT NULL);
+    CREATE VIRTUAL TABLE transcript_fts USING fts5(text, content='transcripts', tokenize='trigram');
+    CREATE TRIGGER transcripts_insert AFTER INSERT ON transcripts BEGIN
+      INSERT INTO transcript_fts(rowid, text) VALUES (new.rowid, new.text);
+    END;
+  `);
+  const insert = legacy.prepare('INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+  insert.run('profile', principal, 'profile', 'display-name', 'Goes by River.', now, null, null);
+  insert.run('pref', principal, 'preference', 'tea', '喜欢茉莉茶。', now - 86_400_000, null, null);
+  insert.run('commit', principal, 'commitment', 'reading', 'Finish reading the draft.', now, null, null);
+  insert.run('fact', principal, 'fact', 'nas', 'Primary appliance entity.', now, now + 1, null);
+  insert.run('device', principal, 'device_note', 'gateway', 'Gateway note to reconcile.', now, null, null);
+  insert.run('episode', principal, 'episode', 'repair', 'Repaired the sample device.', now, null, null);
+  insert.run('expired', principal, 'preference', 'old-tea', 'expired-marker', now, now, null);
+  insert.run('deleted', principal, 'fact', 'deleted', 'deleted-marker', now, null, now);
+  insert.run('other', 'other', 'fact', 'different', 'private-other-principal', now, null, null);
+  for (let i = 0; i < 5; i++) insert.run('long-' + i, principal, 'preference', 'extended-' + i,
+    '多'.repeat(660) + ' overflow-' + i, now - 1000 - i, null, null);
+  legacy.prepare('INSERT INTO transcripts VALUES (?, ?, ?, ?, ?)').run('history', principal, 1, 'user', '以前谈过茉莉茶。');
+  legacy.close();
+  await writeFile(join(path, principal + '.profile.md'),
+    'Enjoys gardening.\n## Behavioral Guardrails\n- Ask before purchases.\n## Environment Shortcuts\n- Objective profile topology.',
+    { mode: 0o600 });
+  const store = new MemoryStore(principal, path, now);
+  const state = store.state();
+  assert.deepEqual(state.memoryMd.match(/^## .+$/gm), memorySections.map(name => '## ' + name));
+  assert.match(state.memoryMd, /-\[2026-12\] Enjoys gardening\./);
+  assert.match(state.memoryMd, /-\[2026-12\] Ask before purchases\./);
+  assert.match(state.memoryMd, /-\[2026-12\] 喜欢茉莉茶。/);
+  assert.doesNotMatch(state.memoryMd + state.workingMd, /Primary appliance entity|expired-marker|deleted-marker|private-other-principal/);
+  assert.match(state.workingMd, /Finish reading the draft/);
+  assert.match(state.workingMd, /knowledge-service/);
+  assert.match(state.workingMd, new RegExp(store.legacyMigrationEpisodeId));
+  const archive = store.historySearch({ episode_id: store.legacyMigrationEpisodeId }).episodes[0]!;
+  const archived = archive.transcripts.map(row => row.text).join('\n');
+  assert.match(archived, /\[fact\] nas\nPrimary appliance entity\./);
+  assert.match(archived, /Gateway note to reconcile|Repaired the sample device/);
+  assert.match(archived, /Objective profile topology/);
+  assert.match(archived, /overflow-4/);
+  assert.doesNotMatch(archived, /expired-marker|deleted-marker|private-other-principal/);
+  assert.equal(store.historySearch({ query: '茉莉茶' }).episodes[0]?.transcripts[0]?.entry_id, 'history');
+  assert.ok(Buffer.byteLength(state.memoryMd) <= 6144);
+  assert.ok(Buffer.byteLength(state.workingMd) <= 4096);
+  const files = join(path, principal);
+  assert.deepEqual((await readdir(files)).sort(), ['MEMORY.md', 'WORKING.md']);
+  assert.equal((await stat(files)).mode & 0o777, 0o700);
+  for (const name of ['MEMORY.md', 'WORKING.md']) assert.equal((await stat(join(files, name))).mode & 0o777, 0o600);
+  store.close();
+
+  const db = new DatabaseSync(dbPath);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM schema_meta WHERE key=?').get('four_quadrant_storage_v1')?.count, 1);
+  assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name='transcript_fts'").get(), undefined);
+  db.prepare("UPDATE memories SET content='later legacy edit' WHERE id='profile'").run();
+  db.close();
+  const reopened = new MemoryStore(principal, path, now);
   try {
-    const store = manager.store('house_owner');
-    const isolated = manager.store('other');
-    const tools = memoryTools(store);
-    async function call(name: string, input: object) {
-      const tool = tools.find(tool => tool.name === name)!;
-      const result = await tool.execute('call', input as never, undefined, undefined, {} as never);
-      return { payload: JSON.parse(result.content[0]!.text), isError: result.isError };
-    }
-    const preference = { category: 'preference', key: 'food_cilantro', content: '我不喜欢吃香菜和芹菜。' };
-    const first = (await call('memory_upsert', preference)).payload;
-    assert.equal(first.key, preference.key);
-    const again = (await call('memory_upsert', preference)).payload;
-    assert.equal(again.id, first.id);
-    assert.equal(again.created_at, first.created_at);
-    await call('memory_upsert', { category: 'fact', key: 'expired', content: '临时香菜记录', expires_at: Date.now() - 1000 });
-    await call('memory_upsert', { category: 'fact', key: 'english', content: 'Always order Mint Tea.' });
-    await call('memory_upsert', { category: 'fact', key: 'wildcard', content: 'Literal 5% or x_y, and "quotes".' });
-    assert.equal(store.search('5%').memories[0]?.key, 'wildcard');
-    assert.equal(store.search('x_y').memories[0]?.key, 'wildcard');
-    assert.equal(store.search('"quotes"').memories[0]?.key, 'wildcard');
-    assert.equal(store.search('mint tea').memories.length, 1);
-    assert.equal(store.search('香菜', { category: 'fact' }).memories.length, 0);
-    assert.equal(isolated.search('香菜').memories.length, 0);
+    assert.deepEqual(reopened.state(), state);
+    assert.deepEqual(reopened.historySearch({ episode_id: store.legacyMigrationEpisodeId }).episodes[0], archive);
+  } finally { reopened.close(); }
+});
 
-    store.recordTranscript({ entry_id: 'a', timestamp: 1, role: 'user', text: '晚饭不要放香菜，谢谢！' });
-    store.recordTranscript({ entry_id: 'b', timestamp: 2, role: 'assistant', text: '好的，我记住晚饭不要放香菜。' });
-    for (const query of ['香菜', '不要放香菜', '喜欢吃香菜']) {
-      const { memories, transcripts } = (await call('memory_search', { query, include_transcripts: true })).payload;
-      assert.equal(memories.length, query === '不要放香菜' ? 0 : 1);
-      assert.equal(transcripts.length, query === '喜欢吃香菜' ? 0 : 2);
-    }
-    assert.equal(store.search('香菜', { include_transcripts: true, limit: 1 }).transcripts.length, 0);
-    assert.equal((await call('memory_forget', { id_or_key: first.id, reason: 'requested' })).payload.forgotten, true);
-    assert.equal(store.search('香菜').memories.length, 0);
-    assert.equal((await call('memory_upsert', { ...preference, content: '可以吃香菜。' })).payload.id, first.id);
-    assert.equal(store.search('不喜欢吃').memories.length, 0);
-    assert.equal((await call('memory_forget', { id_or_key: preference.key, reason: 'requested' })).payload.forgotten, true);
-    assert.equal((await call('memory_forget', { id_or_key: preference.key, reason: 'duplicate' })).payload.forgotten, false);
+test('line patches, UTF-8 bounds, revision retention, and the consolidation shrink breaker', async t => {
+  const path = await directory(t);
+  const store = new MemoryStore(principal, path, now);
+  t.after(() => store.close());
+  const tool = updateStateTool(store, () => true);
+  const section = 'Communication Preferences';
+  const call = (input: Record<string, unknown>) => tool.execute('patch', input as never);
+  assert.equal((await call({ action: 'patch_memory', section, op: 'replace', match: 'missing', content: 'revised' })).isError, true);
+  assert.equal((await call({ action: 'patch_memory', section, op: 'add', content: 'one\ntwo' })).isError, true);
+  assert.equal((await call({ action: 'patch_memory', section, op: 'add', content: 'Keep replies short.' })).isError, undefined);
+  assert.match(store.state().memoryMd, /-\[\d{4}-\d{2}\] Keep replies short\./);
+  assert.equal((await call({ action: 'patch_memory', section, op: 'replace', match: 'short', content: '-[2025-08] Send short summaries.' })).isError, undefined);
+  assert.match(store.state().memoryMd, /-\[2025-08\] Send short summaries\./);
+  assert.equal((await call({ action: 'patch_memory', section, op: 'remove', match: 'short summaries' })).isError, undefined);
+  assert.equal(store.state().memoryMd, emptyMemory);
+  assert.equal((await call({ action: 'patch_memory', section, op: 'add', content: '界'.repeat(2048) })).isError, true);
+  assert.equal((await call({ action: 'update_working', content: '界'.repeat(1365) + 'x' })).isError, undefined);
+  assert.equal((await call({ action: 'update_working', content: '界'.repeat(1365) + 'xy' })).isError, true);
+  assert.equal(Buffer.byteLength(store.state().workingMd), 4096);
+  assert.equal((await updateStateTool(store, () => false).execute('denied',
+    { action: 'update_working', content: 'denied' })).isError, true);
 
-    assert.equal((await call('memory_profile', { action: 'get' })).payload.content, '');
-    assert.equal((await call('memory_profile', { action: 'update' })).isError, true);
-    const exact = '猫'.repeat(682) + 'ab';
-    assert.equal((await call('memory_profile', { action: 'update', content: exact })).payload.content, exact);
-    assert.equal((await call('memory_profile', { action: 'update', content: exact + 'c' })).isError, true);
-    assert.equal((await call('memory_profile', { action: 'get' })).payload.content, exact);
-  } finally {
-    manager.close();
+  for (let i = 0; i < 24; i++) {
+    store.documents.patchMemory({ section, op: 'add', content: 'Long-lasting preference ' + i }, now);
+    store.documents.updateWorking('work-' + i);
   }
-
-  const path = join(directory, 'memory');
-  assert.equal((await stat(path)).mode & 0o777, 0o700);
-  assert.equal((await stat(join(path, 'house_owner.sqlite3'))).mode & 0o777, 0o600);
-  const profileFile = join(path, 'house_owner.profile.md');
-  assert.equal((await stat(profileFile)).mode & 0o777, 0o600);
-  assert.equal((await readFile(profileFile)).length, 2048);
-  const reopened = await MemoryManager.open({ HOMEVIEW_MEMORY_DIR: path, HOMEVIEW_PI_SESSION_DIR: join(directory, 'unused') });
+  const before = store.state();
+  assert.throws(() => store.documents.consolidateMemory(emptyMemory, now), /30% shrink/);
+  assert.deepEqual(store.state(), before);
+  store.documents.consolidateMemory(before.memoryMd.replace('Long-lasting preference 0', 'Revised durable preference 0'), now);
+  const db = new DatabaseSync(join(path, principal + '.sqlite3'), { readOnly: true });
   try {
-    assert.equal(reopened.store('house_owner').getProfile().length, 684);
-    assert.equal(reopened.store('house_owner').search('香菜', { include_transcripts: true }).memories.length, 0);
-    assert.equal(reopened.store('house_owner').search('香菜', { include_transcripts: true }).transcripts[0]?.entry_id, 'b');
-    assert.equal(reopened.store('other').getProfile(), '');
-  } finally {
-    reopened.close();
-  }
+    assert.deepEqual(db.prepare('SELECT doc_name, count(*) AS n FROM doc_revisions GROUP BY doc_name ORDER BY doc_name').all()
+      .map(row => [row.doc_name, row.n]), [['MEMORY.md', 20], ['WORKING.md', 20]]);
+    const last = db.prepare('SELECT content, bytes, reason FROM doc_revisions WHERE doc_name=? ORDER BY id DESC LIMIT 1')
+      .get('MEMORY.md');
+    assert.equal(last?.content, before.memoryMd);
+    assert.equal(last?.bytes, Buffer.byteLength(before.memoryMd));
+    assert.equal(last?.reason, 'consolidate_memory');
+  } finally { db.close(); }
+});
+
+test('pending revisions replay after restart and memory-only principals remain isolated', async t => {
+  const path = await directory(t);
+  const first = new MemoryStore(principal, path, now);
+  first.documents.updateWorking('Previously committed');
+  first.close();
+  const db = new DatabaseSync(join(path, principal + '.sqlite3'));
+  db.prepare('INSERT INTO doc_pending VALUES (?, ?)').run('WORKING.md', 'Recover me');
+  db.close();
+  const reopened = new MemoryStore(principal, path, now);
+  try {
+    assert.equal(reopened.state().workingMd, 'Recover me');
+    assert.equal(await readFile(join(path, principal, 'WORKING.md'), 'utf8'), 'Recover me');
+  } finally { reopened.close(); }
+
+  const manager = await MemoryManager.open({});
+  try {
+    manager.store(principal).documents.updateWorking('only mine');
+    manager.release(principal);
+    assert.equal(manager.store(principal).state().workingMd, 'only mine');
+    assert.equal(manager.store('other').state().workingMd, '');
+  } finally { manager.close(); }
   await chmod(path, 0o755);
   await assert.rejects(MemoryManager.open({ HOMEVIEW_MEMORY_DIR: path }), /mode 0700/);
   await assert.rejects(MemoryManager.open({ HOMEVIEW_MEMORY_DIR: 'relative' }), /absolute/);
 });
 
-test('in-memory profiles and facts remain isolated and survive Pi session eviction', async () => {
-  const manager = await MemoryManager.open({});
-  try {
-    const a = manager.store('a');
-    a.updateProfile('A only');
-    a.upsert({ category: 'fact', key: 'a-key', content: 'a private fact' });
-    assert.equal(manager.store('b').getProfile(), '');
-    assert.equal(manager.store('b').search('private').memories.length, 0);
-    manager.release('a');
-    assert.equal(manager.store('a').getProfile(), 'A only');
-    assert.equal(manager.store('a').search('private').memories.length, 1);
-  } finally { manager.close(); }
+test('history prioritizes episode summaries, groups transcript matches, and expands in chronological pages', async t => {
+  const store = new MemoryStore(principal);
+  t.after(() => store.close());
+  store.ensureEpisode('summary', 1);
+  store.finishEpisode('summary', 'Reviewed coffee notes.', 2);
+  store.ensureEpisode('details', 3);
+  store.recordTranscript({ entry_id: 'second', episode_id: 'details', role: 'assistant', timestamp: 5, text: 'Coffee with 燕麦奶.' });
+  store.recordTranscript({ entry_id: 'first', episode_id: 'details', role: 'user', timestamp: 4, text: 'Try coffee with 5% 燕麦奶 and x_y.' });
+  store.recordTranscript({ entry_id: 'third', episode_id: 'details', role: 'assistant', timestamp: 5, text: 'Different detail.' });
+  store.recordTranscript({ entry_id: 'legacy', role: 'user', timestamp: 6, text: 'Coffee with plain milk.' });
+  assert.deepEqual(store.historySearch({ query: 'coffee', limit: 1 }).episodes.map(row => row.episode_id), ['summary']);
+  const matches = store.historySearch({ query: 'coffee', limit: 3 }).episodes;
+  assert.equal(matches[0]?.episode_id, 'summary');
+  assert.deepEqual(matches.find(row => row.episode_id === 'details')?.transcripts.map(row => row.entry_id), ['first', 'second']);
+  assert.equal(matches.find(row => row.episode_id === null)?.transcripts[0]?.entry_id, 'legacy');
+  for (const query of ['5%', 'x_y', '燕麦']) assert.equal(store.historySearch({ query }).episodes[0]?.episode_id, 'details');
+  const page = store.historySearch({ episode_id: 'details', limit: 1 });
+  assert.equal(page.episodes[0]?.episode?.turn_count, 1);
+  assert.equal(page.episodes[0]?.transcripts[0]?.entry_id, 'first');
+  const result = await historySearchTool(store, () => true).execute('history', { episode_id: 'details', after: page.next_after });
+  const next = JSON.parse((result.content[0] as { text: string }).text);
+  assert.deepEqual(next.episodes[0].transcripts.map((row: { entry_id: string }) => row.entry_id), ['second', 'third']);
+  assert.equal(next.next_after, undefined);
+  assert.throws(() => store.historySearch({ episode_id: 'summary', after: 'first' }), /cursor/);
 });
 
-test('mixed keywords find full matches across columns and rank filtered partial matches', t => {
-  const time = t.mock.method(Date, 'now', () => 1);
-  const store = new MemoryStore('owner');
+test('inbox admits only notifications and foreground delegations and consumes once per principal', t => {
+  const store = new MemoryStore(principal);
   t.after(() => store.close());
-  const add = (key: string, content: string, ms: number, category: MemoryCategory = 'preference', expires_at?: number) => {
-    time.mock.mockImplementation(() => ms);
-    return store.upsert({ key, content, category, expires_at });
-  };
-  add('test_coffee_pref', '我喜欢咖啡和燕麦奶', 1);
-  add('ninth', '咖啡 preferred-ninth', 0);
-  add('partial-older', '咖啡 燕麦奶', 2);
-  add('partial-newer', '燕麦奶咖啡', 3);
-  add('one-match', '咖啡 咖啡', 4);
-  add('expired', '咖啡 燕麦奶', 5, 'preference', 6);
-  add('wrong-category', '咖啡 燕麦奶', 7, 'fact');
-  store.forget(add('deleted', '咖啡 燕麦奶', 8).id);
-  const keys = (query: string, limit: number) =>
-    store.search(query, { category: 'preference', limit }).memories.map(memory => memory.key);
-  assert.deepEqual(keys(' test_coffee_pref\t咖啡 燕麦奶 咖啡 ', 4),
-    ['test_coffee_pref', 'partial-newer', 'partial-older', 'one-match']);
-  assert.deepEqual(keys('test_coffee_pref 咖啡 燕麦奶', 1), ['test_coffee_pref']);
-  assert.deepEqual(keys('咖啡 偏好', 2), ['one-match', 'partial-newer']);
-  assert.deepEqual(keys('咖啡 aa ab ac ad ae af ag preferred-ninth', 1), ['one-match']);
-});
-
-test('keyword search treats FTS syntax and LIKE metacharacters literally in both indexes', t => {
-  const store = new MemoryStore('owner');
-  t.after(() => store.close());
-  const literal = 'Coffee "燕麦奶" uses \\ 5% _ * OR NEAR';
-  store.upsert({ category: 'fact', key: 'literal', content: literal });
-  store.upsert({ category: 'fact', key: 'decoy', content: 'Coffee 燕麦奶 uses 50 plain text' });
-  store.recordTranscript({ entry_id: 'full', timestamp: 1, role: 'user', text: literal });
-  store.recordTranscript({ entry_id: 'two', timestamp: 2, role: 'assistant', text: '咖啡店供应燕麦奶' });
-  store.recordTranscript({ entry_id: 'one', timestamp: 3, role: 'user', text: '咖啡 咖啡' });
-  store.recordTranscript({ entry_id: 'full-mixed', timestamp: 0, role: 'user', text: 'preference 咖啡加燕麦奶' });
-  for (const term of ['"燕麦奶"', '\\', '5%', '_', '*', 'OR', 'NEAR']) {
-    assert.deepEqual(store.search(term).memories.map(({ key }) => key), ['literal']);
-  }
-  const options = { include_transcripts: true, category: 'preference' as const };
-  const transcripts = (query: string) => store.search(query, options).transcripts.map(({ entry_id }) => entry_id);
-  assert.deepEqual(transcripts('"燕麦奶" \\ 5% _ * OR NEAR'), ['full']);
-  assert.deepEqual(transcripts('preference 咖啡 燕麦奶'), ['full-mixed', 'two', 'one', 'full']);
+  const event = { id: 'trigger', source: 'trigger:maintenance', isTrigger: true, notified: false,
+    status: 'completed' as const, summary: 'Maintenance completed.', createdAt: 1 };
+  assert.equal(store.recordInboxEvent(event), false);
+  assert.equal(store.recordInboxEvent({ ...event, id: 'noop', summary: '[NOOP]' }), false);
+  assert.equal(store.recordInboxEvent({ ...event, id: 'notified', notified: true }), true);
+  assert.equal(store.recordInboxEvent({ ...event, id: 'failed', isTrigger: false, status: 'failed', createdAt: 2 }), true);
+  assert.equal(store.recordInboxEvent({ ...event, id: 'failed', isTrigger: false }), false);
+  assert.deepEqual(store.listUnseenInbox('other'), []);
+  store.markInboxConsumed('other', ['notified'], 'episode');
+  assert.deepEqual(store.listUnseenInbox(principal).map(row => row.id), ['notified', 'failed']);
+  store.markInboxConsumed(principal, ['notified'], 'episode', 3);
+  assert.deepEqual(store.listUnseenInbox(principal).map(row => row.id), ['failed']);
 });

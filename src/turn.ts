@@ -1,6 +1,7 @@
 import type { Turn } from './contract.js';
 
-export type TurnErrorCategory = 'tool_budget_exceeded' | 'model_error' | 'timeout' | 'aborted' | 'capacity' | 'empty_turn';
+export type TurnErrorCategory = 'tool_budget_exceeded' | 'model_error' | 'timeout' | 'aborted' | 'capacity' | 'empty_turn'
+  | 'isolated_model';
 
 export class AgentTurnError extends Error {
   constructor(readonly category: TurnErrorCategory) {
@@ -70,12 +71,11 @@ export function formatSubagentEnvelope(options: {
   source: string;
   task: string;
   modelAlias: string;
-  inheritContext: boolean;
+  contextBrief?: string;
   notifyOnComplete: boolean;
   timezone?: string;
   defaultTimezone?: string;
   trigger?: Turn['trigger'];
-  foregroundPrompt?: string;
 }, now = new Date()) {
   const format = (options.timezone && formatter(options.timezone))
     || (options.defaultTimezone && formatter(options.defaultTimezone))
@@ -100,9 +100,12 @@ export function formatSubagentEnvelope(options: {
     'reply_modes: text',
     'scene_mode: none',
     'model_alias: ' + options.modelAlias,
-    'inherit_context: ' + (options.inheritContext ? 'true' : 'false'),
     '</turn_meta>',
   ];
+  if (options.contextBrief) {
+    const brief = JSON.stringify(options.contextBrief).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
+    lines.push('<context_brief>', brief, '</context_brief>');
+  }
   if (trigger) {
     lines.push(options.task);
   } else {
@@ -111,7 +114,6 @@ export function formatSubagentEnvelope(options: {
       options.notifyOnComplete
         ? 'You are running asynchronously as a subagent. Complete the task using available tools. When finished, call notify_user directly to deliver the result to the user, then output a concise final summary for the main conversation log.'
         : 'You are running asynchronously as a subagent. Complete the task using available tools and output a concise final summary for the main conversation log without calling notify_user.',
-      ...(options.foregroundPrompt ? [`User request that spawned this task: ${options.foregroundPrompt}`] : []),
       'Task: ' + options.task,
       '</subagent_task>',
     );

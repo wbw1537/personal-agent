@@ -98,7 +98,7 @@ type EventRow = {
 };
 export type TriggerJob = {
   event: EventInput; eventId: string; ruleId?: string; instruction?: string; schedulePrompt?: string; timezone?: string;
-  priority: Urgency; respectQuietHours: boolean; model?: string; inheritContext?: boolean;
+  priority: Urgency; respectQuietHours: boolean; model?: string;
 };
 type Admission = { response: TriggerResponse; job?: TriggerJob };
 
@@ -418,8 +418,7 @@ export class AutomationStore {
       return this.recordAdmission({
         principal: schedule.principal, source: 'schedule', kind: 'schedule.fired', priority: schedule.priority,
         summary: schedule.name, payload: { scheduleId: externalId(id), name: schedule.name, runAt: iso(schedule.run_at_ms) },
-      }, now, schedule.prompt, schedule.timezone, schedule.model ?? undefined,
-      schedule.inherit_context === null ? undefined : Boolean(schedule.inherit_context));
+      }, now, schedule.prompt, schedule.timezone, schedule.model ?? undefined);
     });
   }
 
@@ -491,7 +490,7 @@ export class AutomationStore {
   }
 
   private recordAdmission(event: EventInput, now: number, schedulePrompt?: string, timezone?: string,
-    scheduleModel?: string, scheduleInheritContext?: boolean): Admission {
+    scheduleModel?: string): Admission {
     this.seed(event.principal, now);
     const rules = this.db.prepare('SELECT * FROM trigger_rules WHERE principal = ? AND source = ? ORDER BY id')
       .all(event.principal, event.source) as RuleRow[];
@@ -529,13 +528,11 @@ export class AutomationStore {
     const ruleId = rule && externalId(rule.id);
     const accepted = decision === 'queued_auto';
     const model = scheduleModel ?? rule?.model ?? undefined;
-    const inheritContext = scheduleInheritContext
-      ?? (rule && rule.inherit_context !== null ? Boolean(rule.inherit_context) : undefined);
     return {
       response: { accepted, decision, ruleId, eventId },
       ...(accepted && { job: { event, eventId, ruleId, schedulePrompt, timezone, instruction: rule?.instruction,
         priority: event.priority ?? rule?.priority ?? 'normal', respectQuietHours: !rule || Boolean(rule.respect_quiet_hours),
-        ...(model !== undefined && { model }), ...(inheritContext !== undefined && { inheritContext }) } }),
+        ...(model !== undefined && { model }) } }),
     };
   }
 

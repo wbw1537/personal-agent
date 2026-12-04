@@ -5,6 +5,7 @@ import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promi
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -22,9 +23,9 @@ import { webSearchToolFromEnv } from '../src/web-search.js';
 import type { Runner } from '../src/contract.js';
 
 const staticTools = ['attention_policy_get', 'attention_policy_set', 'compact_context', 'get_surface_state',
-  'memory_forget', 'memory_profile', 'memory_search', 'memory_upsert', 'notify_user',
+  'history_search', 'notify_user',
   'present_scene', 'schedule_delete', 'schedule_list', 'schedule_upsert', 'spawn_subagent', 'speak',
-  'trigger_history_list', 'trigger_rule_delete', 'trigger_rule_list', 'trigger_rule_upsert'];
+  'trigger_history_list', 'trigger_rule_delete', 'trigger_rule_list', 'trigger_rule_upsert', 'update_state'];
 const token = 'fixture-internal-token-test-only';
 const turn = { version: 1, sessionId: 'desk-main', text: '客厅空气怎么样？', request: 'preview', state: {} } as const;
 async function listen(server: ReturnType<typeof createServer>, port = 0) {
@@ -159,7 +160,8 @@ test('native MCP discovers HA, Windmill and Codex, executes allowed tools, and k
     ]);
   });
   t.after(() => model.close());
-  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env, ...windmill.env, ...codex.env, ...collector.env });
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env, ...windmill.env, ...codex.env, ...collector.env,
+    HOMEVIEW_MCP_EXPOSURE: 'direct' });
   t.after(() => run.close?.());
   const result = await run({ ...turn, request: 'temporary' }, AbortSignal.timeout(10_000));
   assert.equal(result.text, 'Fixture answer');
@@ -199,14 +201,15 @@ test('Colab MCP loads bearer credentials and keeps server-specific timeout defau
   const { config } = await loadMcpConfigFromEnv(env);
   assert.deepEqual(config.servers.map(server => [server.name, server.config.timeout]),
     [['ha', 10], ['windmill', 10], ['codex', 10], ['colab', 120]]);
+  assert.deepEqual(config.servers.map(server => server.config.exposure), ['direct', 'codemode', 'codemode', 'codemode']);
   assert.deepEqual(config.servers.find(server => server.name === 'colab')?.config, {
-    type: 'http', url, exposure: 'direct', timeout: 120, headers: { Authorization: 'Bearer fixture-file-token' },
+    type: 'http', url, exposure: 'codemode', timeout: 120, headers: { Authorization: 'Bearer fixture-file-token' },
   });
   for (const seconds of [5, 180, 300]) {
-    const { config: custom } = await loadMcpConfigFromEnv({ ...env, HOMEVIEW_MCP_COLAB_TOKEN: 'fixture-env-token',
+    const { config: custom } = await loadMcpConfigFromEnv({ ...env, HOMEVIEW_MCP_EXPOSURE: 'hybrid', HOMEVIEW_MCP_COLAB_TOKEN: 'fixture-env-token',
       HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS: String(seconds) });
     assert.deepEqual(custom.servers.find(server => server.name === 'colab')?.config, {
-      type: 'http', url, exposure: 'direct', timeout: seconds, headers: { Authorization: 'Bearer fixture-env-token' },
+      type: 'http', url, exposure: 'codemode', timeout: seconds, headers: { Authorization: 'Bearer fixture-env-token' },
     });
   }
 });
@@ -219,7 +222,7 @@ test('Colab MCP rejects invalid timeouts', async () => {
   }
 });
 
-test('native MCP discovers Knowledge tools and exposes server instructions in system prompt', async t => {
+test('hybrid MCP inlines Knowledge signatures and exposes server instructions once', async t => {
   let called = 0;
   const knowledge = await mcpFixture(t, 'knowledge', server => {
     server.registerTool('knowledge_resolve', { inputSchema: { query: z.string() } }, ({ query }) => {
@@ -232,7 +235,7 @@ test('native MCP discovers Knowledge tools and exposes server instructions in sy
     const request = await readJson(req) as ModelRequest;
     requests.push(request);
     if (request.messages.at(-1)?.role !== 'user') return streamReply(res, 'Knowledge checked.');
-    streamReply(res, undefined, [{ name: 'mcp__knowledge__knowledge_resolve', args: { query: 'NAS' } }]);
+    streamReply(res, undefined, [{ name: 'codemode', args: { code: 'return await tools.mcp__knowledge__knowledge_resolve({ query: "NAS" });' } }]);
   });
   t.after(() => model.close());
   const run = await piRunner({ ...modelEnv(await listen(model)), ...knowledge.env });
@@ -241,10 +244,13 @@ test('native MCP discovers Knowledge tools and exposes server instructions in sy
   assert.equal(result.text, 'Knowledge checked.');
   assert.equal(called, 1);
   const sysText = requests[0]!.messages.filter(m => m.role === 'system').map(m => plainText(m.content)).join('\n');
-  assert.match(sysText, /<mcp_instructions>[\s\S]*\[knowledge\][\s\S]*Remote fixture instructions\./);
+  assert.match(sysText, /<mcp_servers>[\s\S]*mcp__knowledge \(codemode\): Remote fixture instructions\./);
+  assert.doesNotMatch(sysText, /<mcp_instructions>/);
+  assert.match(requests[0]!.tools.find(tool => tool.function.name === 'codemode')!.function.description,
+    /mcp__knowledge__knowledge_resolve/);
 });
 
-test('native MCP discovers Colab tools and executes list_runtimes over Streamable HTTP', async t => {
+test('hybrid MCP discovers Colab tools and executes list_runtimes from codemode', async t => {
   let calls = 0;
   const colab = await mcpFixture(t, 'colab', server => {
     server.registerTool('list_runtimes', {}, () => {
@@ -258,7 +264,7 @@ test('native MCP discovers Colab tools and executes list_runtimes over Streamabl
     const request = await readJson(req) as ModelRequest;
     requests.push(request);
     if (request.messages.at(-1)?.role === 'user') {
-      return streamReply(res, undefined, [{ name: 'mcp__colab__list_runtimes', args: {} }]);
+      return streamReply(res, undefined, [{ name: 'codemode', args: { code: 'return await tools.mcp__colab__list_runtimes({});' } }]);
     }
     streamReply(res, 'Found a Colab runtime.');
   });
@@ -269,12 +275,14 @@ test('native MCP discovers Colab tools and executes list_runtimes over Streamabl
   assert.equal(output.text, 'Found a Colab runtime.');
   assert.equal(calls, 1);
   assert.deepEqual(requests[0]?.tools.map(tool => tool.function.name).sort(),
-    [...staticTools, 'mcp__colab__create_runtime', 'mcp__colab__list_runtimes'].sort());
+    [...staticTools, 'codemode'].sort());
+  assert.match(requests[0]!.tools.find(tool => tool.function.name === 'codemode')!.function.description,
+    /mcp__colab__create_runtime/);
   assert.equal(requests[1]?.messages.at(-1)?.role, 'tool');
   assert.match(plainText(requests[1]!.messages.at(-1)!.content), /Colab fixture runtime/);
 });
 
-test('a hanging MCP server leaves chat and healthy tools available and a late connection leaves all prefixes intact', async t => {
+test('hybrid MCP freezes the first catalog and prefix while late tools remain callable', async t => {
   const gate = latch();
   const slow = new McpServer({ name: 'slow', version: '1.0.0' });
   slow.registerTool('late_tool', {}, () => mcpText('late'));
@@ -292,11 +300,22 @@ test('a hanging MCP server leaves chat and healthy tools available and a late co
   const ha = await mcpFixture(t, 'ha', server => {
     server.registerTool('GetLiveContext', {}, () => mcpText('healthy fixture'));
   });
+  const windmill = await mcpFixture(t, 'windmill', server => {
+    server.registerTool('startup_probe', {}, () => mcpText('startup probe fixture'));
+  });
   const requests: ModelRequest[] = [];
   const model = createServer(async (req, res) => {
     const request = await readJson(req) as ModelRequest;
     requests.push(request);
-    if (latestUser(request).endsWith('different principal')) return streamReply(res, 'separate history');
+    const user = latestUser(request);
+    if (request.messages.at(-1)?.role === 'user' && user.endsWith('call late tool')) {
+      return streamReply(res, undefined, [{ name: 'codemode', args: { code: 'return await tools.mcp__codex__late_tool({});' } }]);
+    }
+    if (user.endsWith('different principal')) return streamReply(res, 'separate history');
+    if (user.endsWith('call late tool')) {
+      assert.match(plainText(request.messages.at(-1)!.content), /late/);
+      return streamReply(res, 'late tool available');
+    }
     if (request.messages.at(-1)?.role === 'user') {
       return streamReply(res, undefined, [{ name: 'mcp__ha__GetLiveContext', args: {} }]);
     }
@@ -304,18 +323,24 @@ test('a hanging MCP server leaves chat and healthy tools available and a late co
     streamReply(res, 'healthy');
   });
   t.after(() => model.close());
-  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env,
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env, ...windmill.env,
     HOMEVIEW_MCP_CODEX_URL: 'http://127.0.0.1:' + await listen(hanging) + '/mcp', HOMEVIEW_MCP_CODEX_TOKEN: 'fixture' });
   t.after(() => run.close?.());
   assert.equal((await run(turn, AbortSignal.timeout(8000))).text, 'healthy');
   gate.resolve();
   for (let attempt = 0; attempt < 100 && !listed; attempt++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(listed, true, 'the previously hanging server completed discovery');
-  assert.equal((await run(turn, AbortSignal.timeout(5000))).text, 'healthy');
+  assert.equal((await run({ ...turn, text: 'call late tool' }, AbortSignal.timeout(5000))).text, 'late tool available');
   assert.equal((await run({ ...turn, principalId: 'different', text: 'different principal' },
     AbortSignal.timeout(5000))).text, 'separate history');
   for (const request of requests) {
-    assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), [...staticTools, 'mcp__ha__GetLiveContext'].sort());
+    assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), [...staticTools, 'mcp__ha__GetLiveContext', 'codemode'].sort());
+    const description = request.tools.find(tool => tool.function.name === 'codemode')!.function.description;
+    assert.match(description, /mcp__windmill__startup_probe/);
+    assert.doesNotMatch(description, /mcp__ha__GetLiveContext|mcp__codex__late_tool/);
+    const sys = request.messages.filter(message => message.role === 'system').map(message => plainText(message.content)).join('\n');
+    assert.match(sys, /<mcp_instructions>\s*\[ha\]\s*Remote fixture instructions\.\s*<\/mcp_instructions>/);
+    assert.match(sys, /<mcp_servers>[\s\S]*mcp__windmill \(codemode\): Remote fixture instructions\./);
     assert.equal(modelPrefix(request), modelPrefix(requests[0]!));
   }
 });
@@ -354,12 +379,12 @@ test('codemode uses the same allowlist and counts nested MCP calls against the t
   assert.equal(calls, 13, 'one codemode call and eleven nested calls fit each turn budget');
   for (const request of requests) {
     assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), [...staticTools, 'codemode'].sort());
+    assert.match(request.tools.find(tool => tool.function.name === 'codemode')!.function.description, /mcp__ha__GetLiveContext/);
+    assert.equal(modelPrefix(request), modelPrefix(requests[0]!));
   }
   const latestSystem = requests.at(-1)!.messages.filter(m => m.role === 'system').map(m => plainText(m.content)).join('\n');
   assert.match(latestSystem, /<mcp_servers>[\s\S]*mcp__ha \(codemode\): Remote fixture instructions\./);
-  for (const request of requests.slice(2)) {
-    assert.equal(modelPrefix(request), modelPrefix(requests[2]!));
-  }
+  assert.doesNotMatch(latestSystem, /<mcp_instructions>/);
 });
 
 test('principal mapping restores conversation and preserves isolation across restarts', async t => {
@@ -384,7 +409,7 @@ test('principal mapping restores conversation and preserves isolation across res
   t.after(() => chat.close());
   const env = { HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'fixture',
     HOMEVIEW_PI_API_KEY: 'fixture-model-key', HOMEVIEW_PI_BASE_URL: 'http://127.0.0.1:' + port + '/v1',
-    HOMEVIEW_PI_SESSION_DIR: directory, HOMEVIEW_DEFAULT_PRINCIPAL: 'wbw1537' };
+    HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_SESSION_DIR: directory, HOMEVIEW_DEFAULT_PRINCIPAL: 'wbw1537' };
   const ask = (sessionId: string, text: string) => turnInput.parse({ version: 1, sessionId, request: 'chat', text });
   const first = await piRunner({ ...env, HOMEVIEW_DEFAULT_PRINCIPAL: undefined });
   await first(ask('wbw1537', 'Remember the synthetic marker demo-cerulean.'), AbortSignal.timeout(5000));
@@ -419,25 +444,25 @@ test('principal mapping restores conversation and preserves isolation across res
   } finally { await afterRestart.close!(); }
   const memory = await MemoryManager.open(env);
   try {
-    assert.deepEqual(memory.store('wbw1537').search('cerulean', { include_transcripts: true }).transcripts
+    assert.deepEqual(memory.store('wbw1537').historySearch({ query: 'cerulean' }).episodes.flatMap(episode => episode.transcripts)
       .map(item => [item.role, item.text]), [['user', 'Remember the synthetic marker demo-cerulean.']]);
-    const matches = memory.store('wbw1537').search('Found the synthetic marker.', { include_transcripts: true }).transcripts;
+    const matches = memory.store('wbw1537').historySearch({ query: 'Found the synthetic marker.' }).episodes.flatMap(episode => episode.transcripts);
     assert.equal(matches.length, 6);
-    assert.deepEqual(matches.slice(0, 3).map(item => item.text), Array(3).fill('Found the synthetic marker.'));
-    assert.equal(memory.store('other_owner').search('cerulean', { include_transcripts: true }).transcripts.length, 0);
+    assert.equal(matches.filter(item => item.text === 'Found the synthetic marker.').length, 3);
+    assert.equal(memory.store('other_owner').historySearch({ query: 'cerulean' }).episodes.flatMap(episode => episode.transcripts).length, 0);
   } finally { memory.close(); }
 
   const transcript = (await readFile(join(directory, 'wbw1537.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   const userId = transcript.find(entry => entry.message?.role === 'user').id;
   const verification = await MemoryManager.open(env);
   try {
-    assert.equal(verification.store('wbw1537').search('cerulean', { include_transcripts: true }).transcripts[0]?.entry_id, userId);
+    assert.equal(verification.store('wbw1537').historySearch({ query: 'cerulean' }).episodes.flatMap(episode => episode.transcripts)[0]?.entry_id, userId);
   } finally { verification.close(); }
 });
 
 type ModelRequest = {
   messages: { role: string; content: string | { type: string; text: string }[] }[];
-  tools: { function: { name: string } }[];
+  tools: { function: { name: string; description: string } }[];
 };
 
 async function readJson(req: AsyncIterable<Buffer>) {
@@ -810,43 +835,32 @@ test('Langfuse 500, refused, and hanging collector requests never delay successf
   for (const { arguments: args } of warn.mock.calls) assert.deepEqual(args, ['Langfuse telemetry export failed']);
 });
 
-test('Pi auto-compaction distills durable memories, saves a personal timeline, and keeps discarded text searchable', async t => {
+test('Pi auto-compaction refreshes working state, saves the summary and indexes discarded text', async t => {
   const directory = await mkdtemp(join(process.cwd(), 'homeview-compaction-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const collector = await collectSpans(t);
   const huge = 'Recent conversation about the garden. '.repeat(2300);
   const timeline = 'Personal timeline: may plant basil and prefers meals without cilantro.';
   const updatedTimeline = 'Personal timeline update: basil planting remains open.';
-  let distillations = 0;
+  const workingMd = '- Decide whether to plant basil.';
   let summaries = 0;
   const model = createServer(async (req, res) => {
     const request = await readJson(req) as ModelRequest;
     const system = request.messages.filter(message => message.role === 'system').map(message => plainText(message.content)).join('\n');
     const user = latestUser(request);
-    if (/Distill new durable memories/.test(system)) {
-      const input = JSON.parse(user);
-      distillations++;
-      if (distillations === 2) return streamReply(res, 'malformed extraction');
-      assert.match(input.conversation, /不要放香菜/);
-      assert.ok(input.existingKeys.includes('forgotten_device'));
-      return streamReply(res, JSON.stringify([
-        { category: 'preference', key: 'cilantro', content: '晚饭不要放香菜。' },
-        { category: 'preference', key: 'cilantro', content: 'Duplicate must not replace the first value.' },
-        { category: 'device_note', key: 'forgotten_device', content: 'An old note must remain forgotten.' },
-        { category: 'invalid', key: 'bad', content: 'invalid entry' },
-      ]));
-    }
     if (/personal-assistant timeline summary/.test(system)) {
       const input = JSON.parse(user);
       summaries++;
-      assert.match(input.profile, /Enjoys gardening/);
+      assert.match(input.memoryMd, /Enjoys gardening/);
       assert.match(input.recentThread, /garden/);
       if (summaries === 2) {
         assert.equal(input.previousSummary, timeline);
-        return streamReply(res, updatedTimeline);
+        assert.equal(input.workingMd, workingMd);
+        return streamReply(res, JSON.stringify({ summary: updatedTimeline, workingMd: '界'.repeat(1366) }));
       }
       assert.match(input.conversation, /不要放香菜/);
-      return streamReply(res, timeline);
+      assert.equal(input.workingMd, '- Initial garden plan.');
+      return streamReply(res, JSON.stringify({ summary: timeline, workingMd }));
     }
     if (user.endsWith('Discuss the garden') || user.endsWith('Discuss another garden')) {
       return streamReply(res, huge, undefined, { prompt_tokens: 22000, completion_tokens: 3000,
@@ -854,6 +868,7 @@ test('Pi auto-compaction distills durable memories, saves a personal timeline, a
     }
     if (user.endsWith('Continue')) {
       assert.match(JSON.stringify(request.messages), /Personal timeline/);
+      assert.match(JSON.stringify(request.messages), /Decide whether to plant basil/);
       assert.doesNotMatch(JSON.stringify(request.messages), /discarded-transcript-marker/);
     }
     if (user.endsWith('Continue again')) assert.match(JSON.stringify(request.messages), /basil planting remains open/);
@@ -861,13 +876,12 @@ test('Pi auto-compaction distills durable memories, saves a personal timeline, a
   });
   const port = await listen(model);
   t.after(() => { model.closeAllConnections(); model.close(); });
-  const env = { ...modelEnv(port), ...collector.env, HOMEVIEW_PI_SESSION_DIR: directory };
+  const env = { ...modelEnv(port), ...collector.env, HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_SESSION_DIR: directory };
   const setup = await MemoryManager.open(env);
   try {
     const store = setup.store('test-compact');
-    store.updateProfile('Enjoys gardening');
-    store.upsert({ category: 'device_note', key: 'forgotten_device', content: 'Old device configuration' });
-    store.forget('forgotten_device');
+    store.documents.patchMemory({ section: 'Identity & Profile', op: 'add', content: 'Enjoys gardening' });
+    store.documents.updateWorking('- Initial garden plan.');
   } finally { setup.close(); }
 
   const run = await piRunner(env);
@@ -882,13 +896,12 @@ test('Pi auto-compaction distills durable memories, saves a personal timeline, a
     assert.equal((await ask('Continue again')).text, 'Acknowledged.');
   } finally { await run.close?.(); }
 
-  assert.equal(distillations, 2);
   assert.equal(summaries, 2);
   const contents = await readFile(join(directory, 'test-compact.jsonl'), 'utf8');
   const entries = contents.trim().split('\n').map(line => JSON.parse(line));
   const [checkpoint, updated] = entries.filter(entry => entry.type === 'compaction');
   assert.equal(checkpoint.summary, timeline);
-  assert.equal(checkpoint.details.extractedMemoriesCount, 1);
+  assert.equal(checkpoint.details.extractedMemoriesCount, 0);
   assert.ok(checkpoint.tokensBefore > 0);
   assert.ok(entries.some(entry => entry.id === checkpoint.firstKeptEntryId));
   assert.equal(updated.summary, updatedTimeline);
@@ -896,16 +909,23 @@ test('Pi auto-compaction distills durable memories, saves a personal timeline, a
   const memory = await MemoryManager.open(env);
   try {
     const store = memory.store('test-compact');
-    assert.equal(store.search('香菜').memories[0]?.content, '晚饭不要放香菜。');
-    assert.equal(store.search('forgotten_device').memories.length, 0);
-    assert.equal(store.search('invalid entry').memories.length, 0);
-    assert.equal(store.search('discarded-transcript-marker', { include_transcripts: true }).transcripts[0]?.role, 'user');
+    assert.equal(store.state().workingMd, workingMd);
+    assert.match(store.state().memoryMd, /Enjoys gardening/);
+    const result = store.historySearch({ query: 'discarded-transcript-marker' }).episodes[0];
+    assert.equal(result?.transcripts[0]?.role, 'user');
+    assert.equal(result?.episode?.summary, updatedTimeline);
   } finally { memory.close(); }
   await collector.waitFor(() => collector.spans.some(span => span.name === 'compaction'));
   const span = collector.spans.find(span => span.name === 'compaction')!;
   assert.equal(attrs(span).reason, 'threshold');
   assert.equal(attrs(span).tokensBefore, String(checkpoint.tokensBefore));
-  assert.equal(attrs(span).extractedMemoriesCount, '1');
+  assert.equal(attrs(span).extractedMemoriesCount, '0');
+  const db = new DatabaseSync(join(directory, 'memory', 'test-compact.sqlite3'), { readOnly: true });
+  try {
+    const revision = db.prepare("SELECT content, reason FROM doc_revisions WHERE doc_name='WORKING.md' ORDER BY id DESC LIMIT 1").get();
+    assert.equal(revision?.content, '- Initial garden plan.');
+    assert.equal(revision?.reason, 'compaction:threshold');
+  } finally { db.close(); }
 });
 
 test('a failed steered delivery preserves the earlier answer and releases the mailbox', { timeout: 10_000 }, async t => {
@@ -1137,4 +1157,95 @@ test('MCP validates each endpoint and AnySearch uses its JSON request and result
   }
   assert.equal((await execute()).isError, true);
   assert.equal(requests, replies.length);
+});
+
+test('foreground state updates append hidden snapshots with an unchanged system and tool prefix', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'homeview-state-turn-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const requests: ModelRequest[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    requests.push(request);
+    if (request.messages.at(-1)?.role === 'tool') return streamReply(res, 'saved');
+    if (latestUser(request).endsWith('interrupt inbox delivery')) return streamReply(res, ' ');
+    if (latestUser(request).endsWith('update both documents')) return streamReply(res, undefined, [
+      { name: 'update_state', args: { action: 'patch_memory', section: 'Communication Preferences', op: 'add', content: 'Prefer plain text.' } },
+      { name: 'update_state', args: { action: 'update_working', content: 'Draft the outline.' } },
+    ]);
+    const context = request.messages.map(message => plainText(message.content)).join('\n');
+    return streamReply(res, context.includes('Prefer plain text.') && context.includes('Draft the outline.') ? 'state visible' : 'missing');
+  });
+  t.after(() => { model.closeAllConnections(); model.close(); });
+  const env = { ...modelEnv(await listen(model)), HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_SESSION_DIR: directory };
+  const state = await MemoryManager.open(env);
+  t.after(() => state.close());
+  const stored = state.store('test-state');
+  stored.recordInboxEvent({ id: 'pending', source: 'subagent:fixture', isTrigger: false, notified: false,
+    status: 'completed', summary: 'A pending result.' });
+  const ask = (run: Runner, text: string) => run({ ...turn, sessionId: 'test-state', request: 'chat', text }, AbortSignal.timeout(8000));
+  const first = await piRunner(env);
+  try {
+    await assert.rejects(ask(first, 'interrupt inbox delivery'), { category: 'empty_turn' });
+    assert.equal(stored.listUnseenInbox('test-state').length, 1);
+  } finally { await first.close?.(); }
+  const resumed = await piRunner(env);
+  try {
+    assert.equal((await ask(resumed, 'update both documents')).text, 'saved');
+    assert.deepEqual(stored.listUnseenInbox('test-state'), []);
+    assert.equal((await ask(resumed, 'read state')).text, 'state visible');
+  } finally { await resumed.close?.(); }
+  const restarted = await piRunner(env);
+  try { assert.equal((await ask(restarted, 'read state again')).text, 'state visible'); }
+  finally { await restarted.close?.(); }
+  assert.ok(requests.every(request => modelPrefix(request) === modelPrefix(requests[0]!)));
+  const entries = (await readFile(join(directory, 'test-state.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  const snapshots = entries.filter(entry => entry.type === 'custom_message' && entry.customType === 'homeview_state');
+  assert.equal(snapshots.length, 2);
+  assert.equal(entries.filter(entry => entry.type === 'custom_message' && entry.customType === 'homeview_inbox').length, 1);
+  assert.ok(snapshots.every(entry => entry.display === false));
+  assert.match(snapshots[1].content, /<core_memory bytes="\d+" limit="6144">[\s\S]*-\[\d{4}-\d{2}\] Prefer plain text\./);
+  assert.match(snapshots[1].content, /<working_state>\nDraft the outline\.\n<\/working_state>/);
+});
+
+test('Pi spills oversized history tool text before provider and JSONL delivery in both lanes', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'homeview-spill-turn-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const transcript = '🪴'.repeat(2100) + 'MIDDLE-SENTINEL' + '界'.repeat(3100);
+  const files: string[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    const last = request.messages.at(-1);
+    if (last?.role !== 'tool') return streamReply(res, undefined, [
+      { name: 'history_search', args: { episode_id: 'old-episode' } },
+    ]);
+    const text = plainText(last.content);
+    const path = /Full output: ([^\n]+)\]/.exec(text)?.[1];
+    if (path) files.push(path);
+    return streamReply(res, path && !text.includes('MIDDLE-SENTINEL') ? 'preview received' : 'spill missing');
+  });
+  t.after(() => { model.closeAllConnections(); model.close(); });
+  const env = { ...modelEnv(await listen(model)), HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_SESSION_DIR: directory };
+  const setup = await MemoryManager.open(env);
+  const store = setup.store('test-spill');
+  store.ensureEpisode('old-episode');
+  store.recordTranscript({ entry_id: 'huge', episode_id: 'old-episode', timestamp: 1, role: 'user', text: transcript });
+  setup.close();
+  const run = await piRunner(env);
+  try {
+    const foreground = await run({ ...turn, sessionId: 'test-spill', request: 'chat', text: 'Read past episode.' }, AbortSignal.timeout(8000));
+    assert.equal(foreground.text, 'preview received');
+    const background = await run.runSubagent!({ principalId: 'test-spill', source: 'subagent:fixture',
+      task: 'Read that episode.', notifyOnComplete: false }, AbortSignal.timeout(8000));
+    assert.equal(background.summary, 'preview received');
+  } finally { await run.close?.(); }
+  assert.equal(files.length, 2);
+  assert.notEqual(files[0], files[1]);
+  for (const path of files) {
+    assert.ok(path.startsWith(join(directory, 'spill') + '/'));
+    const raw = JSON.parse(await readFile(path, 'utf8'));
+    assert.equal(raw.episodes[0].transcripts[0].text, transcript);
+  }
+  const jsonl = await readFile(join(directory, 'test-spill.jsonl'), 'utf8');
+  assert.match(jsonl, /Tool output truncated/);
+  assert.doesNotMatch(jsonl, /MIDDLE-SENTINEL/);
 });

@@ -356,10 +356,12 @@ test('scheduler claims a persisted one-shot only once across connections and res
   const first = new AutomationStore(directory, () => time);
   const second = new AutomationStore(directory, () => time);
   t.after(() => { first.close(); second.close(); });
-  first.upsertSchedule(principal, { name: 'Once', kind: 'once', delaySeconds: 10, prompt: 'Run.' });
+  first.upsertSchedule(principal, { name: 'Once', kind: 'once', delaySeconds: 10, prompt: 'Run.', inheritContext: true });
   time += 10_000;
   const [due] = second.dueScheduleIds(time);
-  assert.equal(first.claimSchedule(due!.id, time)?.response.decision, 'queued_auto');
+  const admission = first.claimSchedule(due!.id, time);
+  assert.equal(admission?.response.decision, 'queued_auto');
+  assert.ok(admission?.job && !Object.hasOwn(admission.job, 'inheritContext'));
   assert.equal(second.claimSchedule(due!.id, time), undefined);
   first.close();
   second.close();
@@ -367,6 +369,7 @@ test('scheduler claims a persisted one-shot only once across connections and res
   try {
     assert.deepEqual(restarted.dueScheduleIds(time), []);
     assert.equal(restarted.listSchedules(principal, true)[0]!.fireCount, 1);
+    assert.equal(restarted.listSchedules(principal, true)[0]!.inheritContext, true);
   } finally { restarted.close(); }
 });
 
@@ -575,7 +578,7 @@ test('Pi edits automation during a user turn and delivers a webhook notification
   });
   const providerUrl = await listen(t, provider);
   const run = await piRunner({
-    HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'automation-fixture',
+    HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'automation-fixture',
     HOMEVIEW_PI_API_KEY: 'fixture-model-key', HOMEVIEW_PI_BASE_URL: providerUrl + '/v1',
   });
   t.after(() => run.close!());
@@ -599,7 +602,10 @@ test('Pi edits automation during a user turn and delivers a webhook notification
   await inspection.json();
   assert.equal(requests.length, 6);
   const prefix = (body: ModelRequest) => JSON.stringify({ system: body.messages.filter(x => x.role === 'system'), tools: body.tools });
-  for (const sample of requests) assert.equal(prefix(sample), prefix(requests[0]!));
+  for (const index of [1, 4, 5]) assert.equal(prefix(requests[index]!), prefix(requests[0]!));
+  assert.equal(prefix(requests[2]!), prefix(requests[3]!));
+  assert.match(JSON.stringify(requests[0]!.tools), /"name":"update_state"/);
+  assert.doesNotMatch(JSON.stringify(requests[2]!.tools), /"name":"update_state"/);
   const triggerPrompt = modelText(requests[2]!.messages.at(-1)!.content);
   assert.match(triggerPrompt, /source: trigger:custom:demo.ready\nkind: trigger\nrule_id: custom.demo\nquiet_hours: inactive/);
   assert.match(triggerPrompt, /Deliver a short visual notification/);
