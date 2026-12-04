@@ -8,6 +8,7 @@ import type { Episode, InboxEvent, MemoryStore, Transcript } from './memory.js';
 import type { CompactionTarget } from './compaction.js';
 import { reflectEpisode } from './reflection.js';
 import { episodeBootstrapType, memoryBytes, type ReflectionState } from './state-documents.js';
+import { splitTurnEnvelope } from './turn.js';
 
 export function lifecycleMode(raw?: string) {
   if (!raw || raw === 'episode') return 'episode';
@@ -50,12 +51,6 @@ function boundedTailPart(text: string, limit: number) {
   return text.slice(0, end).trim();
 }
 
-function plainUser(text: string) {
-  const delimiter = '\n</turn_meta>\n';
-  const end = text.startsWith('<turn_meta>\n') ? text.indexOf(delimiter) : -1;
-  return end >= 0 ? text.slice(end + delimiter.length) : text;
-}
-
 type QA = Pick<Transcript, 'role' | 'text'>;
 
 export function recentTail(messages: readonly QA[]) {
@@ -63,7 +58,7 @@ export function recentTail(messages: readonly QA[]) {
   for (const message of messages) {
     const text = message.text.trim();
     if (!text) continue;
-    if (message.role === 'user') rounds.push({ question: plainUser(text) });
+    if (message.role === 'user') rounds.push({ question: splitTurnEnvelope(text).text });
     else {
       const latest = rounds.at(-1);
       if (latest) latest.answer = text;

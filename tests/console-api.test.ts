@@ -1,0 +1,424 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { createServer, request, type Server, type ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { bearerMatches, ConsoleSessionStore, hash, parseAllowedOrigins } from '../src/console-auth.js';
+import type { Runner } from '../src/contract.js';
+import { agentServer } from '../src/http.js';
+import { MemoryManager } from '../src/memory.js';
+import { piRunner } from '../src/pi.js';
+import { toolSummary } from '../src/tool-summary.js';
+
+const token = 'homeview-console-test-token';
+const bearer = { Authorization: 'Bearer ' + token };
+const jsonHeaders = { 'Content-Type': 'application/json' };
+const principal = 'console-owner';
+const basic = { version: 1, sessionId: 'desk', request: 'chat', text: 'Hello', inputMode: 'text', replyModes: ['text'] };
+
+async function listen(t: TestContext, server: Server) {
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address === 'object');
+  return 'http://127.0.0.1:' + address.port;
+}
+
+async function tempDir(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), 'homeview-console-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+type ModelRequest = {
+  model: string; reasoning_effort?: string;
+  messages: { role: string; content: string | { text: string }[] }[];
+};
+type ToolCall = { name: string; arguments: object };
+
+async function modelFixture(t: TestContext, handle: (body: ModelRequest, res: ServerResponse) => void) {
+  return (await listen(t, createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    handle(JSON.parse(Buffer.concat(chunks).toString('utf8')), res);
+  }))) + '/v1';
+}
+
+function modelReply(res: ServerResponse, model: string, text?: string, tool?: ToolCall) {
+  const frame = (delta: object, finish_reason: string | null) => 'data: ' + JSON.stringify({
+    id: 'console-fixture', model, object: 'chat.completion.chunk', created: 0,
+    choices: [{ index: 0, delta, finish_reason }],
+  }) + '\n\n';
+  res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+  res.write(frame(tool ? { role: 'assistant', tool_calls: [{ index: 0, id: 'console_call', type: 'function',
+    function: { name: tool.name, arguments: JSON.stringify(tool.arguments) } }] } : { role: 'assistant', content: text }, null));
+  res.end(frame({}, tool ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n');
+}
+
+const postTurn = (base: string, body: object, headers: Record<string, string> = bearer) => fetch(base + '/v1/turn', {
+  method: 'POST', headers: { ...headers, ...jsonHeaders }, body: JSON.stringify({ ...basic, ...body }),
+});
+
+function sseEvents(stream: string, name: string) {
+  return stream.split('\n\n').filter(frame => frame.startsWith('event: ' + name + '\n'))
+    .map(frame => JSON.parse(frame.split('\ndata: ')[1]!));
+}
+
+test('console bootstrap publishes the physical catalog and explicit model and thinking choices survive tool continuations', async t => {
+  const requested: [string, string | undefined][] = [];
+  const main = await modelFixture(t, (body, res) => {
+    requested.push([body.model, body.reasoning_effort]);
+    modelReply(res, body.model, 'Main reply');
+  });
+  const remote = await modelFixture(t, (body, res) => {
+    requested.push([body.model, body.reasoning_effort]);
+    const tool = body.messages.at(-1)?.role === 'user' && body.model === 'Hydrogen-4'
+      ? { name: 'update_state', arguments: { action: 'update_working', content: 'Keep the fixture private.' } } : undefined;
+    modelReply(res, body.model, 'Remote reply', tool);
+  });
+  const run = await piRunner({
+    HOMEVIEW_PI_MODELS: JSON.stringify({
+      contextWindow: 65_536,
+      catalog: [
+        { provider: 'primary', model: 'flash', label: 'Daily model', maxTokens: 4_000 },
+        { provider: 'remote', model: 'Hydrogen-4', label: 'Hydrogen', baseUrl: remote,
+          apiKeyEnv: 'REMOTE_KEY', apiKeyFile: 'remote-key-file', thinkingLevels: ['high', 'medium', 'off'] },
+        { provider: 'remote', model: 'plain', thinkingLevels: ['off'] },
+      ],
+      models: {
+        fast_txt: { provider: 'primary', model: 'flash', baseUrl: main, apiKeyEnv: 'PRIMARY_KEY', thinkingLevel: 'high' },
+        fast_voice: { provider: 'primary', model: 'flash', thinkingLevel: 'off' },
+        heavy: { provider: 'remote', model: 'heavy-fixture', thinkingLevel: 'high' },
+      },
+      routes: { text: 'fast_txt', voice: 'fast_voice' },
+    }),
+    PRIMARY_KEY: 'primary-fixture-key', REMOTE_KEY: 'remote-fixture-key', HOMEVIEW_TIMEZONE: 'Asia/Shanghai',
+    HOMEVIEW_DEFAULT_PRINCIPAL: principal,
+  });
+  t.after(() => run.close?.());
+  const base = await listen(t, agentServer(run, token));
+
+  assert.equal((await fetch(base + '/v1/console/bootstrap')).status, 401);
+  const bootstrap = await (await fetch(base + '/v1/console/bootstrap', { headers: bearer })).json();
+  assert.equal(bootstrap.principalId, principal);
+  assert.equal(bootstrap.timezone, 'Asia/Shanghai');
+  assert.equal(bootstrap.lifecycle, 'episode');
+  assert.equal(bootstrap.audioEnabled, false);
+  assert.deepEqual(bootstrap.routes, { voice: 'fast_voice', text: 'fast_txt', trigger: 'fast_txt', subagent: 'fast_txt' });
+  assert.deepEqual(bootstrap.presets.find((preset: { alias: string }) => preset.alias === 'fast_txt'),
+    { alias: 'fast_txt', modelId: 'primary/flash', thinkingLevel: 'high' });
+  assert.equal(bootstrap.models.length, 4);
+  assert.deepEqual(bootstrap.models.find((model: { id: string }) => model.id === 'remote/Hydrogen-4'), {
+    id: 'remote/Hydrogen-4', provider: 'remote', model: 'Hydrogen-4', label: 'Hydrogen', reasoning: true,
+    thinkingLevels: ['off', 'medium', 'high'], contextWindow: 65_536, maxTokens: 16_384,
+  });
+  assert.deepEqual(bootstrap.models.find((model: { id: string }) => model.id === 'remote/plain').thinkingLevels, ['off']);
+  assert.equal(bootstrap.models.find((model: { id: string }) => model.id === 'primary/flash').maxTokens, 4_000);
+  assert.doesNotMatch(JSON.stringify(bootstrap), /apiKey|fixture-key|remote-key-file|baseUrl|https?:\/\//);
+
+  for (const [body, error] of [
+    [{ model: 'nonexistent' }, 'Unknown model'],
+    [{ model: 'remote/nonexistent' }, 'Unknown model'],
+    [{ model: 'remote/plain', thinkingLevel: 'high' }, 'Unsupported thinking level for model'],
+    [{ model: 'remote/Hydrogen-4', thinkingLevel: 'low' }, 'Unsupported thinking level for model'],
+    [{ thinkingLevel: 'xhigh' }, 'Unsupported thinking level for model'],
+  ] as const) {
+    const response = await postTurn(base, body, { ...bearer, Accept: 'text/event-stream' });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error });
+  }
+  assert.deepEqual(requested, []);
+  for (const body of [
+    {}, { inputMode: 'speech' }, { thinkingLevel: 'medium' }, { model: 'heavy' },
+    { model: 'fast_voice', thinkingLevel: 'low' },
+  ]) {
+    const response = await postTurn(base, body);
+    assert.equal(response.status, 200);
+    await response.json();
+  }
+  const response = await postTurn(base, { model: 'remote/Hydrogen-4', thinkingLevel: 'medium' },
+    { ...bearer, Accept: 'text/event-stream' });
+  assert.equal(response.status, 200);
+  const events = sseEvents(await response.text(), 'status');
+  assert.deepEqual(events.find(event => event.phase === 'tool_start'),
+    { phase: 'tool_start', tool: 'update_state', summary: 'update_working' });
+  const end = events.find(event => event.phase === 'tool_end');
+  assert.equal(end.isError, false);
+  assert(Number.isInteger(end.durationMs) && end.durationMs >= 0);
+  assert.deepEqual(requested, [
+    ['flash', 'high'], ['flash', undefined], ['flash', 'medium'], ['heavy-fixture', 'high'],
+    ['flash', 'low'], ['Hydrogen-4', 'medium'], ['Hydrogen-4', 'medium'],
+  ]);
+});
+
+test('console auth issues, scopes and revokes cookies while bearer clients keep origin-free access', async t => {
+  const principals: (string | undefined)[] = [];
+  const run: Runner = async (turn) => {
+    principals.push(turn.principalId);
+    return { version: 1, text: 'ok' };
+  };
+  const origin = 'http://console.lan:4443';
+  const server = agentServer(run, token, undefined, { defaultPrincipal: principal, allowedOrigins: origin + ', http://localhost:4443' });
+  const base = await listen(t, server);
+  assert.equal(server.requestTimeout, 30_000);
+  const auth = (init?: RequestInit) => fetch(base + '/v1/console/auth', init);
+  const unauthenticated = await auth();
+  assert.equal(unauthenticated.status, 200);
+  assert.equal(unauthenticated.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await unauthenticated.json(), { authenticated: false });
+  for (const invalid of [token.slice(1), token.slice(0, -1) + 'z', '']) {
+    const response = await auth({ method: 'POST', headers: jsonHeaders, body: JSON.stringify({ token: invalid }) });
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get('set-cookie'), null);
+  }
+
+  const login = await auth({ method: 'POST', headers: { ...jsonHeaders, Origin: origin }, body: JSON.stringify({ token }) });
+  assert.equal(login.status, 200);
+  const setCookie = login.headers.get('set-cookie')!;
+  assert.match(setCookie, /^pa_session=[\w-]{43}; HttpOnly; SameSite=Strict; Path=\/; Max-Age=86400$/);
+  const Cookie = setCookie.split(';')[0]!;
+  const status = await login.json();
+  assert.equal(status.authenticated, true);
+  assert.equal(status.principalId, principal);
+  assert(Date.parse(status.expiresAt) > Date.now());
+  const probe = await auth({ headers: { Cookie } });
+  assert.equal((await probe.json()).authenticated, true);
+  assert.equal((await auth({ headers: { Cookie, 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  assert.equal((await postTurn(base, {}, { Cookie })).status, 403);
+  assert.equal((await postTurn(base, {}, { Cookie, Origin: origin + '/' })).status, 403);
+  assert.equal((await postTurn(base, {}, { Cookie, Origin: origin + '.evil.test' })).status, 403);
+  assert.equal((await postTurn(base, {}, { Cookie, Origin: origin, 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+  assert.equal((await postTurn(base, { principalId: 'someone-else' }, { Cookie, Origin: origin })).status, 403);
+  assert.equal((await postTurn(base, {}, { Cookie, Origin: origin })).status, 200);
+  assert.equal((await postTurn(base, { principalId: 'bearer-client' })).status, 200);
+  assert.deepEqual(principals, [principal, 'bearer-client']);
+  const outbox = await fetch(base + '/v1/events/stream', { headers: { Cookie } });
+  assert.equal(outbox.status, 200);
+  assert.match(outbox.headers.get('content-type')!, /text\/event-stream/);
+  await outbox.body!.cancel();
+  assert.equal((await fetch(base + '/v1/audio/transcriptions', { method: 'POST', headers: { Cookie, Origin: origin } })).status, 503);
+  assert.equal((await fetch(base + '/internal/v1/triggers', { method: 'POST', headers: { Origin: origin } })).status, 403);
+
+  assert.equal((await auth({ method: 'DELETE', headers: { Cookie } })).status, 403);
+  const logout = await auth({ method: 'DELETE', headers: { Cookie, Origin: origin } });
+  assert.equal(logout.status, 200);
+  assert.match(logout.headers.get('set-cookie')!, /^pa_session=; .*Max-Age=0$/);
+  assert.deepEqual(await logout.json(), { authenticated: false });
+  assert.deepEqual(await (await auth({ headers: { Cookie } })).json(), { authenticated: false });
+  assert.equal((await postTurn(base, {}, { Cookie, Origin: origin })).status, 401);
+
+  const forwarded = await auth({ method: 'POST', headers: { ...bearer, 'X-Forwarded-Proto': 'https' } });
+  assert.match(forwarded.headers.get('set-cookie')!, /^__Host-pa_session=[\w-]{43}; HttpOnly; Secure;/);
+  const secureBase = await listen(t, agentServer(run, token, undefined, { allowedOrigins: 'https://console.lan:4443' }));
+  const httpsLogin = await fetch(secureBase + '/v1/console/auth', { method: 'POST', headers: bearer });
+  assert.match(httpsLogin.headers.get('set-cookie')!, /^__Host-pa_session=[\w-]{43}; HttpOnly; Secure;/);
+  assert.throws(() => parseAllowedOrigins('https://console.lan/a'), /Invalid HOMEVIEW_ALLOWED_ORIGINS/);
+});
+
+test('console session capacity, idle timeout and absolute expiry use a bounded sliding session window', () => {
+  let now = 0;
+  const hour = 3600_000;
+  const sessions = new ConsoleSessionStore(principal, () => now);
+  const first = sessions.issue().id;
+  const second = sessions.issue().id;
+  for (let i = 0; i < 14; i++) sessions.issue();
+  assert(sessions.authenticate(first));
+  sessions.issue();
+  assert.equal(sessions.authenticate(second), undefined);
+  now = 11 * hour;
+  assert(sessions.authenticate(first));
+  now = 22 * hour;
+  assert(sessions.authenticate(first));
+  now = 24 * hour;
+  assert.equal(sessions.authenticate(first), undefined);
+  const idle = sessions.issue().id;
+  now += 12 * hour;
+  assert.equal(sessions.authenticate(idle), undefined);
+  const expected = hash('Bearer ' + token);
+  assert(bearerMatches('Bearer ' + token, expected));
+  assert(!bearerMatches('Bearer ' + token.slice(1), expected));
+  assert(!bearerMatches('Bearer ' + token.slice(0, -1) + 'z', expected));
+});
+
+test('tool summaries show only useful arguments and redact credential-bearing values', () => {
+  assert.equal(toolSummary('codemode', { code: [
+    '// tools.comment_only()',
+    'const unused = "tools.string_only()";',
+    'await tools.mcp__knowledge__knowledge_overview({});',
+    'await tools["worker_sessions"]({});',
+    'await tools.worker_task({});',
+    'await query_backup_status();',
+  ].join('\n') }), 'knowledge_overview, worker_sessions, worker_task, query_backup_status');
+  assert.equal(toolSummary('bash', { command: 'ls -l ./docs' }), 'ls -l ./docs');
+  assert.equal(toolSummary('bash', { command: 'curl -u user:private-value gateway.lan' }), '[redacted]');
+  assert.equal(toolSummary('web_search', { query: 'Bearer confidential' }), '[redacted]');
+  assert.equal(toolSummary('web_search', { query: '长'.repeat(300) })?.length, 160);
+  assert.equal(toolSummary('history_search', { episode_id: 'older-episode' }), 'older-episode');
+  assert.equal(toolSummary('spawn_subagent', { model: 'heavy', task: 'Summarize the garden notes' }),
+    'heavy · Summarize the garden notes');
+  assert.equal(toolSummary('mcp__ha__HassTurnOn', { target: { entity_id: ['light.desk', 'light.hall'] }, ignored: token }),
+    'light.desk, light.hall');
+  assert.equal(toolSummary('present_scene', { xml: '<private/>' }), undefined);
+});
+
+test('console episodes read the saved branch and fallback transcripts without initializing Pi or MCP', async t => {
+  const dir = await tempDir(t);
+  let mcpRequests = 0;
+  let toolCalls = 0;
+  const mcp = new McpServer({ name: 'knowledge', version: '1.0.0' });
+  mcp.registerTool('knowledge_overview', {}, () => {
+    toolCalls++;
+    return { content: [{ type: 'text', text: 'private tool payload' }] };
+  });
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => crypto.randomUUID(), enableJsonResponse: true });
+  await mcp.connect(transport);
+  t.after(() => mcp.close());
+  const mcpBase = await listen(t, createServer((req, res) => {
+    mcpRequests++;
+    void transport.handleRequest(req, res);
+  }));
+  let modelRequests = 0;
+  const model = await modelFixture(t, (body, res) => {
+    modelRequests++;
+    const call = body.messages.at(-1)?.role === 'user'
+      ? { name: 'codemode', arguments: { code: '/* fixture secret comment */ return await tools.mcp__knowledge__knowledge_overview({});' } }
+      : undefined;
+    modelReply(res, body.model, 'Knowledge checked.', call);
+  });
+  const env = {
+    HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'console-fixture',
+    HOMEVIEW_PI_BASE_URL: model, HOMEVIEW_PI_API_KEY: 'fixture-test-key',
+    HOMEVIEW_PI_SESSION_DIR: dir, HOMEVIEW_DEFAULT_PRINCIPAL: principal,
+    HOMEVIEW_MCP_KNOWLEDGE_URL: mcpBase + '/mcp', HOMEVIEW_MCP_KNOWLEDGE_TOKEN: 'fixture-knowledge-token',
+  };
+  const first = await piRunner(env);
+  t.after(() => first.close?.());
+  const firstBase = await listen(t, agentServer(first, token, undefined, { defaultPrincipal: principal }));
+  const turn = await postTurn(firstBase, { text: 'Check knowledge', model: 'homeview-compatible/console-fixture', thinkingLevel: 'off' },
+    { ...bearer, Accept: 'text/event-stream' });
+  const statuses = sseEvents(await turn.text(), 'status');
+  const started = statuses.find(event => event.phase === 'tool_start' && event.tool === 'codemode');
+  const ended = statuses.find(event => event.phase === 'tool_end' && event.tool === 'codemode');
+  assert.equal(started.summary, 'knowledge_overview');
+  assert.equal(ended.isError, false);
+  assert(ended.durationMs >= 0);
+  assert.equal(toolCalls, 1);
+  const active = await (await fetch(firstBase + '/v1/console/episodes', { headers: bearer })).json();
+  const id = active.episodes[0].episode_id as string;
+  await first.close?.();
+
+  const memory = await MemoryManager.open(env);
+  const store = memory.store(principal);
+  const file = store.episode(id)!.jsonl_path!;
+  const original = await readFile(file, 'utf8');
+  assert.match(original, /episode_bootstrap|homeview_state/);
+  assert.match(original, /"role":"toolResult"/);
+  assert.match(original, /"type":"toolCall"/);
+  for (const older of ['old-a', 'old-b', 'old-c', 'old-d']) {
+    store.ensureEpisode(older, 100);
+    store.recordTranscript({ episode_id: older, entry_id: older + '-message', timestamp: 101, role: 'user', text: older });
+    store.finishEpisode(older, older + ' summary', 102);
+  }
+  store.ensureEpisode('legacy-memory-test');
+  memory.store('other').ensureEpisode('other-episode');
+  memory.close();
+
+  const restarted = await piRunner(env);
+  t.after(() => restarted.close?.());
+  const base = await listen(t, agentServer(restarted, token, undefined, { defaultPrincipal: principal }));
+  const get = async (query = '') => {
+    const response = await fetch(base + '/v1/console/episodes' + query, { headers: bearer });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const before = { mcpRequests, modelRequests, file: await stat(file), entries: await readdir(join(dir, 'episodes', principal)) };
+  const page = await get('?limit=2&principal=other');
+  assert.deepEqual(page.episodes.map((ep: { episode_id: string }) => ep.episode_id), [id, 'old-d']);
+  assert.equal(page.nextBefore, 'old-d');
+  assert.equal(page.hasMore, true);
+  assert.equal(page.episodes[0].status, 'open');
+  assert.equal(page.episodes[0].closed_at, null);
+  assert.equal(page.episodes[0].turn_count, 1);
+  const [user, assistant] = page.episodes[0].turns;
+  assert.deepEqual({ role: user.role, text: user.text, model: user.model, source: user.source, thinkingLevel: user.thinkingLevel },
+    { role: 'user', text: 'Check knowledge', model: 'homeview-compatible/console-fixture', source: 'homeview:desk', thinkingLevel: 'off' });
+  assert.equal(assistant.text, 'Knowledge checked.');
+  assert.deepEqual(assistant.toolCalls, [{ id: 'console_call', name: 'codemode', summary: started.summary, isError: false }]);
+  assert.doesNotMatch(JSON.stringify(page), /<turn_meta>|episode_bootstrap|homeview_state|homeview_inbox|private tool payload|fixture secret|jsonl_path/);
+  const older = await get('?limit=10&before=' + page.nextBefore);
+  assert.deepEqual(older.episodes.map((ep: { episode_id: string }) => ep.episode_id), ['old-c', 'old-b', 'old-a']);
+  assert.equal(older.hasMore, false);
+  assert.equal(older.nextBefore, undefined);
+  assert.equal(older.episodes[0].started_at, 100);
+  assert.equal(older.episodes[0].closed_at, 102);
+  assert.equal(older.episodes[0].summary, 'old-c summary');
+  assert.equal(older.episodes[0].turns[0].text, 'old-c');
+  assert.equal((await get()).episodes.length, 4);
+  assert.deepEqual(await get('?before=other-episode'), { episodes: [], hasMore: false });
+  for (const query of ['?limit=0', '?limit=11', '?before=..']) {
+    assert.equal((await fetch(base + '/v1/console/episodes' + query, { headers: bearer })).status, 400);
+  }
+  assert.equal(mcpRequests, before.mcpRequests);
+  assert.equal(modelRequests, before.modelRequests);
+  assert.deepEqual(await readdir(join(dir, 'episodes', principal)), before.entries);
+  assert.equal((await stat(file)).mtimeMs, before.file.mtimeMs);
+  assert.equal(await readFile(file, 'utf8'), original);
+});
+
+function rawStatus(base: string, path: string) {
+  return new Promise<number | undefined>((resolve, reject) => {
+    const req = request(base, { path }, res => {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('console static serves secured navigation and immutable assets while blocking traversal and API fallback', async t => {
+  const dir = await tempDir(t);
+  const root = join(dir, 'web');
+  await mkdir(join(root, 'assets'), { recursive: true });
+  const index = '<!doctype html><title>Console</title>';
+  await writeFile(join(root, 'index.html'), index);
+  await writeFile(join(root, 'assets', 'app.mjs'), 'export {};');
+  await writeFile(join(root, '.private'), 'hidden');
+  await writeFile(join(dir, 'outside.txt'), 'outside the static root');
+  await symlink(join(dir, 'outside.txt'), join(root, 'outside.html'));
+  await symlink(join(root, '.private'), join(root, 'hidden.html'));
+  const runner: Runner = async () => ({ version: 1, text: '' });
+  const base = await listen(t, agentServer(runner, token, undefined, { consoleDir: root }));
+  const response = await fetch(base + '/');
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), index);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(response.headers.get('x-frame-options'), 'DENY');
+  assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(response.headers.get('content-security-policy'),
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; "
+    + "connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+  const head = await fetch(base + '/episodes/current', { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-length'), String(index.length));
+  assert.equal(await head.text(), '');
+  const asset = await fetch(base + '/assets/app.mjs');
+  assert.equal(await asset.text(), 'export {};');
+  assert.match(asset.headers.get('content-type')!, /javascript/);
+  assert.equal(asset.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  for (const path of ['/../outside.txt', '/%2e%2e%2foutside.txt', '/assets/../index.html', '/%2eprivate', '/outside.html',
+    '/hidden.html', '/assets/missing.js', '/%76%31/unknown', '/internal/unknown']) {
+    assert.equal(await rawStatus(base, path), 404, path);
+  }
+  const api = await fetch(base + '/v1/unknown');
+  assert.equal(api.status, 404);
+  assert.match(api.headers.get('content-type')!, /application\/json/);
+  assert.deepEqual(await api.json(), { error: 'Unavailable' });
+  assert.equal((await fetch(base + '/', { method: 'POST' })).status, 404);
+  const missing = await listen(t, agentServer(runner, token, undefined, { consoleDir: join(root, 'missing') }));
+  assert.equal((await fetch(missing + '/')).status, 404);
+});

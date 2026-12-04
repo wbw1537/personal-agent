@@ -1,7 +1,13 @@
 import { z } from 'zod';
+import type { ConsoleReader } from './console-episodes.js';
 
 export const principalPattern = /^[a-z0-9][a-z0-9_-]{0,79}$/;
 export const modelAliasPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const physicalModelIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}\/[a-zA-Z0-9._:-]{1,160}$/;
+const modelSelection = z.string().refine(value => modelAliasPattern.test(value) || physicalModelIdPattern.test(value));
+export const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export const thinkingLevelInput = z.enum(thinkingLevels);
+export const defaultAgentPrincipal = 'wbw1537';
 export const maxContextBriefBytes = 4096;
 
 export const turnInput = z.strictObject({
@@ -15,7 +21,8 @@ export const turnInput = z.strictObject({
   inputMode: z.enum(['text', 'speech']).optional(),
   replyModes: z.array(z.enum(['text', 'speech'])).min(1).max(2)
     .refine(modes => new Set(modes).size === modes.length).optional(),
-  model: z.string().regex(modelAliasPattern).optional(),
+  model: modelSelection.optional(),
+  thinkingLevel: thinkingLevelInput.optional(),
   state: z.record(z.string().regex(/^(?:air|media)\.[a-z_0-9]+$/).max(60),
     z.strictObject({
       value: z.union([z.number(), z.string().max(400), z.array(z.number()).max(120)]),
@@ -89,7 +96,8 @@ export type Output = {
 };
 export type TurnStreamEvent =
   | { type: 'meta'; turnId: string; principalId: string; sessionId: string; replyModes: string[] }
-  | { type: 'status'; phase: 'queued' | 'thinking' | 'tool_start' | 'tool_end'; tool?: string; isError?: boolean }
+  | { type: 'status'; phase: 'queued' | 'thinking' | 'tool_start' | 'tool_end'; tool?: string; isError?: boolean;
+    summary?: string; durationMs?: number }
   | { type: 'text_delta'; delta: string }
   | { type: 'scene'; xml: string; ttlSeconds?: number }
   | { type: 'speech_override'; text: string }
@@ -100,16 +108,12 @@ export const compactInput = z.strictObject({
   principalId: z.string().regex(principalPattern).optional(),
   sessionId: z.string().regex(/^[a-z0-9-]{1,80}$/).optional(),
   instructions: z.string().trim().min(1).max(2000).optional(),
-  model: z.string().regex(modelAliasPattern).optional(),
+  model: modelSelection.optional(),
+  thinkingLevel: thinkingLevelInput.optional(),
   keepRecentTokens: z.number().int().min(0).max(64_000).optional(),
 });
 export type CompactInput = z.infer<typeof compactInput>;
-export type CompactRequest = {
-  principalId: string;
-  instructions?: string;
-  model?: string;
-  keepRecentTokens?: number;
-};
+export type CompactRequest = Omit<CompactInput, 'sessionId' | 'principalId'> & { principalId: string };
 export type CompactResult =
   | {
     compacted: true;
@@ -136,6 +140,7 @@ export type Runner = ((turn: Turn, signal: AbortSignal, onEvent?: TurnEventListe
   compact?: (request: CompactRequest, signal: AbortSignal) => Promise<CompactResult>;
   runSubagent?: (request: SubagentRequest, signal: AbortSignal) => Promise<SubagentResult>;
   hasModelAlias?: (alias: string) => boolean;
+  console?: ConsoleReader;
   close?: () => Promise<void>;
   automation?: import('./automation.js').AutomationStore;
 };

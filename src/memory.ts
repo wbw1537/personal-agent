@@ -1,3 +1,4 @@
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { initializeFile, privateMemoryDirectory, readPrivateDocument } from './private-storage.js';
@@ -119,6 +120,25 @@ function matchScore(terms: string[], index: 'episodes_fts' | 'transcripts_fts', 
     return `CASE WHEN ${column} LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END`;
   }).join(' + ');
   return { score, args };
+}
+
+function episodePage(db: DatabaseSync, principal: string, limit: number, before: string | null, legacy = false) {
+  const fields = legacy ? 'NULL AS jsonl_path, 0 AS managed' : 'jsonl_path, managed';
+  return db.prepare(`
+    SELECT episode_id, started_at, closed_at, status, summary, turn_count, ${fields} FROM episodes
+    WHERE principal=? AND episode_id NOT GLOB 'legacy-memory-*'
+      AND (? IS NULL OR (started_at, rowid) <
+        (SELECT started_at, rowid FROM episodes WHERE principal=? AND episode_id=?))
+    ORDER BY started_at DESC, rowid DESC LIMIT ?
+  `).all(principal, before, principal, before, limit) as Pick<Episode,
+    'episode_id' | 'started_at' | 'closed_at' | 'status' | 'summary' | 'turn_count' | 'jsonl_path' | 'managed'>[];
+}
+
+function episodeTranscripts(db: DatabaseSync, principal: string, id: string, limit: number) {
+  const rows = db.prepare(`SELECT entry_id, episode_id, timestamp, role, text FROM transcripts
+    WHERE principal=? AND episode_id=? ORDER BY timestamp DESC, rowid DESC LIMIT ?`)
+    .all(principal, id, limit) as Transcript[];
+  return rows.reverse();
 }
 
 export class MemoryStore {
@@ -273,10 +293,11 @@ export class MemoryStore {
   }
 
   recentEpisodeTranscripts(id: string, limit: number): Transcript[] {
-    const rows = this.db.prepare(`SELECT entry_id, episode_id, timestamp, role, text FROM transcripts
-      WHERE principal=? AND episode_id=? ORDER BY timestamp DESC, rowid DESC LIMIT ?`)
-      .all(this.principal, id, limit) as Transcript[];
-    return rows.reverse();
+    return episodeTranscripts(this.db, this.principal, id, limit);
+  }
+
+  recentEpisodes(limit: number, before: string | null) {
+    return episodePage(this.db, this.principal, limit, before);
   }
 
   commitEpisode(id: string, summary: string, tail: string, expectedStatus: 'open' | 'reflecting' | 'closing',
@@ -420,6 +441,30 @@ export class MemoryManager {
       this.stores.set(principal, store);
     }
     return store;
+  }
+
+  private read<T>(principal: string, query: (db: DatabaseSync) => T, table: 'episodes' | 'transcripts', empty: T) {
+    if (!this.directory) return empty;
+    const path = join(this.directory, principal + '.sqlite3');
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (!info?.isFile() || info.uid !== process.getuid?.() || info.nlink !== 1) return empty;
+    const db = new DatabaseSync(path, { readOnly: true });
+    try { return hasTable(db, table) ? query(db) : empty; }
+    finally { db.close(); }
+  }
+
+  readEpisodePage(principal: string, limit: number, before: string | null) {
+    return this.stores.get(principal)?.recentEpisodes(limit, before)
+      ?? this.read(principal, db => {
+        const columns = new Set(db.prepare('PRAGMA table_info(episodes)').all().map(column => column.name));
+        return episodePage(db, principal, limit, before, !columns.has('managed') || !columns.has('jsonl_path'));
+      }, 'episodes', []);
+  }
+
+  readEpisodeTranscripts(principal: string, id: string, limit: number) {
+    return this.stores.get(principal)?.recentEpisodeTranscripts(id, limit)
+      ?? this.read(principal, db => db.prepare('PRAGMA table_info(transcripts)').all().some(column => column.name === 'episode_id')
+        ? episodeTranscripts(db, principal, id, limit) : [], 'transcripts', []);
   }
 
   release(principal: string) {

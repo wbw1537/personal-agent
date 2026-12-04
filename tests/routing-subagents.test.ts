@@ -111,7 +111,7 @@ test('HTTP foreground routes shared voice and text aliases and skips cross-provi
     }
     sseReply(res, body.model, user.includes('long output') ? 'A'.repeat(4500) : 'ok:' + body.model);
   });
-  const remote = createServer((_, res) => { remoteRequests++; res.writeHead(500).end(); });
+  const remote = createServer((_, res) => { remoteRequests++; sseReply(res, 'neon-fixture', 'remote reply'); });
   const baseUrl = (await listen(t, main)) + '/v1';
   const remoteUrl = (await listen(t, remote)) + '/v1';
   const modelsDir = await mkdtemp(join(tmpdir(), 'homeview-models-'));
@@ -122,8 +122,8 @@ test('HTTP foreground routes shared voice and text aliases and skips cross-provi
       voice: { provider: 'main', model: 'flash-fixture', thinkingLevel: 'off', baseUrl, apiKeyEnv: 'K' },
       text: { provider: 'main', model: 'flash-fixture', thinkingLevel: 'high', baseUrl, apiKeyEnv: 'K', fallback: 'remote' },
       backup: { provider: 'main', model: 'backup-fixture', baseUrl, apiKeyEnv: 'K' },
-      remote: { provider: 'remote', model: 'neon-fixture', baseUrl: remoteUrl, apiKeyEnv: 'K', fallback: 'backup' },
-      heavy: { provider: 'main', model: 'special-fixture', baseUrl, apiKeyEnv: 'K' },
+      remote: { provider: 'remote', model: 'neon-fixture', baseUrl: remoteUrl, apiKeyEnv: 'K', fallback: 'heavy' },
+      heavy: { provider: 'main', model: 'special-fixture', baseUrl, apiKeyEnv: 'K', fallback: 'backup' },
     },
   }));
 
@@ -135,13 +135,6 @@ test('HTTP foreground routes shared voice and text aliases and skips cross-provi
   });
 
   assert.equal((await post({ text: 'hi', model: 'nonexistent' })).status, 400);
-  for (const model of ['remote', 'heavy']) {
-    for (const accept of ['application/json', 'text/event-stream']) {
-      const response = await post({ text: 'blocked request', model }, { ...agentAuth, Accept: accept });
-      assert.equal(response.status, 400);
-      assert.match((await response.json()).error, /spawn_subagent/);
-    }
-  }
   assert.deepEqual(recorded, []);
 
   const voice = await post({ text: 'check tool', inputMode: 'speech', replyModes: ['text', 'speech'] });
@@ -166,8 +159,15 @@ test('HTTP foreground routes shared voice and text aliases and skips cross-provi
   assert.deepEqual(recorded.slice(5).map(request => request.model), ['flash-fixture', 'backup-fixture']);
   assert.equal(remoteRequests, 0);
 
+  const remoteTurn = await post({ text: 'Select another provider', model: 'remote' });
+  assert.equal(remoteTurn.status, 200);
+  assert.equal((await remoteTurn.json()).text, 'remote reply');
+  assert.equal(remoteRequests, 1);
+  const heavyTurn = await post({ text: 'Select heavy', model: 'heavy' }, { ...agentAuth, Accept: 'text/event-stream' });
+  assert.equal(heavyTurn.status, 200);
+  assert.match(await heavyTurn.text(), /ok:special-fixture/);
   const entries = await readFile(join(modelsDir, 'test-main.jsonl'), 'utf8');
-  assert.doesNotMatch(entries, /blocked request|"provider":"remote"/);
+  assert.match(entries, /"provider":"remote"/);
 });
 
 test('cross-provider subagent receives only an explicit brief, notifies and reports without blocking voice', async t => {
@@ -468,7 +468,7 @@ test('custom triggers start isolated and only notified outcomes reach the foregr
   assert.deepEqual(stored.listUnseenInbox('wbw1537'), []);
 });
 
-test('timeout parsers and self-fallback detection validate configuration strictly', async () => {
+test('timeout parsers, fallback references and heavy route guards validate configuration strictly', async () => {
   assert.equal(parseJsonTurnTimeoutMs(), 120_000);
   assert.equal(parseSubagentTimeoutMs(), 180_000);
   assert.throws(() => parseJsonTurnTimeoutMs('9999'), /HOMEVIEW_JSON_TURN_TIMEOUT_MS/);
@@ -485,6 +485,18 @@ test('timeout parsers and self-fallback detection validate configuration strictl
     }),
     K: 'fixture-key',
   }), /unknown fallback/);
+  for (const route of ['text', 'trigger', 'subagent']) {
+    await assert.rejects(() => piRunner({
+      HOMEVIEW_PI_MODELS: JSON.stringify({
+        models: {
+          default: { provider: 'p', model: 'm1', baseUrl: 'http://127.0.0.1:1/v1', apiKeyEnv: 'K' },
+          heavy: { provider: 'p', model: 'm2', apiKeyEnv: 'K' },
+        },
+        routes: { [route]: 'heavy' },
+      }),
+      K: 'fixture-key',
+    }), new RegExp('heavy model cannot be the default ' + route));
+  }
 });
 
 test('shared DeepSeek aliases resolve by state, then turn metadata, then text fallback at 268k', async () => {
@@ -510,10 +522,9 @@ test('shared DeepSeek aliases resolve by state, then turn metadata, then text fa
   assert.equal(pool.backgroundModel.contextWindow, 128_000);
   assert.equal(pool.resolveWorkingModel({ model }).alias, 'text');
   assert.equal(pool.resolveWorkingModel({ model: pool.resolveAlias('heavy').model }).alias, 'heavy');
-  assert.equal(pool.resolveWorkingModel({ model: pool.resolveAlias('heavy').model, foreground: true }).alias, 'text');
   const voice = [{ role: 'user' as const, content: '<turn_meta>\ninput_mode: speech\n</turn_meta>\nHi', timestamp: 0 }];
   assert.equal(pool.resolveWorkingModel({ model, messages: voice }).alias, 'voice');
-  assert.equal(pool.resolveWorkingModel({ model, messages: voice, alias: 'text' }).alias, 'text');
+  assert.equal(pool.resolveWorkingModel({ model, messages: voice, state: { alias: 'text' } }).alias, 'text');
   for (const reason of ['direct', 'retry', 'continuation'] as const) {
     const route = (messages: typeof voice, alias?: string) => runtime.resolveModel(pool.virtualModel, messages, {
       reason, thinkingLevel: 'off', ...(alias && { state: { alias } }),
@@ -521,12 +532,11 @@ test('shared DeepSeek aliases resolve by state, then turn metadata, then text fa
     assert.equal((await route([], undefined)).thinkingLevel, 'high');
     assert.equal((await route(voice)).thinkingLevel, 'off');
     assert.equal((await route(voice, 'text')).thinkingLevel, 'high');
-    assert.equal((await route(voice, 'heavy')).model.provider, 'deepseek');
+    assert.equal((await route(voice, 'heavy')).model.provider, 'google');
   }
 
   const heavy = [{ role: 'user' as const, content: '<turn_meta>\nmodel_alias: heavy\n</turn_meta>\nHi', timestamp: 0 }];
-  await assert.rejects(runtime.resolveModel(pool.virtualModel, heavy, { reason: 'user', thinkingLevel: 'off' }),
-    { category: 'isolated_model' });
+  assert.equal((await runtime.resolveModel(pool.virtualModel, heavy, { reason: 'user', thinkingLevel: 'off' })).model.provider, 'google');
   assert.equal((await runtime.resolveModel(pool.backgroundModel, heavy, { reason: 'user', thinkingLevel: 'off' })).model.provider, 'google');
 });
 
@@ -616,7 +626,7 @@ test('POST /v1/compact and compact_context tool compact on the currently working
   assert.equal((await postTurn({ text: 'First text turn about alpha.', inputMode: 'text', replyModes: ['text'] })).status, 200);
   assert.equal((await postTurn({ text: 'Second text turn about beta.', inputMode: 'text', replyModes: ['text'] })).status, 200);
 
-  const compactDefault = await postCompact({ principalId: 'test-manual', model: 'voice', instructions: 'preserve alpha' });
+  const compactDefault = await postCompact({ principalId: 'test-manual', instructions: 'preserve alpha' });
   assert.equal(compactDefault.status, 200);
   const compactDefaultBody = await compactDefault.json();
   assert.equal(compactDefaultBody.compacted, true);
@@ -645,12 +655,11 @@ test('POST /v1/compact and compact_context tool compact on the currently working
   assert.equal(voiceCompactBody.modelAlias, 'voice');
   assert.equal(voiceCompactBody.model, 'fast-provider/flash-fixture');
 
-  // The compaction endpoint also enforces provider isolation.
   assert.equal((await postTurn({ text: 'Another turn before heavy compact.', replyModes: ['text'] })).status, 200);
-  const heavyCompactRes = await postCompact({ principalId: 'test-manual', model: 'heavy' });
-  assert.equal(heavyCompactRes.status, 400);
-  assert.match((await heavyCompactRes.json()).error, /spawn_subagent/);
-  assert.equal(compactionCalls.length, 2);
+  const heavyCompactRes = await postCompact({ principalId: 'test-manual', model: 'deep-provider/neon-fixture', thinkingLevel: 'medium' });
+  assert.equal(heavyCompactRes.status, 200);
+  assert.equal((await heavyCompactRes.json()).model, 'deep-provider/neon-fixture');
+  assert.equal(compactionCalls.length, 3);
 
   assert.equal((await postTurn({ text: 'Discuss project omega details.', inputMode: 'text', replyModes: ['text'] })).status, 200);
   const toolTurn = await postTurn({ text: 'please compact via tool', inputMode: 'text', replyModes: ['text'] });
@@ -664,16 +673,17 @@ test('POST /v1/compact and compact_context tool compact on the currently working
   assert.deepEqual(compactionCalls, [
     { model: 'flash-fixture', maxTokens: 3600, reasoning: 'high', customInstructions: 'preserve alpha' },
     { model: 'flash-fixture', maxTokens: 8192, reasoning: undefined, customInstructions: 'voice compact' },
+    { model: 'neon-fixture', maxTokens: 8192, reasoning: 'medium', customInstructions: undefined },
     { model: 'flash-fixture', maxTokens: 3600, reasoning: 'high', customInstructions: 'keep project omega' },
   ]);
 
   const failedCompact = await postCompact({ principalId: 'test-manual', instructions: 'invalid summary' });
   assert.equal(failedCompact.status, 502);
-  assert.equal(compactionCalls.length, 4);
+  assert.equal(compactionCalls.length, 5);
 
   const lines = (await readFile(join(dir, 'test-manual.jsonl'), 'utf8')).trim().split('\n').map(l => JSON.parse(l));
   const compactions = lines.filter(e => e.type === 'compaction');
-  assert.deepEqual(compactions.map(entry => entry.details.modelAlias), ['text', 'voice', 'text']);
+  assert.deepEqual(compactions.map(entry => entry.details.modelAlias), ['text', 'voice', 'deep-provider/neon-fixture', 'text']);
 });
 
 test('auto-compaction uses the currently working model rather than a separate compact model', async t => {

@@ -1,26 +1,27 @@
 import { readFile } from 'node:fs/promises';
-import type { Api, Model, ModelThinkingLevel } from '@earendil-works/pi-ai';
+import { getSupportedThinkingLevels, type Api, type Model, type ModelThinkingLevel } from '@earendil-works/pi-ai';
 import type { ModelRouteRequest, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { z } from 'zod';
-import { modelAliasPattern, type Turn } from './contract.js';
+import { modelAliasPattern, thinkingLevelInput, thinkingLevels, type Turn } from './contract.js';
 import { credential } from './credentials.js';
-import { AgentTurnError, parseTurnMeta, resolveReplyModes } from './turn.js';
+import { ModelSelectionError, resolveReplyModes, splitTurnEnvelope } from './turn.js';
 
 const flashContextWindow = 268_000;
 
-export const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
-const thinkingLevelSchema = z.enum(thinkingLevels);
 const aliasSchema = z.string().regex(modelAliasPattern, 'Invalid model alias');
-
-const modelSpecSchema = z.strictObject({
+const physicalSpecSchema = z.strictObject({
   provider: z.string().trim().min(1).max(80),
   model: z.string().trim().min(1).max(160),
-  thinkingLevel: thinkingLevelSchema.default('off'),
+  label: z.string().trim().min(1).max(160).optional(),
+  thinkingLevels: z.array(thinkingLevelInput).min(1).max(thinkingLevels.length).optional(),
   maxTokens: z.number().int().min(256).max(384_000).optional(),
   contextWindow: z.number().int().min(4096).max(4_000_000).optional(),
   baseUrl: z.string().trim().min(1).max(512).optional(),
   apiKeyEnv: z.string().trim().min(1).max(128).optional(),
   apiKeyFile: z.string().trim().min(1).max(128).optional(),
+});
+const modelSpecSchema = physicalSpecSchema.extend({
+  thinkingLevel: thinkingLevelInput.default('off'),
   fallback: aliasSchema.optional(),
 });
 
@@ -36,22 +37,23 @@ const modelsMapSchema = z.record(aliasSchema, modelSpecSchema).refine(
   'Configure between 1 and 32 model aliases',
 );
 
-const modelsFileSchema = z.union([
-  z.strictObject({
-    contextWindow: z.number().int().min(4096).max(4_000_000).optional(),
-    models: modelsMapSchema,
-    routes: routesSchema.optional(),
-  }),
-  modelsMapSchema,
-]);
+const modelsContainerSchema = z.strictObject({
+  contextWindow: z.number().int().min(4096).max(4_000_000).optional(),
+  models: modelsMapSchema,
+  routes: routesSchema.optional(),
+  catalog: z.array(physicalSpecSchema).optional(),
+});
+const modelsFileSchema = z.union([modelsContainerSchema, modelsMapSchema.transform(models => ({ models }))]);
 
-export type ModelSpec = z.infer<typeof modelSpecSchema>;
-export type ModelRoutes = {
-  voice: string;
-  text: string;
-  trigger: string;
-  subagent: string;
+type PhysicalSpec = z.infer<typeof physicalSpecSchema>;
+type ModelSpec = z.infer<typeof modelSpecSchema>;
+export type ModelRoutes = { voice: string; text: string; trigger: string; subagent: string };
+export type CatalogModel = {
+  id: string; provider: string; model: string; label?: string; reasoning: boolean;
+  thinkingLevels: ModelThinkingLevel[]; contextWindow: number; maxTokens: number;
 };
+export type ModelPreset = { alias: string; modelId: string; thinkingLevel: ModelThinkingLevel; fallback?: string };
+type PhysicalModel = { catalog: CatalogModel; model: Model<Api>; apiKey: string };
 export type ResolvedModel = {
   alias: string;
   provider: string;
@@ -63,28 +65,27 @@ export type ResolvedModel = {
   fallback?: string;
 };
 
-type RouterState = {
-  alias: string;
-  tried?: string[];
-};
+export type RouterState = { alias: string; thinkingLevel?: ModelThinkingLevel; tried?: string[] };
 
 export interface ModelPool {
   readonly virtualModel: Model<Api>;
   readonly backgroundModel: Model<Api>;
   readonly aliases: readonly string[];
+  readonly catalog: readonly CatalogModel[];
+  readonly presets: readonly ModelPreset[];
   readonly routes: Readonly<ModelRoutes>;
   readonly minContextWindow: number;
   hasAlias(alias: string): boolean;
   resolveAlias(alias: string): ResolvedModel;
-  resolveForegroundAlias(alias: string): ResolvedModel;
+  select(model: string, thinkingLevel?: ModelThinkingLevel): ResolvedModel;
+  withThinkingLevel(target: ResolvedModel, thinkingLevel?: ModelThinkingLevel): ResolvedModel;
   routeForTurn(turn: Turn): ResolvedModel;
   routeForSubagent(options: { model?: string; isTrigger?: boolean }): ResolvedModel;
   resolveWorkingModel(hints?: {
-    alias?: string;
+    state?: RouterState;
     model?: { provider: string; id: string };
     messages?: readonly ModelRouteRequest['messages'][number][];
-    turnAlias?: string;
-    foreground?: boolean;
+    turnModel?: ResolvedModel;
   }): ResolvedModel;
 }
 
@@ -106,20 +107,14 @@ function defaultKeyFile(provider: string) {
   return 'homeview-pi-' + provider.toLowerCase().replace(/[^a-z0-9-]+/g, '-') + '-api-key';
 }
 
-async function resolveProviderApiKey(
-  env: NodeJS.ProcessEnv,
-  spec: ModelSpec,
-  allowLegacyFallback: boolean,
-) {
+async function resolveProviderApiKey(env: NodeJS.ProcessEnv, spec: PhysicalSpec, allowLegacyFallback: boolean) {
   const specific = await credential(
     env,
     spec.apiKeyEnv ?? defaultKeyEnv(spec.provider),
     spec.apiKeyFile ?? defaultKeyFile(spec.provider),
   );
   if (specific) return specific;
-  if (allowLegacyFallback) {
-    return credential(env, 'HOMEVIEW_PI_API_KEY', 'homeview-pi-api-key');
-  }
+  if (allowLegacyFallback) return credential(env, 'HOMEVIEW_PI_API_KEY', 'homeview-pi-api-key');
 }
 
 function parseOptionalInt(value: string | undefined, name: string, min: number, max: number) {
@@ -131,86 +126,56 @@ function parseOptionalInt(value: string | undefined, name: string, min: number, 
   return parsed;
 }
 
-function checkFallbacks(entries: Map<string, ResolvedModel>) {
-  for (const [alias, entry] of entries) {
-    if (!entry.fallback) continue;
-    if (entry.fallback === alias) throw new Error(`Model alias "${alias}" cannot fall back to itself`);
-    if (!entries.has(entry.fallback)) throw new Error(`Model alias "${alias}" references unknown fallback "${entry.fallback}"`);
-  }
-}
-
-function latestTurnMetaText(messages: readonly ModelRouteRequest['messages'][number][]) {
+function latestTurnMeta(messages: readonly ModelRouteRequest['messages'][number][]) {
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
     if (message?.role !== 'user') continue;
     const text = typeof message.content === 'string'
       ? message.content
       : message.content.flatMap(part => part.type === 'text' ? [part.text] : []).join('');
-    if (text.startsWith('<turn_meta>\n')) return text;
+    if (text.startsWith('<turn_meta>\n')) return splitTurnEnvelope(text).meta;
   }
-  return '';
 }
 
-function routeAliasFromMeta(text: string, entries: Map<string, ResolvedModel>, routes: ModelRoutes) {
-  if (!text) return undefined;
-  const meta = parseTurnMeta(text);
-  if (meta.model_alias && entries.has(meta.model_alias)) return meta.model_alias;
-  if (meta.kind === 'trigger') return routes.trigger;
-  if (meta.kind === 'subagent') return routes.subagent;
-  const replyModes = meta.reply_modes?.split(',').map(mode => mode.trim()) ?? [];
-  if (meta.input_mode === 'speech' || replyModes.includes('speech')) return routes.voice;
-  return routes.text;
+function defaultThinkingLevel(levels: readonly ModelThinkingLevel[], preferred: ModelThinkingLevel = 'off') {
+  const index = thinkingLevels.indexOf(preferred);
+  return thinkingLevels.slice(index).find(level => levels.includes(level)) ?? levels.at(-1) ?? 'off';
 }
+
+const physicalId = (spec: PhysicalSpec) => `${spec.provider}/${spec.model}`;
 
 export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelRuntime): Promise<ModelPool> {
   let rawSpecs: Record<string, ModelSpec>;
+  let rawCatalog: PhysicalSpec[] = [];
   let rawRoutes: z.infer<typeof routesSchema> = {};
   let fileContextWindow: number | undefined;
-  let legacyMode = false;
+  const legacyMode = !env.HOMEVIEW_PI_MODELS && !env.HOMEVIEW_PI_MODELS_FILE;
 
-  if (env.HOMEVIEW_PI_MODELS || env.HOMEVIEW_PI_MODELS_FILE) {
-    const source = env.HOMEVIEW_PI_MODELS
-      ? env.HOMEVIEW_PI_MODELS
-      : await readFile(env.HOMEVIEW_PI_MODELS_FILE!, 'utf8');
+  if (!legacyMode) {
+    const source = env.HOMEVIEW_PI_MODELS || await readFile(env.HOMEVIEW_PI_MODELS_FILE!, 'utf8');
     let parsedJson: unknown;
     try { parsedJson = JSON.parse(source); }
     catch { throw new Error('Invalid HOMEVIEW_PI_MODELS JSON'); }
     const parsed = modelsFileSchema.parse(parsedJson);
-    if ('models' in parsed && typeof parsed.models === 'object' && parsed.models !== null
-      && !('provider' in parsed.models)) {
-      const container = parsed as { contextWindow?: number; models: Record<string, ModelSpec>; routes?: z.infer<typeof routesSchema> };
-      rawSpecs = container.models;
-      rawRoutes = container.routes ?? {};
-      fileContextWindow = container.contextWindow;
-    } else {
-      rawSpecs = parsed as Record<string, ModelSpec>;
-    }
+    rawSpecs = parsed.models;
+    if ('routes' in parsed) rawRoutes = parsed.routes ?? {};
+    if ('catalog' in parsed) rawCatalog = parsed.catalog ?? [];
+    if ('contextWindow' in parsed) fileContextWindow = parsed.contextWindow;
   } else {
-    legacyMode = true;
     const provider = env.HOMEVIEW_PI_PROVIDER;
-    const modelId = env.HOMEVIEW_PI_MODEL;
-    if (!provider || !modelId) throw new Error('Configure the Pi provider, model and API key');
-    const thinkingLevel = env.HOMEVIEW_PI_THINKING_LEVEL
-      ? thinkingLevelSchema.parse(env.HOMEVIEW_PI_THINKING_LEVEL)
-      : 'off';
-    const maxTokens = parseOptionalInt(env.HOMEVIEW_PI_MAX_TOKENS, 'HOMEVIEW_PI_MAX_TOKENS', 256, 384_000);
+    const model = env.HOMEVIEW_PI_MODEL;
+    if (!provider || !model) throw new Error('Configure the Pi provider, model and API key');
     rawSpecs = {
       default: {
-        provider,
-        model: modelId,
-        thinkingLevel,
-        ...(maxTokens !== undefined && { maxTokens }),
-        ...(env.HOMEVIEW_PI_BASE_URL && { baseUrl: env.HOMEVIEW_PI_BASE_URL }),
+        provider, model,
+        thinkingLevel: thinkingLevelInput.parse(env.HOMEVIEW_PI_THINKING_LEVEL || 'off'),
+        maxTokens: parseOptionalInt(env.HOMEVIEW_PI_MAX_TOKENS, 'HOMEVIEW_PI_MAX_TOKENS', 256, 384_000),
+        baseUrl: env.HOMEVIEW_PI_BASE_URL || undefined,
         apiKeyEnv: 'HOMEVIEW_PI_API_KEY',
         apiKeyFile: 'homeview-pi-api-key',
       },
     };
   }
-
-  const envContextWindow = parseOptionalInt(env.HOMEVIEW_PI_CONTEXT_WINDOW, 'HOMEVIEW_PI_CONTEXT_WINDOW', 4096, 4_000_000);
-  const globalContextWindow = envContextWindow ?? fileContextWindow;
-  const contextWindowFor = (spec: ModelSpec) => spec.contextWindow ?? globalContextWindow
-    ?? (spec.provider === 'deepseek' && spec.model === 'deepseek-flash' ? flashContextWindow : undefined);
 
   if (env.HOMEVIEW_PI_ROUTES) {
     let parsedRoutes: unknown;
@@ -219,108 +184,135 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     rawRoutes = { ...rawRoutes, ...routesSchema.parse(parsedRoutes) };
   }
 
-  const providerGroups = new Map<string, { baseUrl: string; models: ModelSpec[] }>();
+  const globalWindow = parseOptionalInt(env.HOMEVIEW_PI_CONTEXT_WINDOW, 'HOMEVIEW_PI_CONTEXT_WINDOW', 4096, 4_000_000)
+    ?? fileContextWindow;
+  const groups = new Map<string, { catalog?: PhysicalSpec; presets: ModelSpec[] }>();
+  for (const spec of rawCatalog) {
+    const id = physicalId(spec);
+    const group = groups.get(id);
+    groups.set(id, { catalog: { ...group?.catalog, ...spec }, presets: [] });
+  }
   for (const spec of Object.values(rawSpecs)) {
+    const id = physicalId(spec);
+    const group = groups.get(id) ?? { presets: [] };
+    group.presets.push(spec);
+    groups.set(id, group);
+  }
+
+  const endpoints = new Map<string, string>();
+  for (const spec of [...rawCatalog, ...Object.values(rawSpecs)]) {
     if (!spec.baseUrl) continue;
-    const normalized = validateBaseUrl(spec.baseUrl, spec.provider, legacyMode);
-    const group = providerGroups.get(spec.provider);
-    if (group && group.baseUrl !== normalized) {
+    const address = validateBaseUrl(spec.baseUrl, spec.provider, legacyMode);
+    if (endpoints.has(spec.provider) && endpoints.get(spec.provider) !== address) {
       throw new Error(`Provider "${spec.provider}" has conflicting baseUrl definitions`);
     }
-    if (group) group.models.push(spec);
-    else providerGroups.set(spec.provider, { baseUrl: normalized, models: [spec] });
+    endpoints.set(spec.provider, address);
   }
 
-  for (const [providerId, group] of providerGroups) {
-    const models = group.models.map(spec => ({
-      id: spec.model,
-      name: spec.model,
-      input: ['text' as const],
-      reasoning: spec.thinkingLevel !== 'off',
-      contextWindow: contextWindowFor(spec) ?? 32_768,
-      maxTokens: spec.maxTokens ?? 16_384,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    }));
-    const unique = new Map<string, (typeof models)[number]>();
-    for (const model of models) {
-      const existing = unique.get(model.id);
-      if (existing) {
-        existing.reasoning ||= model.reasoning;
-        existing.contextWindow = Math.min(existing.contextWindow, model.contextWindow);
-        existing.maxTokens = Math.max(existing.maxTokens, model.maxTokens);
-      } else unique.set(model.id, model);
+  const configurations = new Map<string, {
+    spec: PhysicalSpec; levels?: ModelThinkingLevel[]; label?: string;
+  }>();
+  const providerModels = new Map<string, Array<Omit<Model<Api>, 'headers' | 'provider' | 'baseUrl'>>>();
+  const providersNeedingRegistration = new Set<string>();
+  for (const [id, { catalog, presets }] of groups) {
+    const spec = (catalog ?? presets[0])!;
+    const fallbackWindow = globalWindow ?? (id === 'deepseek/deepseek-flash' ? flashContextWindow : undefined);
+    const existing = modelRuntime.getPhysicalModel(spec.provider, spec.model);
+    const custom = Boolean(catalog?.baseUrl || presets.some(preset => preset.baseUrl) || !existing && endpoints.has(spec.provider));
+    if (!custom && !existing) {
+      throw new Error(legacyMode ? 'Configured Pi model is unavailable' : `Configured Pi model "${id}" is unavailable`);
     }
-    modelRuntime.registerProvider(providerId, {
-      baseUrl: group.baseUrl,
-      api: 'openai-completions',
-      models: [...unique.values()],
+    const requestedLevels = catalog?.thinkingLevels ?? presets.find(preset => preset.thinkingLevels)?.thinkingLevels;
+    const label = catalog?.label ?? presets.find(preset => preset.label)?.label;
+    const baseWindow = custom ? 32_768 : existing!.contextWindow;
+    const defaultWindow = fallbackWindow ?? baseWindow;
+    const cap = catalog?.contextWindow ?? (presets.length
+      ? Math.min(...presets.map(preset => preset.contextWindow ?? defaultWindow)) : defaultWindow);
+    const baseMaxTokens = custom ? 16_384 : existing!.maxTokens;
+    const maxTokens = catalog?.maxTokens ?? (presets.length
+      ? Math.max(...presets.map(preset => preset.maxTokens ?? baseMaxTokens)) : baseMaxTokens);
+    configurations.set(id, { spec, levels: requestedLevels, label });
+    let model: Omit<Model<Api>, 'headers' | 'provider' | 'baseUrl'>;
+    if (custom) {
+      const reasoning = Boolean(requestedLevels?.some(level => level !== 'off')
+        || presets.some(preset => preset.thinkingLevel !== 'off'));
+      model = {
+        api: 'openai-completions',
+        id: spec.model, name: label ?? spec.model, input: ['text'], reasoning, contextWindow: cap, maxTokens,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        thinkingLevelMap: {
+          ...(requestedLevels?.includes('xhigh') && { xhigh: 'xhigh' }),
+          ...(requestedLevels?.includes('max') && { max: 'max' }),
+        },
+      };
+      providersNeedingRegistration.add(spec.provider);
+    } else {
+      const { headers: _headers, ...builtin } = existing!;
+      model = { ...builtin, contextWindow: Math.min(baseWindow, cap), maxTokens };
+      if (model.contextWindow !== baseWindow || maxTokens !== existing!.maxTokens) providersNeedingRegistration.add(spec.provider);
+    }
+    const models = providerModels.get(spec.provider) ?? [];
+    models.push(model);
+    providerModels.set(spec.provider, models);
+  }
+  for (const provider of providersNeedingRegistration) {
+    const baseUrl = endpoints.get(provider);
+    modelRuntime.registerProvider(provider, {
+      ...(baseUrl && { baseUrl, api: 'openai-completions' }),
+      models: providerModels.get(provider)!,
     });
   }
 
-  // Apply configured contextWindow caps to built-in providers so Pi's auto-compaction
-  // threshold and getContextUsage() enforce the pool limit across all routed models.
-  const builtinProviderModels = new Map<string, Map<string, Model<Api>>>();
-  const providersNeedingWindowOverride = new Set<string>();
-  for (const spec of Object.values(rawSpecs)) {
-    if (spec.baseUrl) continue;
-    const physical = modelRuntime.getPhysicalModel(spec.provider, spec.model);
-    if (!physical) continue;
-    const cap = contextWindowFor(spec);
-    const effectiveWindow = cap !== undefined ? Math.min(physical.contextWindow, cap) : physical.contextWindow;
-    if (effectiveWindow < physical.contextWindow) providersNeedingWindowOverride.add(spec.provider);
-    let group = builtinProviderModels.get(spec.provider);
-    if (!group) {
-      group = new Map();
-      builtinProviderModels.set(spec.provider, group);
-    }
-    const existing = group.get(spec.model);
-    const mergedWindow = existing ? Math.min(existing.contextWindow, effectiveWindow) : effectiveWindow;
-    group.set(spec.model, { ...physical, contextWindow: mergedWindow });
-  }
-  for (const providerId of providersNeedingWindowOverride) {
-    const models = [...(builtinProviderModels.get(providerId)?.values() ?? [])];
-    if (!models.length) continue;
-    modelRuntime.registerProvider(providerId, {
-      models: models.map(({ headers: _headers, ...rest }) => rest),
-    });
-  }
-
-  const distinctProviders = new Set(Object.values(rawSpecs).map(spec => spec.provider));
-  const entries = new Map<string, ResolvedModel>();
+  const physical = new Map<string, PhysicalModel>();
   const providerKeys = new Map<string, string>();
-
-  for (const [alias, spec] of Object.entries(rawSpecs)) {
-    const allowLegacy = legacyMode || distinctProviders.size === 1 || spec.provider === env.HOMEVIEW_PI_PROVIDER;
-    const key = await resolveProviderApiKey(env, spec, allowLegacy) ?? providerKeys.get(spec.provider);
-    if (!key) {
-      throw new Error(legacyMode
-        ? 'Configure the Pi provider, model and API key'
-        : `Missing API key for Pi model alias "${alias}" (${spec.provider})`);
-    }
+  const keys = new Map<PhysicalSpec, string>();
+  for (const spec of [...Object.values(rawSpecs), ...rawCatalog]) {
+    const allowLegacy = legacyMode || providerModels.size === 1 || spec.provider === env.HOMEVIEW_PI_PROVIDER;
+    const key = await resolveProviderApiKey(env, spec, allowLegacy);
+    if (!key) continue;
+    keys.set(spec, key);
     if (!providerKeys.has(spec.provider)) {
       await modelRuntime.setRuntimeApiKey(spec.provider, key);
       providerKeys.set(spec.provider, key);
     }
-    const physical = modelRuntime.getPhysicalModel(spec.provider, spec.model);
-    if (!physical) {
-      throw new Error(legacyMode
-        ? 'Configured Pi model is unavailable'
-        : `Configured Pi model "${spec.provider}/${spec.model}" for alias "${alias}" is unavailable`);
+  }
+  const catalogKeys = new Map<string, string>();
+  for (const spec of rawCatalog) {
+    const key = keys.get(spec);
+    if (key) catalogKeys.set(physicalId(spec), key);
+  }
+  for (const [id, { spec, levels, label }] of configurations) {
+    const { provider, model: modelId } = spec;
+    const apiKey = catalogKeys.get(id) ?? keys.get(spec) ?? providerKeys.get(provider);
+    if (!apiKey) throw new Error(legacyMode ? 'Configure the Pi provider, model and API key' : `Missing API key for Pi model "${id}"`);
+    const model = modelRuntime.getPhysicalModel(provider, modelId)!;
+    const supported = getSupportedThinkingLevels(model);
+    const allowed = model.reasoning && levels ? supported.filter(level => levels.includes(level)) : supported;
+    if (!allowed.length || model.reasoning && levels?.some(level => !supported.includes(level))) {
+      throw new Error(`Unsupported configured thinking level for Pi model "${id}"`);
     }
-    const maxTokens = spec.maxTokens ?? physical.maxTokens;
-    entries.set(alias, {
-      alias,
-      provider: spec.provider,
-      modelId: spec.model,
-      model: physical,
-      thinkingLevel: spec.thinkingLevel,
-      maxTokens,
-      apiKey: key,
-      fallback: spec.fallback,
-    });
+    physical.set(id, { model, apiKey, catalog: {
+      id, provider, model: modelId, ...(label && { label }), reasoning: model.reasoning, thinkingLevels: allowed,
+      contextWindow: model.contextWindow, maxTokens: model.maxTokens,
+    } });
   }
 
-  checkFallbacks(entries);
+  const entries = new Map<string, ResolvedModel>();
+  const presets: ModelPreset[] = [];
+  for (const [alias, spec] of Object.entries(rawSpecs)) {
+    const id = physicalId(spec);
+    const target = physical.get(id)!;
+    const thinkingLevel = defaultThinkingLevel(target.catalog.thinkingLevels, spec.thinkingLevel);
+    const fallback = spec.fallback;
+    if (fallback === alias) throw new Error(`Model alias "${alias}" cannot fall back to itself`);
+    if (fallback && !Object.hasOwn(rawSpecs, fallback)) throw new Error(`Model alias "${alias}" references unknown fallback "${fallback}"`);
+    presets.push({ alias, modelId: id, thinkingLevel, ...(fallback && { fallback }) });
+    entries.set(alias, {
+      alias, model: target.model, provider: spec.provider, modelId: spec.model, thinkingLevel,
+      maxTokens: spec.maxTokens ?? target.model.maxTokens, fallback,
+      apiKey: keys.get(spec) ?? providerKeys.get(spec.provider)!,
+    });
+  }
 
   const aliases = [...entries.keys()];
   const defaultAlias = entries.has('default') ? 'default' : aliases[0]!;
@@ -330,78 +322,90 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     return target;
   };
   const textAlias = pickRoute(rawRoutes.text, 'text', defaultAlias);
-  const voiceAlias = pickRoute(rawRoutes.voice, 'voice', textAlias);
   const routes: ModelRoutes = {
-    voice: voiceAlias,
+    voice: pickRoute(rawRoutes.voice, 'voice', textAlias),
     text: textAlias,
     trigger: pickRoute(rawRoutes.trigger, 'trigger', textAlias),
     subagent: pickRoute(rawRoutes.subagent, 'subagent', textAlias),
   };
-
   for (const name of ['text', 'trigger', 'subagent'] as const) {
     if (routes[name] === 'heavy') throw new Error(`The heavy model cannot be the default ${name} route`);
   }
 
   const resolveAlias = (alias: string) => {
     const resolved = entries.get(alias);
-    if (!resolved) throw new Error(`Unknown model alias "${alias}"`);
+    if (!resolved) throw new ModelSelectionError('Unknown model');
     return resolved;
   };
   const textModel = resolveAlias(routes.text);
-  const isForeground = (entry: ResolvedModel) => entry.alias !== 'heavy' && entry.provider === textModel.provider;
-  const foregroundEntries = [...entries.values()].filter(isForeground);
-  const resolveForegroundAlias = (alias: string) => {
-    const target = resolveAlias(alias);
-    if (!isForeground(target)) throw new AgentTurnError('isolated_model');
+  const fromPhysical = (target: PhysicalModel): ResolvedModel => ({
+    alias: target.catalog.id, provider: target.catalog.provider, modelId: target.catalog.model,
+    model: target.model, thinkingLevel: defaultThinkingLevel(target.catalog.thinkingLevels),
+    maxTokens: target.model.maxTokens, apiKey: target.apiKey,
+  });
+  const lookup = (selection: string | undefined) => {
+    if (!selection) return;
+    const target = physical.get(selection);
+    return target ? fromPhysical(target) : entries.get(selection);
+  };
+  const withThinkingLevel = (target: ResolvedModel, level?: ModelThinkingLevel) => {
+    if (level === undefined || level === target.thinkingLevel) return target;
+    const supported = physical.get(`${target.provider}/${target.modelId}`)!.catalog.thinkingLevels;
+    if (!supported.includes(level)) throw new ModelSelectionError('Unsupported thinking level for model');
+    return { ...target, thinkingLevel: level };
+  };
+  const select = (selection: string, level?: ModelThinkingLevel) => {
+    const target = lookup(selection);
+    if (!target) throw new ModelSelectionError('Unknown model');
+    return withThinkingLevel(target, level);
+  };
+  const fromMeta = (meta: Record<string, string> | undefined) => {
+    if (!meta) return;
+    const defaults = meta.kind === 'trigger' ? routes.trigger : meta.kind === 'subagent' ? routes.subagent
+      : meta.input_mode === 'speech' || meta.reply_modes?.split(',').includes('speech') ? routes.voice : routes.text;
+    const target = lookup(meta.model_id ?? meta.model_alias) ?? resolveAlias(defaults);
+    const level = thinkingLevelInput.safeParse(meta.thinking_level);
+    if (level.success && physical.get(`${target.provider}/${target.modelId}`)!.catalog.thinkingLevels.includes(level.data)) {
+      return withThinkingLevel(target, level.data);
+    }
     return target;
   };
-
+  const fromState = (state?: RouterState) => {
+    const target = lookup(state?.alias);
+    if (!target) return;
+    const level = state?.thinkingLevel;
+    return level && physical.get(`${target.provider}/${target.modelId}`)!.catalog.thinkingLevels.includes(level)
+      ? withThinkingLevel(target, level) : target;
+  };
   const findByModel = (model?: { provider: string; id: string }) => {
     if (!model) return;
     const matches = [...entries.values()].filter(entry => entry.provider === model.provider && entry.modelId === model.id);
-    return matches.length === 1 ? matches[0] : undefined;
+    if (matches.length === 1) return matches[0];
+    if (!matches.length) return lookup(`${model.provider}/${model.id}`);
   };
+  const resolveWorkingModel: ModelPool['resolveWorkingModel'] = hints => fromState(hints?.state)
+    ?? fromMeta(hints?.messages && latestTurnMeta(hints.messages))
+    ?? hints?.turnModel ?? findByModel(hints?.model) ?? textModel;
 
-  const resolveWorkingModel: ModelPool['resolveWorkingModel'] = hints => {
-    const eligible = (alias?: string) => {
-      const entry = alias ? entries.get(alias) : undefined;
-      return entry && (!hints?.foreground || isForeground(entry)) ? entry : undefined;
-    };
-    return eligible(hints?.alias)
-      ?? eligible(hints?.messages && routeAliasFromMeta(latestTurnMetaText(hints.messages), entries, routes))
-      ?? eligible(hints?.turnAlias)
-      ?? eligible(findByModel(hints?.model)?.alias)
-      ?? textModel;
-  };
-
+  const autoAliases = new Set([routes.text, routes.voice, routes.trigger]);
+  const autoModels = [...entries.values()].filter(entry => autoAliases.has(entry.alias)
+    || entry.alias !== 'heavy' && entry.provider === textModel.provider);
+  const allModels = [...physical.values()].map(fromPhysical);
   const contextWindow = (models: readonly ResolvedModel[]) => Math.min(...models.map(entry => entry.model.contextWindow));
-  const minContextWindow = contextWindow(foregroundEntries);
+  const minContextWindow = contextWindow(autoModels);
   function registerRouter(id: string, foreground: boolean) {
-    const models = foreground ? foregroundEntries : [...entries.values()];
     const provider = 'homeview-router';
     modelRuntime.registerVirtualModel({
-      provider,
-      id,
-      name: 'HomeView Model Router',
-      thinkingLevels,
-      contextWindow: contextWindow(models),
-      maxTokens: Math.max(...models.map(entry => entry.maxTokens)),
+      provider, id, name: 'HomeView Model Router', thinkingLevels,
+      contextWindow: foreground ? minContextWindow : contextWindow(allModels),
+      maxTokens: Math.max(...allModels.map(entry => entry.maxTokens)),
       input: ['text'],
       route(request: ModelRouteRequest<RouterState>) {
-        const state = request.state;
-        if (request.reason === 'user') {
-          const alias = routeAliasFromMeta(latestTurnMetaText(request.messages), entries, routes) ?? routes.text;
-          const target = foreground ? resolveForegroundAlias(alias) : resolveAlias(alias);
-          return { model: target.model, thinkingLevel: target.thinkingLevel, state: { alias, tried: [] } };
-        }
-
-        const active = resolveWorkingModel({
-          alias: state?.alias,
-          model: request.failed?.model ?? request.previous?.model,
-          messages: request.messages,
-          foreground,
+        const meta = latestTurnMeta(request.messages);
+        const active = request.reason === 'user' ? fromMeta(meta) ?? textModel : resolveWorkingModel({
+          state: request.state, model: request.failed?.model ?? request.previous?.model, messages: request.messages,
         });
-        const tried = new Set(state?.tried);
+        const tried = new Set(request.reason === 'user' ? undefined : request.state?.tried);
         let next = active;
         if (request.reason === 'retry') {
           tried.add(active.alias);
@@ -410,7 +414,8 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
           while (fallback && !visited.has(fallback)) {
             visited.add(fallback);
             const candidate = resolveAlias(fallback);
-            if (!tried.has(fallback) && candidate.alias !== 'heavy' && (!foreground || isForeground(candidate))) {
+            if (!tried.has(fallback) && (fallback !== 'heavy' || meta?.model_alias === 'heavy')
+              && (!foreground || candidate.provider === active.provider)) {
               next = candidate;
               break;
             }
@@ -418,9 +423,8 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
           }
         }
         return {
-          model: next.model,
-          thinkingLevel: next.thinkingLevel,
-          state: request.reason === 'direct' ? state : { alias: next.alias, tried: [...tried] },
+          model: next.model, thinkingLevel: next.thinkingLevel,
+          state: request.reason === 'direct' ? request.state : { alias: next.alias, thinkingLevel: next.thinkingLevel, tried: [...tried] },
         };
       },
     });
@@ -428,27 +432,19 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     if (!model) throw new Error('Failed to register virtual model router');
     return model;
   }
-  const virtualModel = registerRouter('auto', true);
-  const backgroundModel = registerRouter('background', false);
 
   return {
-    virtualModel,
-    backgroundModel,
-    aliases,
-    routes,
-    minContextWindow,
+    virtualModel: registerRouter('auto', true), backgroundModel: registerRouter('background', false),
+    aliases, presets, catalog: [...physical.values()].map(target => target.catalog), routes, minContextWindow,
     hasAlias: alias => entries.has(alias),
-    resolveAlias,
-    resolveForegroundAlias,
+    resolveAlias, select, withThinkingLevel, resolveWorkingModel,
     routeForTurn(turn: Turn) {
-      const modes = resolveReplyModes(turn);
       const defaultRoute = turn.trigger ? routes.trigger
-        : turn.inputMode === 'speech' || modes.includes('speech') ? routes.voice : routes.text;
-      return resolveForegroundAlias(turn.model ?? turn.trigger?.model ?? defaultRoute);
+        : turn.inputMode === 'speech' || resolveReplyModes(turn).includes('speech') ? routes.voice : routes.text;
+      return select(turn.model ?? turn.trigger?.model ?? defaultRoute, turn.thinkingLevel);
     },
     routeForSubagent({ model, isTrigger }) {
       return (model && entries.get(model)) || resolveAlias(isTrigger ? routes.trigger : routes.subagent);
     },
-    resolveWorkingModel,
   };
 }

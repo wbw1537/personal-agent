@@ -1,12 +1,18 @@
 import type { Turn } from './contract.js';
 
-export type TurnErrorCategory = 'tool_budget_exceeded' | 'model_error' | 'timeout' | 'aborted' | 'capacity' | 'empty_turn'
-  | 'isolated_model';
+export type TurnErrorCategory = 'tool_budget_exceeded' | 'model_error' | 'timeout' | 'aborted' | 'capacity' | 'empty_turn';
 
 export class AgentTurnError extends Error {
   constructor(readonly category: TurnErrorCategory) {
     super(category);
     this.name = 'AgentTurnError';
+  }
+}
+
+export class ModelSelectionError extends Error {
+  constructor(message: 'Unknown model' | 'Unsupported thinking level for model') {
+    super(message);
+    this.name = 'ModelSelectionError';
   }
 }
 
@@ -35,6 +41,10 @@ function formatter(timeZone: string) {
   }
 }
 
+export function resolveTimezone(timeZone?: string) {
+  return timeZone && formatter(timeZone)?.resolvedOptions().timeZone || 'Asia/Shanghai';
+}
+
 export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimezone?: string, now = new Date()) {
   const format = (turn.timezone && formatter(turn.timezone)) || (defaultTimezone && formatter(defaultTimezone))
     || formatter('Asia/Shanghai')!;
@@ -48,7 +58,7 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
   // Escape anything that could create a new header field or close the trusted envelope.
   const kind = trigger?.kind.replace(/[<>\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, char =>
     '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
-  const modelAlias = turn.model ?? trigger?.model;
+  const model = turn.model ?? trigger?.model;
   return [
     '<turn_meta>',
     `time: ${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${offset} (${parts.weekday}, ${period})`,
@@ -60,7 +70,8 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
     'input_mode: ' + (turn.inputMode ?? 'text'),
     'reply_modes: ' + replyModes.join(','),
     'scene_mode: ' + sceneMode,
-    ...(modelAlias ? ['model_alias: ' + modelAlias] : []),
+    ...(model ? [(model.includes('/') ? 'model_id: ' : 'model_alias: ') + model] : []),
+    ...(turn.thinkingLevel ? ['thinking_level: ' + turn.thinkingLevel] : []),
     '</turn_meta>',
     turn.text,
   ].join('\n');
@@ -121,15 +132,15 @@ export function formatSubagentEnvelope(options: {
   return lines.join('\n');
 }
 
-export function parseTurnMeta(text: string): Record<string, string> {
-  if (!text.startsWith('<turn_meta>\n')) return {};
-  const end = text.indexOf('\n</turn_meta>');
-  if (end < 0) return {};
-  const result: Record<string, string> = {};
+export function splitTurnEnvelope(text: string): { meta: Record<string, string>; text: string } {
+  const delimiter = '\n</turn_meta>\n';
+  const end = text.startsWith('<turn_meta>\n') ? text.indexOf(delimiter) : -1;
+  const meta: Record<string, string> = Object.create(null);
+  if (end < 0) return { meta, text };
   for (const line of text.slice('<turn_meta>\n'.length, end).split('\n')) {
     const colon = line.indexOf(': ');
     if (colon <= 0) continue;
-    result[line.slice(0, colon)] = line.slice(colon + 2);
+    meta[line.slice(0, colon)] = line.slice(colon + 2);
   }
-  return result;
+  return { meta, text: text.slice(end + delimiter.length) };
 }

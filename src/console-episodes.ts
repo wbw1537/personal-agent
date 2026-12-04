@@ -1,0 +1,150 @@
+import { realpath } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { thinkingLevelInput, type Turn } from './contract.js';
+import { lastJsonlEntries } from './episode-files.js';
+import type { MemoryManager, Transcript } from './memory.js';
+import type { ModelPool } from './models.js';
+import { toolSummary } from './tool-summary.js';
+import { splitTurnEnvelope } from './turn.js';
+
+export type ConsoleToolCall = { id: string; name: string; summary: string; isError: boolean };
+export type ConsoleTurn = {
+  id: string; role: 'user' | 'assistant'; text: string; timestamp: number;
+  source?: string; model?: string; thinkingLevel?: Turn['thinkingLevel'];
+  toolCalls?: ConsoleToolCall[];
+};
+type EpisodeRow = ReturnType<MemoryManager['readEpisodePage']>[number];
+export type ConsoleEpisode = Omit<EpisodeRow, 'jsonl_path' | 'managed'> & { turns: ConsoleTurn[] };
+type EpisodePage = { episodes: ConsoleEpisode[]; hasMore: boolean; nextBefore?: string };
+
+export interface ConsoleReader {
+  readonly defaultPrincipal?: string;
+  readonly bootstrap: Pick<ModelPool, 'presets' | 'routes'> & {
+    timezone: string; lifecycle: 'episode' | 'timeline'; models: ModelPool['catalog'];
+  };
+  episodes(principal: string, limit: number, before: string | null): Promise<EpisodePage>;
+}
+
+function object(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function branchFromJsonl(entries: readonly unknown[]) {
+  const nodes = entries.flatMap(entry => {
+    const node = object(entry);
+    return typeof node?.id === 'string' && 'parentId' in node ? [node] : [];
+  });
+  // Older logs without branch links can still be read in file order.
+  if (!nodes.length) return entries;
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  const branch = [];
+  let cursor = nodes.at(-1);
+  while (cursor && byId.delete(cursor.id)) {
+    branch.push(cursor);
+    cursor = byId.get(cursor.parentId);
+  }
+  return branch.reverse();
+}
+
+function visibleText(text: string) {
+  return text.trimStart().startsWith('<episode_bootstrap>') ? '' : text.trim();
+}
+
+function userTurn(id: string, timestamp: number, text: string): ConsoleTurn {
+  const { meta, text: message } = splitTurnEnvelope(text);
+  const level = thinkingLevelInput.safeParse(meta.thinking_level);
+  const model = meta.model_id ?? meta.model_alias;
+  return { id, timestamp, role: 'user', text: visibleText(message),
+    ...(meta.source && { source: meta.source }), ...(model && { model }),
+    ...(level.success && { thinkingLevel: level.data }) };
+}
+
+function transcriptTurn(entry: Transcript): ConsoleTurn {
+  return entry.role === 'user' ? userTurn(entry.entry_id, entry.timestamp, entry.text)
+    : { id: entry.entry_id, timestamp: entry.timestamp, role: 'assistant', text: visibleText(entry.text) };
+}
+
+function parseTurns(entries: readonly unknown[]) {
+  const turns: ConsoleTurn[] = [];
+  let reply: ConsoleTurn | undefined;
+  const calls = new Map<string, ConsoleToolCall>();
+  function flush() {
+    if (reply && (reply.text || calls.size)) turns.push({ ...reply, ...(calls.size && { toolCalls: [...calls.values()] }) });
+    reply = undefined;
+    calls.clear();
+  }
+
+  for (const raw of entries) {
+    const entry = object(raw);
+    if (entry?.type !== 'message' || typeof entry.id !== 'string') continue;
+    const message = object(entry.message);
+    if (!message) continue;
+    if (message.role === 'toolResult' && typeof message.toolCallId === 'string') {
+      const call = calls.get(message.toolCallId);
+      if (call) call.isError = Boolean(message.isError);
+      continue;
+    }
+    if (message.role !== 'user' && message.role !== 'assistant') continue;
+    const timestamp = typeof message.timestamp === 'number' ? message.timestamp : Date.parse(String(entry.timestamp));
+    const blocks = Array.isArray(message.content) ? message.content.map(object) : [];
+    const text = typeof message.content === 'string' ? message.content
+      : blocks.flatMap(block => block?.type === 'text' && typeof block.text === 'string' ? [block.text] : []).join('');
+    if (message.role === 'user') {
+      const turn = userTurn(entry.id, timestamp, text);
+      if (turn.text) {
+        flush();
+        turns.push(turn);
+      }
+      continue;
+    }
+    if (message.stopReason === 'error' || message.stopReason === 'aborted') continue;
+    const visible = visibleText(text);
+    const combined = [reply?.text, visible].filter(Boolean).join('\n\n');
+    reply = { id: visible || !reply ? entry.id : reply.id, role: 'assistant',
+      text: combined, timestamp: visible || !reply ? timestamp : reply.timestamp };
+    for (const block of blocks) {
+      if (block?.type !== 'toolCall' || typeof block.id !== 'string' || typeof block.name !== 'string') continue;
+      const summary = toolSummary(block.name, block.arguments) ?? '';
+      calls.set(block.id, { id: block.id, name: block.name, summary, isError: false });
+    }
+  }
+  flush();
+  return turns;
+}
+
+async function readEpisodeFile(directory: string, principal: string, episode: EpisodeRow) {
+  if (!/^[a-z0-9-]{1,100}$/i.test(episode.episode_id)) return [];
+  const folder = episode.managed ? ['episodes', principal] : [];
+  const path = join(directory, ...folder, (episode.managed ? episode.episode_id : principal) + '.jsonl');
+  if (episode.managed && episode.jsonl_path !== path) return [];
+  try {
+    if (await realpath(dirname(path)) !== join(await realpath(directory), ...folder)) return [];
+    return branchFromJsonl(await lastJsonlEntries(path, episode.episode_id));
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) return [];
+    throw error;
+  }
+}
+
+export function consoleEpisodeReader(memory: MemoryManager, bootstrap: ConsoleReader['bootstrap'],
+  activeBranch: (principal: string, episodeId: string) => readonly unknown[] | undefined,
+  directory?: string, defaultPrincipal?: string): ConsoleReader {
+  return {
+    defaultPrincipal,
+    bootstrap,
+    async episodes(principal, limit, before) {
+      const rows = memory.readEpisodePage(principal, limit + 1, before);
+      const episodes = await Promise.all(rows.slice(0, limit).map(async episode => {
+        const { managed: _managed, jsonl_path: _path, ...record } = episode;
+        const branch = activeBranch(principal, episode.episode_id)
+          ?? (directory ? await readEpisodeFile(directory, principal, episode) : []);
+        const fromBranch = parseTurns(branch);
+        const turns = fromBranch.length ? fromBranch
+          : memory.readEpisodeTranscripts(principal, episode.episode_id, 200).map(transcriptTurn).filter(turn => turn.text);
+        return { ...record, turns };
+      }));
+      const hasMore = rows.length > limit;
+      return { episodes, hasMore, ...(hasMore && { nextBefore: episodes.at(-1)!.episode_id }) };
+    },
+  };
+}

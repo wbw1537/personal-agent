@@ -1,0 +1,85 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import type { IncomingHttpHeaders } from 'node:http';
+
+const capacity = 16;
+const idleTtl = 12 * 60 * 60 * 1000;
+const absoluteTtl = 24 * 60 * 60 * 1000;
+const maxAge = absoluteTtl / 1000;
+export const hash = (value: string) => createHash('sha256').update(value).digest();
+
+type Session = { principalId: string; idleUntil: number; expiresAt: number };
+export type ConsoleAuth = { authenticated: false } | { authenticated: true; principalId: string; expiresAt: string };
+
+function authStatus(session: Session): ConsoleAuth {
+  return { authenticated: true, principalId: session.principalId,
+    expiresAt: new Date(Math.min(session.idleUntil, session.expiresAt)).toISOString() };
+}
+
+export function bearerMatches(authorization: string | undefined, bearerHash: Buffer) {
+  return timingSafeEqual(hash(authorization ?? ''), bearerHash);
+}
+
+export class ConsoleSessionStore {
+  private readonly sessions = new Map<string, Session>();
+
+  constructor(private readonly defaultPrincipal: string, private readonly now = Date.now) {}
+
+  issue() {
+    const now = this.now();
+    for (const [key, session] of this.sessions) {
+      if (session.idleUntil <= now || session.expiresAt <= now) this.sessions.delete(key);
+    }
+    if (this.sessions.size >= capacity) this.sessions.delete(this.sessions.keys().next().value!);
+    const id = randomBytes(32).toString('base64url');
+    const session = { principalId: this.defaultPrincipal, idleUntil: now + idleTtl, expiresAt: now + absoluteTtl };
+    this.sessions.set(hash(id).toString('hex'), session);
+    return { id, status: authStatus(session) };
+  }
+
+  authenticate(id: string | undefined, refresh = true) {
+    if (!id) return;
+    const key = hash(id).toString('hex');
+    const session = this.sessions.get(key);
+    if (!session) return;
+    const now = this.now();
+    if (session.idleUntil <= now || session.expiresAt <= now) {
+      this.sessions.delete(key);
+      return;
+    }
+    if (refresh) {
+      session.idleUntil = now + idleTtl;
+      this.sessions.delete(key);
+      this.sessions.set(key, session);
+    }
+    return authStatus(session);
+  }
+
+  revoke(id: string | undefined) {
+    if (id) this.sessions.delete(hash(id).toString('hex'));
+  }
+}
+
+export function parseAllowedOrigins(raw = '') {
+  const allowed = new Set<string>();
+  for (const value of raw.split(',').map(part => part.trim()).filter(Boolean)) {
+    const url = URL.parse(value);
+    if (!url || !['https:', 'http:'].includes(url.protocol) || value !== url.origin) {
+      throw new Error('Invalid HOMEVIEW_ALLOWED_ORIGINS entry');
+    }
+    allowed.add(url.origin);
+  }
+  return allowed;
+}
+
+export function consoleCookie(headers: IncomingHttpHeaders, httpsOrigin: boolean) {
+  const secure = httpsOrigin || headers['x-forwarded-proto'] === 'https';
+  const name = secure ? '__Host-pa_session' : 'pa_session';
+  const prefix = name + '=';
+  const id = headers.cookie?.split(';').map(part => part.trim())
+    .find(part => part.startsWith(prefix))?.slice(prefix.length);
+  return {
+    id: id && /^[\w-]{43}$/.test(id) ? id : undefined,
+    set: (value: string) => prefix + value + '; HttpOnly' + (secure ? '; Secure' : '')
+      + '; SameSite=Strict; Path=/; Max-Age=' + (value ? maxAge : 0),
+  };
+}

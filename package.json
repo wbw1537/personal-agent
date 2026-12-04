@@ -9,7 +9,9 @@
   "scripts": {
     "start": "node dist/server.js",
     "build": "tsc",
+    "build:web": "npm --prefix web run build",
     "check": "tsc --noEmit",
+    "check:web": "npm --prefix web run check",
     "test": "tsx --test tests/*.test.ts",
     "build:fixture": "node scripts/build-fixture.mjs"
   },

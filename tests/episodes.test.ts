@@ -117,7 +117,8 @@ test('light idle close has no reflection and the next episode gets one ordered b
   const run = await start(t, f.env);
 
   await ask(run, 'First light question');
-  await ask(run, 'Second light question');
+  await ask(run, 'Second light question', { model: 'episode-fixture/flash-fixture', thinkingLevel: 'medium' });
+  assert.equal(f.requests[1]?.reasoning_effort, 'medium');
   const first = f.store.managedEpisodes('active')[0]!;
   assert.equal(first.turn_count, 2);
   assert.ok(first.token_estimate > 0 && first.token_estimate < 2500);

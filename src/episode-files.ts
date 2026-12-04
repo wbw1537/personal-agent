@@ -89,7 +89,7 @@ export async function reopenEpisode(cwd: string, path: string, id: string) {
   return session;
 }
 
-export async function lastJsonlEntries(path: string): Promise<unknown[]> {
+export async function lastJsonlEntries(path: string, episodeId?: string): Promise<unknown[]> {
   let file;
   try { file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch (error) {
@@ -99,6 +99,14 @@ export async function lastJsonlEntries(path: string): Promise<unknown[]> {
   try {
     const info = await file.stat();
     if (!info.isFile() || info.uid !== process.getuid?.()) throw new Error('Invalid episode transcript');
+    if (episodeId) {
+      const header = Buffer.alloc(16 * 1024);
+      const { bytesRead } = await file.read(header, 0, header.length, 0);
+      try {
+        const parsed = JSON.parse(header.toString('utf8', 0, bytesRead).split('\n', 1)[0] ?? '');
+        if (parsed?.type !== 'session' || parsed.id !== episodeId) return [];
+      } catch { return []; }
+    }
     const size = Math.min(info.size, 2 * 1024 * 1024);
     const bytes = Buffer.alloc(size);
     const { bytesRead } = await file.read(bytes, 0, size, info.size - size);

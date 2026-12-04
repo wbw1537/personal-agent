@@ -1,0 +1,367 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { episodePage, HttpError, json, jsonPost, request, type Auth, type Episode, type Message, type Proactive } from './api.ts';
+import { retainThinking, turnSelection, type Bootstrap, type ThinkingLevel } from './models.ts';
+import { Brand, clockFor, Composer, EpisodeSection, Icon, MessageView, Notification } from './presentation.tsx';
+import { readTurnEvents, type Status } from './sse.ts';
+import { useVoice } from './voice.ts';
+
+const authPath = '/v1/console/auth';
+type Entry = { kind: 'message'; message: Message } | { kind: 'notification'; event: Proactive };
+
+function Unlock({ unlocked }: { unlocked: () => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState('');
+
+  async function unlock(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || !input.current?.value) return;
+    const body = jsonPost({ token: input.current.value });
+    input.current.value = '';
+    setBusy(true);
+    setFeedback('');
+    try {
+      if ((await json<Auth>(authPath, body)).authenticated) unlocked();
+      else setFeedback('凭据无效');
+    } catch (error) {
+      setFeedback(error instanceof HttpError && error.status === 401 ? '凭据无效' : '无法解锁');
+    } finally {
+      setBusy(false);
+      input.current?.focus();
+    }
+  }
+
+  return <main className="unlock">
+    <div className="unlock-content">
+      <Brand />
+      <form method="post" onSubmit={unlock}>
+        <input ref={input} type="password" autoComplete="current-password" autoCapitalize="none"
+          aria-label="访问令牌" aria-invalid={feedback === '凭据无效' || undefined}
+          aria-describedby={feedback ? 'unlock-feedback' : undefined} placeholder="访问令牌" required />
+        <button type="submit" className="unlock-button" disabled={busy}>解锁</button>
+        {feedback && <p className="feedback" id="unlock-feedback" role="alert">{feedback}</p>}
+      </form>
+    </div>
+  </main>;
+}
+
+function updateTools(message: Message, event: Status): Message {
+  if (!event.tool || (event.phase !== 'tool_start' && event.phase !== 'tool_end')) return message;
+  const calls = [...(message.toolCalls ?? [])];
+  const index = event.phase === 'tool_end' ? calls.findIndex(call => call.running && call.name === event.tool) : -1;
+  const previous = calls[index];
+  const call = {
+    id: previous?.id ?? String(calls.length),
+    name: event.tool,
+    summary: event.summary ?? previous?.summary,
+    durationMs: event.durationMs,
+    isError: event.isError,
+    running: event.phase === 'tool_start',
+  };
+  if (index < 0) calls.push(call);
+  else calls[index] = call;
+  return { ...message, toolCalls: calls };
+}
+
+function finishTools(message: Message): Message {
+  if (!message.toolCalls?.some(call => call.running)) return message;
+  return { ...message, toolCalls: message.toolCalls.map(call => call.running
+    ? { ...call, running: false, isError: true } : call) };
+}
+
+function Console({ locked }: { locked: () => void }) {
+  const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
+  const [episodes, setEpisodes] = useState<Episode[]>([]);
+  const [nextBefore, setNextBefore] = useState<string>();
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [historyError, setHistoryError] = useState(false);
+  const [live, setLive] = useState<Entry[]>([]);
+  const [draft, setDraft] = useState('');
+  const [model, setModel] = useState('');
+  const [thinking, setThinking] = useState<ThinkingLevel | ''>('');
+  const [feedback, setFeedback] = useState('');
+  const [active, setActive] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const lifetime = useRef<AbortController | null>(null);
+  const streams = useRef(new Map<string, AbortController>());
+  const nextMessage = useRef(0);
+  const viewport = useRef<HTMLElement>(null);
+  const follow = useRef(true);
+  const anchor = useRef<{ element: Element; top: number } | null>(null);
+  const clock = useMemo(() => clockFor(bootstrap?.timezone), [bootstrap?.timezone]);
+
+  const reportError = useCallback((error: unknown, message: string) => {
+    if (error instanceof HttpError && error.status === 401) locked();
+    else setFeedback(message);
+  }, [locked]);
+
+  function appendTranscript(text: string) {
+    setDraft(previous => previous + (previous && !/\s$/.test(previous) ? '\n' : '') + text);
+  }
+  const voice = useVoice(appendTranscript, reportError);
+
+  const load = useCallback(async (signal: AbortSignal) => {
+    setLoading(true);
+    setLoadError(false);
+    try {
+      const [config, page] = await Promise.all([
+        json<Bootstrap>('/v1/console/bootstrap', { signal }), episodePage(signal),
+      ]);
+      if (signal.aborted) return;
+      setBootstrap(config);
+      setEpisodes([...page.episodes].reverse());
+      setNextBefore(page.hasMore ? page.nextBefore : undefined);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof HttpError && error.status === 401) locked();
+      else setLoadError(true);
+    } finally {
+      if (!signal.aborted) setLoading(false);
+    }
+  }, [locked]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    const { signal } = controller;
+    const pending = streams.current;
+    void load(signal);
+
+    const source = new EventSource('/v1/events/stream');
+    const seen = new Set<string>();
+    source.addEventListener('proactive', (message: MessageEvent<string>) => {
+      try {
+        const { id, urgency, title, text, createdAt } = JSON.parse(message.data) as Proactive;
+        if (signal.aborted || typeof id !== 'string' || typeof text !== 'string' || seen.has(id)) return;
+        seen.add(id);
+        setLive(previous => [...previous, { kind: 'notification', event: { id, urgency, title, text, createdAt } }]);
+      } catch { /* Ignore a malformed notification. */ }
+    });
+    source.onerror = () => {
+      if (signal.aborted || source.readyState !== EventSource.CLOSED) return;
+      void json<Auth>(authPath, { signal }).then(auth => {
+        if (!signal.aborted && !auth.authenticated) locked();
+      }).catch(() => {});
+    };
+    return () => {
+      controller.abort();
+      source.close();
+      for (const stream of pending.values()) stream.abort();
+      pending.clear();
+    };
+  }, [load, locked]);
+
+  useLayoutEffect(() => {
+    const scroller = viewport.current;
+    if (!scroller) return;
+    const previous = anchor.current;
+    if (previous) {
+      anchor.current = null;
+      scroller.scrollTop += previous.element.getBoundingClientRect().top - previous.top;
+    } else if (follow.current) scroller.scrollTop = scroller.scrollHeight;
+  }, [episodes, live]);
+
+  useEffect(() => {
+    const scroller = viewport.current;
+    if (!scroller) return;
+    const resize = new ResizeObserver(() => {
+      if (follow.current) scroller.scrollTop = scroller.scrollHeight;
+    });
+    resize.observe(scroller);
+    return () => resize.disconnect();
+  }, []);
+
+  async function loadEarlier() {
+    const signal = lifetime.current?.signal;
+    if (!signal || !nextBefore || loadingMore) return;
+    setLoadingMore(true);
+    setHistoryError(false);
+    try {
+      const page = await episodePage(signal, nextBefore);
+      if (signal.aborted) return;
+      const first = viewport.current?.querySelector('.episode');
+      if (first) anchor.current = { element: first, top: first.getBoundingClientRect().top };
+      follow.current = false;
+      setEpisodes(previous => {
+        const loaded = new Set(previous.map(episode => episode.episode_id));
+        return [...page.episodes.filter(episode => !loaded.has(episode.episode_id)).reverse(), ...previous];
+      });
+      setNextBefore(page.hasMore ? page.nextBefore : undefined);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof HttpError && error.status === 401) locked();
+      else setHistoryError(true);
+    } finally {
+      if (!signal.aborted) setLoadingMore(false);
+    }
+  }
+
+  async function logout() {
+    if (loggingOut || !lifetime.current) return;
+    const { signal } = lifetime.current;
+    setLoggingOut(true);
+    try {
+      await request(authPath, { method: 'DELETE', signal });
+      if (!signal.aborted) locked();
+    } catch (error) {
+      if (!signal.aborted) reportError(error, '退出失败');
+    } finally {
+      if (!signal.aborted) setLoggingOut(false);
+    }
+  }
+
+  function update(id: string, change: (message: Message) => Message) {
+    setLive(previous => previous.map(entry => entry.kind === 'message' && entry.message.id === id
+      ? { ...entry, message: change(entry.message) } : entry));
+  }
+
+  async function submit() {
+    const text = draft.trim();
+    if (!text) {
+      for (const stream of streams.current.values()) stream.abort();
+      return;
+    }
+    if (!bootstrap || draft.length > 32_000 || lifetime.current?.signal.aborted) return;
+    const interrupt = [...streams.current.values()].some(stream => !stream.signal.aborted);
+    const sequence = ++nextMessage.current;
+    const id = 'assistant-' + sequence;
+    const controller = new AbortController();
+    const { signal } = controller;
+    streams.current.set(id, controller);
+    setActive(true);
+    setDraft('');
+    setFeedback('');
+    follow.current = true;
+    const timestamp = Date.now();
+    setLive(previous => [...previous,
+      { kind: 'message', message: { id: 'user-' + sequence, role: 'user', text, timestamp } },
+      { kind: 'message', message: { id, role: 'assistant', text: '', timestamp, pending: true } },
+    ]);
+    try {
+      const payload = jsonPost({
+        version: 1, sessionId: 'web-console', text, request: 'chat', originSurfaceId: 'web-console',
+        inputMode: 'text', replyModes: ['text'], ...(interrupt && { interrupt }),
+        ...turnSelection(bootstrap, model, thinking),
+      });
+      const response = await request('/v1/turn', {
+        ...payload, headers: { ...payload.headers, Accept: 'text/event-stream' }, signal,
+      });
+      if (!response.body || !response.headers.get('Content-Type')?.startsWith('text/event-stream')) {
+        throw new Error('Turn response is missing an event stream');
+      }
+      for await (const event of readTurnEvents(response.body)) {
+        signal.throwIfAborted();
+        switch (event.type) {
+          case 'meta':
+            update(id, message => ({ ...message, turnId: event.turnId }));
+            break;
+          case 'status':
+            update(id, message => updateTools(message, event));
+            break;
+          case 'text_delta':
+            update(id, message => ({ ...message, text: message.text + event.delta }));
+            break;
+          case 'done':
+            update(id, message => ({
+              ...finishTools(message),
+              text: event.superseded && event.text === 'Turn superseded by a newer request.' ? message.text : event.text,
+              turnId: event.turnId,
+              pending: false,
+              ...(event.superseded && { notice: '已中断' }),
+            }));
+            return;
+          case 'error':
+            update(id, message => ({ ...finishTools(message), pending: false,
+              notice: event.category === 'capacity' ? '助手正忙，请稍后重试'
+                : event.category === 'timeout' ? '回复超时' : '回复失败' }));
+            return;
+        }
+      }
+      throw new Error('Turn ended without a result');
+    } catch (error) {
+      if (lifetime.current?.signal.aborted) return;
+      if (error instanceof HttpError && error.status === 401) {
+        locked();
+        return;
+      }
+      const invalid = error instanceof HttpError && error.status === 400;
+      if (invalid && sequence === nextMessage.current) setDraft(current => current || text);
+      update(id, message => ({ ...finishTools(message), pending: false,
+        notice: signal.aborted ? '已停止' : invalid ? '请检查模型和思考级别' : '回复失败' }));
+    } finally {
+      streams.current.delete(id);
+      if (!lifetime.current?.signal.aborted) setActive(streams.current.size > 0);
+    }
+  }
+
+  const renderMessage = useCallback((message: Message) => <MessageView key={message.id} message={message} clock={clock}
+    audioEnabled={Boolean(bootstrap?.audioEnabled)} speaking={voice.speaking === message.id} speak={voice.speak} />,
+  [clock, bootstrap?.audioEnabled, voice.speaking, voice.speak]);
+
+  return <div className="console">
+    <header className="topbar">
+      <Brand />
+      <button type="button" className="icon-button logout" aria-label="退出" title="退出"
+        onClick={logout} disabled={loggingOut}><Icon name="logout" /></button>
+    </header>
+    <main ref={viewport} className="viewport" aria-label="对话" onScroll={event => {
+      const element = event.currentTarget;
+      follow.current = element.scrollHeight - element.scrollTop - element.clientHeight < 90;
+    }}>
+      <div className="conversation">
+        {loading && <p className="load-status" role="status">加载中…</p>}
+        {loadError && <div className="history-control">
+          <p className="feedback" role="status">无法加载对话</p>
+          <button type="button" onClick={() => { if (lifetime.current) void load(lifetime.current.signal); }}>重试</button>
+        </div>}
+        {nextBefore && <div className="history-control">
+          <button type="button" onClick={loadEarlier} disabled={loadingMore}>
+            {loadingMore ? '加载中…' : '加载更早对话'}
+          </button>
+          {historyError && <p className="feedback" role="status">无法加载更早对话</p>}
+        </div>}
+        {episodes.map(episode => <EpisodeSection key={episode.episode_id}
+          episode={episode} clock={clock} renderMessage={renderMessage} />)}
+        {live.map(entry => entry.kind === 'message' ? renderMessage(entry.message)
+          : <Notification key={'notice-' + entry.event.id} event={entry.event} clock={clock} />)}
+      </div>
+    </main>
+    {bootstrap ? <Composer bootstrap={bootstrap} draft={draft} setDraft={setDraft} model={model}
+      changeModel={selection => { setModel(selection); setThinking(level => retainThinking(bootstrap, selection, level)); }}
+      thinking={thinking} setThinking={setThinking} active={active} submit={submit}
+      record={() => { setFeedback(''); void voice.record(); }} recording={voice.recording}
+      feedback={draft.length > 32_000 ? '消息过长' : feedback} />
+      : feedback && <p className="feedback load-status" role="status">{feedback}</p>}
+  </div>;
+}
+
+export function App() {
+  const [auth, setAuth] = useState<'checking' | 'error' | 'locked' | 'unlocked'>('checking');
+  const [attempt, setAttempt] = useState(0);
+  const locked = useCallback(() => setAuth('locked'), []);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    void json<Auth>(authPath, { signal }).then(status => {
+      if (!signal.aborted) setAuth(status.authenticated ? 'unlocked' : 'locked');
+    }).catch(() => {
+      if (!signal.aborted) setAuth('error');
+    });
+    return () => controller.abort();
+  }, [attempt]);
+
+  if (auth === 'unlocked') return <Console locked={locked} />;
+  if (auth === 'locked') return <Unlock unlocked={() => setAuth('unlocked')} />;
+  return <main className="unlock">
+    <div className="unlock-content">
+      <Brand />
+      {auth === 'checking' ? <p className="load-status" role="status">加载中…</p>
+        : <div className="history-control">
+          <p className="feedback" role="status">无法连接</p>
+          <button type="button" onClick={() => { setAuth('checking'); setAttempt(previous => previous + 1); }}>重试</button>
+        </div>}
+    </div>
+  </main>;
+}
