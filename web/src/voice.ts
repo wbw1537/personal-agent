@@ -1,16 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { jsonPost, request } from './api.ts';
+import {
+  buildSpeechPayload, buildTranscriptionForm, MAX_RECORDING_BYTES, MAX_RECORDING_MS, splitSpeechChunks,
+} from './voice-protocol.ts';
 
 type ReportError = (error: unknown, message: string) => void;
-type Capture = { controller: AbortController; stream?: MediaStream; recorder?: MediaRecorder };
+type Capture = { controller: AbortController; stream?: MediaStream; recorder?: MediaRecorder; timer?: number };
 type Playback = { id: string; controller: AbortController; audio?: HTMLAudioElement; url?: string };
 
 const audioFormats = [
   ['audio/webm;codecs=opus', 'webm'], ['audio/mp4', 'm4a'], ['audio/ogg;codecs=opus', 'ogg'],
 ] as const;
-const maxRecordingBytes = 4 * 1024 * 1024;
 
 function releaseCapture(capture: Capture) {
+  if (capture.timer !== undefined) window.clearTimeout(capture.timer);
+  capture.timer = undefined;
   capture.controller.abort();
   capture.stream?.getTracks().forEach(track => track.stop());
   if (capture.recorder && capture.recorder.state !== 'inactive') capture.recorder.stop();
@@ -22,8 +26,43 @@ function releasePlayback(playback: Playback) {
     playback.audio.pause();
     playback.audio.removeAttribute('src');
     playback.audio.load();
+    playback.audio = undefined;
   }
-  if (playback.url) URL.revokeObjectURL(playback.url);
+  if (playback.url) {
+    URL.revokeObjectURL(playback.url);
+    playback.url = undefined;
+  }
+}
+
+function playBlob(playback: Playback, blob: Blob, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return resolve();
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    playback.url = url;
+    playback.audio = audio;
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort);
+      audio.onended = null;
+      audio.onerror = null;
+      if (playback.audio === audio) playback.audio = undefined;
+      if (playback.url === url) {
+        URL.revokeObjectURL(url);
+        playback.url = undefined;
+      }
+    };
+    const onAbort = () => {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+      cleanup();
+      resolve();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    audio.onended = () => { cleanup(); resolve(); };
+    audio.onerror = () => { cleanup(); reject(new Error('Audio playback failed')); };
+    audio.play().catch(error => { cleanup(); reject(error); });
+  });
 }
 
 export function useVoice(append: (text: string) => void, reportError: ReportError) {
@@ -71,7 +110,7 @@ export function useVoice(append: (text: string) => void, reportError: ReportErro
         if (signal.aborted || !data.size) return;
         chunks.push(data);
         bytes += data.size;
-        if (bytes >= maxRecordingBytes && recorder.state === 'recording') recorder.stop();
+        if (bytes >= MAX_RECORDING_BYTES && recorder.state === 'recording') recorder.stop();
       };
       recorder.onerror = () => {
         if (signal.aborted) return;
@@ -79,19 +118,20 @@ export function useVoice(append: (text: string) => void, reportError: ReportErro
         reportError(undefined, '录音失败');
       };
       recorder.onstop = async () => {
+        if (current.timer !== undefined) window.clearTimeout(current.timer);
+        current.timer = undefined;
         stream.getTracks().forEach(track => track.stop());
         if (signal.aborted) return;
         setRecording('uploading');
         try {
           if (!bytes) return;
-          if (bytes > maxRecordingBytes) {
+          if (bytes > MAX_RECORDING_BYTES) {
             reportError(undefined, '录音过长');
             return;
           }
           const mime = recorder.mimeType || chunks[0].type;
           const extension = audioFormats.find(([type]) => mime.split(';')[0] === type.split(';')[0])?.[1] ?? 'webm';
-          const form = new FormData();
-          form.append('file', new Blob(chunks, { type: mime }), 'recording.' + extension);
+          const form = buildTranscriptionForm(new Blob(chunks, { type: mime }), extension);
           const response = await request('/v1/audio/transcriptions', { method: 'POST', body: form, signal });
           const transcript = response.headers.get('Content-Type')?.includes('application/json')
             ? (await response.json()).text : await response.text();
@@ -103,6 +143,9 @@ export function useVoice(append: (text: string) => void, reportError: ReportErro
         }
       };
       recorder.start(500);
+      current.timer = window.setTimeout(() => {
+        if (recorder.state === 'recording') recorder.stop();
+      }, MAX_RECORDING_MS);
       setRecording('recording');
     } catch (error) {
       if (signal.aborted) return;
@@ -124,24 +167,21 @@ export function useVoice(append: (text: string) => void, reportError: ReportErro
       endPlayback(previous);
       if (previous.id === id) return;
     }
+    const chunks = splitSpeechChunks(text);
+    if (!chunks.length) return;
     const current: Playback = { id, controller: new AbortController() };
     const { signal } = current.controller;
     playback.current = current;
     setSpeaking(id);
     try {
-      const response = await request('/v1/audio/speech', { ...jsonPost({ input: text }), signal });
-      const blob = await response.blob();
-      if (signal.aborted) return;
-      current.url = URL.createObjectURL(blob);
-      const audio = new Audio(current.url);
-      current.audio = audio;
-      audio.onended = () => endPlayback(current);
-      audio.onerror = () => {
+      for (const chunk of chunks) {
         if (signal.aborted) return;
-        endPlayback(current);
-        reportError(undefined, '无法播放语音');
-      };
-      await audio.play();
+        const response = await request('/v1/audio/speech', { ...jsonPost(buildSpeechPayload(chunk)), signal });
+        const blob = await response.blob();
+        if (signal.aborted) return;
+        await playBlob(current, blob, signal);
+      }
+      if (!signal.aborted) endPlayback(current);
     } catch (error) {
       if (signal.aborted) return;
       endPlayback(current);
