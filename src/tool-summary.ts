@@ -45,6 +45,7 @@ export function toolSummary(tool: string, input: unknown): string | undefined {
   const args = asRecord(input);
   if (!args) return;
   switch (tool) {
+    // Surfaces can include private form data and action context. Summarize the operation only.
     case 'render_a2ui': return safePreview(summarizeA2uiToolArgs(args));
     case 'codemode': return safePreview(codemodeSummary(args.code));
     case 'update_state': return safePreview(args.action);

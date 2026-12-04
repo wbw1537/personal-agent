@@ -83,7 +83,7 @@ export const triggerInput = z.object({
 export type TriggerResponse = { accepted: boolean; decision: TriggerDecision; ruleId?: string; eventId: string };
 export type ProactiveEvent = {
   seq: number; id: string; principalId: string; urgency: Urgency; title?: string; text: string;
-  speechText?: string; audio?: { mime: string; data: string }; scene?: { xml: string; ttlSeconds?: number };
+  speechText?: string; audio?: { mime: string; data: string };
   channels: string[]; quietDowngraded: boolean; createdAt: string;
 };
 
@@ -118,7 +118,7 @@ export type SubagentResult = {
 };
 export type TurnUsage = { input: number; output: number; cacheRead: number };
 export type Output = {
-  version: 1; text: string; speech?: string; scene?: { xml: string; ttlSeconds?: number };
+  version: 1; text: string; speech?: string;
   a2ui?: A2uiAgentMessage[]; usage?: TurnUsage; superseded?: true;
 };
 export type TurnStreamEvent =
@@ -126,7 +126,6 @@ export type TurnStreamEvent =
   | { type: 'status'; phase: 'queued' | 'thinking' | 'tool_start' | 'tool_end'; tool?: string; isError?: boolean;
     summary?: string; durationMs?: number }
   | { type: 'text_delta'; delta: string }
-  | { type: 'scene'; xml: string; ttlSeconds?: number }
   | { type: 'a2ui'; messages: A2uiAgentMessage[] }
   | { type: 'speech_override'; text: string }
   // Internal delivery notifications, consumed by the HTTP stream.

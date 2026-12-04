@@ -262,7 +262,9 @@ test('tool summaries show only useful arguments and redact credential-bearing va
     'heavy · Summarize the garden notes');
   assert.equal(toolSummary('mcp__ha__HassTurnOn', { target: { entity_id: ['light.desk', 'light.hall'] }, ignored: token }),
     'light.desk, light.hall');
-  assert.equal(toolSummary('present_scene', { xml: '<private/>' }), undefined);
+  assert.equal(toolSummary('render_a2ui', { messages: [{ version: '1.0', updateDataModel: {
+    surfaceId: 'homeview', path: '/private/field', value: 'sensitive input',
+  } }] }), 'updateDataModel homeview');
 });
 
 test('console episodes read the saved branch and fallback transcripts without initializing Pi or MCP', async t => {

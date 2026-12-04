@@ -26,7 +26,7 @@ export function resolvePrincipalId(turn: Turn, defaultPrincipal?: string) {
 }
 
 export function resolveReplyModes(turn: Turn) {
-  return [...(turn.replyModes ?? ['text', 'speech']), ...(turn.request === 'chat' ? [] : ['scene'])];
+  return turn.replyModes ?? ['text', 'speech'];
 }
 
 function formatter(timeZone: string) {
@@ -59,7 +59,6 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
   const hour = Number(parts.hour);
   const period = hour < 5 || hour >= 22 ? 'night' : hour < 12 ? 'morning' : hour < 18 ? 'afternoon' : 'evening';
   const offset = parts.timeZoneName?.slice(3) || '+00:00';
-  const sceneMode = turn.request === 'preview' ? 'pinned' : turn.request === 'temporary' ? 'temporary' : 'none';
   const replyModes = resolveReplyModes(turn);
   const trigger = turn.trigger;
   // Escape anything that could create a new header field or close the trusted envelope.
@@ -76,7 +75,8 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
     ...(trigger ? [`rule_id: ${trigger.ruleId ?? 'none'}`, `quiet_hours: ${trigger.quietHours ? 'active' : 'inactive'}`] : []),
     'input_mode: ' + (turn.inputMode ?? 'text'),
     'reply_modes: ' + replyModes.join(','),
-    'scene_mode: ' + sceneMode,
+    'request: ' + turn.request,
+    ...(turn.originSurfaceId && !trigger ? ['origin_surface_id: ' + turn.originSurfaceId] : []),
     ...(model ? [(model.includes('/') ? 'model_id: ' : 'model_alias: ') + model] : []),
     ...(turn.thinkingLevel ? ['thinking_level: ' + turn.thinkingLevel] : []),
     ...(turn.a2uiAction ? formatA2uiAction(turn.a2uiAction) : []),
@@ -117,7 +117,6 @@ export function formatSubagentEnvelope(options: {
     ...(trigger ? [`rule_id: ${trigger.ruleId ?? 'none'}`, `quiet_hours: ${trigger.quietHours ? 'active' : 'inactive'}`] : []),
     'input_mode: text',
     'reply_modes: text',
-    'scene_mode: none',
     'model_alias: ' + options.modelAlias,
     '</turn_meta>',
   ];

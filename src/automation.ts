@@ -128,13 +128,12 @@ function mustBeQuiet(urgency: Urgency, policy: AttentionPolicy, time: number) {
 }
 
 export type NotificationInput = {
-  urgency: Urgency; title?: string; text: string; speakText?: string; sceneXml?: string;
-  ttlSeconds?: number; channels?: string[];
+  urgency: Urgency; title?: string; text: string; speakText?: string; channels?: string[];
 };
 type OutboxRow = {
   seq: number; id: string; principal: string; urgency: Urgency; title: string | null; text: string;
   speech_text: string | null; audio_mime: string | null; audio_data: string | null;
-  scene_xml: string | null; ttl_seconds: number | null; channels_json: string;
+  channels_json: string;
   quiet_downgraded: number; created_at_ms: number;
 };
 
@@ -144,7 +143,6 @@ function outboxView(row: OutboxRow): ProactiveEvent {
     ...(row.title !== null && { title: row.title }), text: row.text,
     ...(row.speech_text !== null && { speechText: row.speech_text }),
     ...(row.audio_mime !== null && row.audio_data !== null && { audio: { mime: row.audio_mime, data: row.audio_data } }),
-    ...(row.scene_xml !== null && { scene: { xml: row.scene_xml, ...(row.ttl_seconds !== null && { ttlSeconds: row.ttl_seconds }) } }),
     channels: JSON.parse(row.channels_json), quietDowngraded: Boolean(row.quiet_downgraded), createdAt: iso(row.created_at_ms),
   };
 }
@@ -259,7 +257,7 @@ export class AutomationStore {
         CREATE TABLE IF NOT EXISTS outbox_events (
           seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, principal TEXT NOT NULL,
           urgency TEXT NOT NULL CHECK(urgency IN ('low','normal','critical')), title TEXT, text TEXT NOT NULL,
-          speech_text TEXT, audio_mime TEXT, audio_data TEXT, scene_xml TEXT, ttl_seconds INTEGER,
+          speech_text TEXT, audio_mime TEXT, audio_data TEXT,
           channels_json TEXT NOT NULL, quiet_downgraded INTEGER NOT NULL CHECK(quiet_downgraded IN (0,1)), created_at_ms INTEGER NOT NULL
         ) STRICT;
         CREATE INDEX IF NOT EXISTS outbox_principal ON outbox_events(principal, seq);
@@ -592,7 +590,7 @@ export class AutomationStore {
   async notify(principal: string, input: NotificationInput, parent: AbortSignal) {
     const signal = AbortSignal.any([parent, this.signal]);
     signal.throwIfAborted();
-    const { urgency, title, text, sceneXml, ttlSeconds } = input;
+    const { urgency, title, text } = input;
     const now = this.now();
     const policy = this.getPolicy(principal);
     this.checkBudget(principal, urgency, policy, now);
@@ -608,10 +606,10 @@ export class AutomationStore {
       const quiet = startedQuiet || mustBeQuiet(urgency, policy, now);
       const speech = !quiet && (input.speakText !== undefined || policy.defaultSpeak) ? speechText : null;
       const row = this.db.prepare(`
-        INSERT INTO outbox_events (id, principal, urgency, title, text, speech_text, audio_mime, audio_data, scene_xml,
-          ttl_seconds, channels_json, quiet_downgraded, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
+        INSERT INTO outbox_events (id, principal, urgency, title, text, speech_text, audio_mime, audio_data,
+          channels_json, quiet_downgraded, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
       `).get(uuid(), principal, urgency, title ?? null, text, speech, speech && audio ? audio.mime : null,
-        speech && audio ? audio.data : null, sceneXml ?? null, ttlSeconds ?? null,
+        speech && audio ? audio.data : null,
         JSON.stringify(input.channels ?? ['surface']), Number(quiet), now) as OutboxRow;
       if (urgency !== 'critical') {
         this.db.prepare('DELETE FROM notification_budget WHERE principal = ? AND created_at_ms <= ?').run(principal, now - hourMs);

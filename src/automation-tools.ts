@@ -91,7 +91,6 @@ export function automationTools(store: AutomationStore, principal: string, signa
       description: 'Deliver a proactive notification. Use critical for genuinely urgent events. Quiet hours and the hourly budget are enforced. An empty speakText requests silent delivery.',
       parameters: object({
         urgency, title: Type.Optional(string(160)), text: string(3000), speakText: Type.Optional(string(500, 0)),
-        sceneXml: Type.Optional(string(16384)), ttlSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 120 })),
         channels: Type.Optional(Type.Array(string(64), { minItems: 1, maxItems: 8 })),
       }),
       async execute(_id, input) {

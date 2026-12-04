@@ -5,7 +5,7 @@ Start with [system architecture and contract ownership](ARCHITECTURE.md) and
 [homelab operations index](https://github.com/wbw1537/My_Server/blob/main/OPERATIONS.md#debian-personal-agent).
 
 The versioned Agent turn boundary is in `src/contract.ts`. Check the consuming
-channel when it changes. The bundled Web Console consumes A2UI v1.0. HomeView
-validates and renders Live XML, owns its local Surface state, and handles
-playback. The Voice Gateway owns speech providers. Keep Pi tools explicitly
+channel when it changes. The Agent delivers A2UI v1.0 to interactive visual surfaces. The Web Console
+uses the shared [A2UI kit](packages/a2ui-kit). HomeView owns its local scenes,
+Surface state, and playback. The Voice Gateway owns speech providers. Keep Pi tools explicitly
 scoped and run the matching model, MCP, client or audio fixtures.

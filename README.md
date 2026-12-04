@@ -69,8 +69,8 @@ and pass the same secret to the Surface Runtime. The Agent serves
   trail and transcript history, with `[NOOP]` outcomes omitted.
 
 Each turn supplies its delivery settings in a `<turn_meta>` header inside
-the user message. In chat, `get_surface_state` returns an empty object and
-`present_scene` declines the request. `speak` works only for turns that
+the user message. In chat, `get_surface_state` returns an empty object.
+`speak` works only for turns that
 permit speech. Pi allows up to 12 tool calls per turn, including nested
 codemode calls. Project extensions, skills and local Pi shell and filesystem
 tools are disabled.
@@ -130,8 +130,7 @@ steer, and additional interrupts during the same run, use the queue.
 `POST /v1/turn` accepts Bearer authentication and JSON with `version: 1`,
 `sessionId`, `text`, `request` (`chat`, `temporary` or `preview`), and optional
 bounded `state`. The response includes `version: 1`, `text`, optional `speech`,
-and optional `scene: { xml, ttlSeconds? }`. The Surface treats scene output
-as untrusted and rejects unregistered bindings, commands, and malformed XML.
+and optional `a2ui` messages. A2UI v1.0 is the Agent’s dynamic UI protocol.
 `GET /healthz` indicates process readiness on the loopback address.
 
 Clients can provide `originSurfaceId`, `inputMode`, `replyModes`, `principalId`,
@@ -146,15 +145,17 @@ Send `Accept: text/event-stream` to stream a turn. After request validation,
 the Agent opens the stream with HTTP 200. Each event has a named `event` field
 and a JSON `data` field. `meta` carries the turn ID, principal, session and
 resolved reply modes. `status` reports queueing, thinking and tool activity.
-`text_delta`, `scene` and `speech_override` deliver model and tool output as
+`text_delta`, `a2ui` and `speech_override` deliver model and tool output as
 it arrives. The stream ends with `done`, which includes the final turn output,
 `turnId` and model token usage when available, or an `error` with a category
 and message. A keepalive comment is sent every 15 seconds while the stream is
-open. HomeView validates streamed scenes before displaying or saving them.
+open.
 
 The console discovers A2UI v1.0 and its basic catalog ID from
-`GET /v1/console/bootstrap`. For interactive requests, send
-`originSurfaceId: "web-console"`. Each successful `render_a2ui` call emits an
+`GET /v1/console/bootstrap`. For interactive requests, supply the
+client’s `originSurfaceId` such as `web-console` or `desk-main`. An
+`a2uiAction` also enables visual responses. Triggers and subagents cannot
+render surfaces. Each successful `render_a2ui` call emits an
 `a2ui` event with `{ messages }`. The JSON turn response and SSE `done` include
 the accepted messages in `a2ui`, in delivery order. Console episode history
 replays these messages from the assistant's saved tool results.
@@ -166,6 +167,18 @@ Send a renderer action as `a2uiAction: { version: "1.0", action: { name,
 surfaceId, sourceComponentId, timestamp, context?, userMessage? } }` on
 `POST /v1/turn`. The turn uses `userMessage` or the action name when `text` is
 empty or omitted. Cookie-authenticated turn requests require an allowed Origin.
+
+The Console uses the framework-agnostic [A2UI kit](packages/a2ui-kit).
+Call `registerA2uiSurfaceElement()` once and import the kit’s `styles.css`.
+Assign an `A2uiSurfaceModel` to the Light DOM element’s `surface` property.
+Use `data-theme="console"` for inline conversation views or
+`data-theme="homeview"` to inherit the kiosk’s theme tokens. A client can
+call `A2uiStore.sync` with chronological assistant messages or
+`applyOverlay` with the cumulative message log for a temporary visual.
+Pass the store’s action callback back to the turn endpoint and call
+`dispose()` when the store is no longer used. In Vue, keep the store and its
+models outside deep reactivity using `shallowRef` or `markRaw`. Milestone B
+will wire the HomeView app to this kit.
 
 With speech enabled and a Voice Gateway configured, the Agent synthesizes
 cleaned text in sentences with two requests in flight. Each `audio_chunk`
@@ -209,8 +222,7 @@ and TLS fixtures.
   occurrence. A matching rule for `schedule.fired` can change admission.
   Schedules, rules, policy and recent history live in `automation.sqlite3`
   in the memory directory, or in SQLite memory for ephemeral operation.
-- **L2 notification delivery.** `notify_user` sends text, optional speech
-  and an optional Scene. An explicit empty `speakText` requests silence.
+- **L2 notification delivery.** `notify_user` sends text and optional speech. An explicit empty `speakText` requests silence.
   Quiet hours preserve visual delivery and suppress non-critical speech.
   The rolling hourly budget counts low and normal notifications, including
   silent deliveries. Equal quiet-hour endpoints disable the quiet window.
@@ -220,8 +232,7 @@ and TLS fixtures.
   Connections without a cursor receive live events. Reconnect with
   `Last-Event-ID` (or `?after=<seq>`) to replay newer events from the last
   200 notifications. Each `proactive` event carries its sequence, text,
-  channels and any available audio or Scene. Replay honors current quiet
-  hours. HomeView validates Scene XML before displaying or saving it.
+  channels and any available audio. Replay honors current quiet hours.
 
 ## Memory and telemetry
 
@@ -338,15 +349,17 @@ for a complete local invocation. Run planner tests with
 
 `npm run build:fixture` creates `dist/fixture-agent.mjs`, a standalone
 artifact for the deterministic demo. The build checks that model and MCP
-libraries are absent. The NodeDeck [systemd unit](deploy/homeview-agent.service)
+libraries are absent. Send a temporary or preview turn with an
+`originSurfaceId` to receive the fixture A2UI air overview. The NodeDeck [systemd unit](deploy/homeview-agent.service)
 runs the fixture release from `/opt/homeview-agent/current` using the Node
 binary in the active HomeView release. It reads its local bearer token from a
 systemd credential. HomeView pulls the fixture unit in as an optional dependency.
 
-## Local model smoke test
+## Historical local model smoke test
 
 On Fedora, a disposable CPU-only llama.cpp server running Qwen3-1.7B Q4_K_M
-was tested through the real Pi SDK and the HomeView browser. With a directed
+was tested through the real Pi SDK and the HomeView browser before the A2UI
+migration. With a directed
 request, Pi emitted a strict Live XML scene and the browser rendered the
 bound fixture CO₂ reading in 11.9 s. A less specific request failed to
 produce a validated scene within the turn deadline. The model container used

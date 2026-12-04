@@ -23,7 +23,6 @@ const agentAuth = { Authorization: 'Bearer ' + agentToken };
 const triggerAuth = { Authorization: 'Bearer ' + triggerToken };
 const signal = () => AbortSignal.timeout(5000);
 const date = (value: string) => Date.parse(value);
-const scene = '<Scene id="proactive" mode="temporary"/>';
 
 function automation(t: TestContext, start = '2026-11-24T16:30:00Z') {
   let time = date(start);
@@ -385,11 +384,11 @@ test('notify enforces quiet hours and hourly budget and tolerates synthesis fail
   store.setSynthesizer(synth);
   store.setPolicy(principal, { maxNotificationsPerHour: 1, defaultSpeak: false });
   const normal = await store.notify(principal, { urgency: 'normal', title: 'Reminder', text: 'Visual', speakText: 'Read this',
-    sceneXml: scene, ttlSeconds: 10, channels: ['surface', 'desk'] }, signal());
+    channels: ['surface', 'desk'] }, signal());
   const quiet = store.nextOutboxEvent(principal, 0)!;
   assert.deepEqual(quiet, {
     seq: normal.seq, id: normal.id, principalId: principal, urgency: 'normal', title: 'Reminder', text: 'Visual',
-    scene: { xml: scene, ttlSeconds: 10 }, channels: ['surface', 'desk'], quietDowngraded: true, createdAt: '2026-11-24T16:30:00.000Z',
+    channels: ['surface', 'desk'], quietDowngraded: true, createdAt: '2026-11-24T16:30:00.000Z',
   });
   assert.deepEqual(calls, []);
   await assert.rejects(store.notify(principal, { urgency: 'low', text: 'Over budget' }, signal()),
@@ -408,11 +407,10 @@ test('notify enforces quiet hours and hourly budget and tolerates synthesis fail
 
   advance(3_600_000);
   store.setPolicy(principal, { quietStart: '08:00', quietEnd: '08:00', defaultSpeak: true });
-  const failed = await store.notify(principal, { urgency: 'normal', text: 'Voice fixture failure', sceneXml: scene }, signal());
+  const failed = await store.notify(principal, { urgency: 'normal', text: 'Voice fixture failure' }, signal());
   assert.equal(failed.audio, false);
   const delivered = store.nextOutboxEvent(principal, muted.seq)!;
   assert.equal(delivered.speechText, 'Voice fixture failure');
-  assert.equal(delivered.scene?.xml, scene);
   assert.equal(delivered.audio, undefined);
   assert.deepEqual(delivered.channels, ['surface']);
   await store.notify(principal, { urgency: 'critical', text: 'Silent by request', speakText: '' }, signal());
@@ -460,7 +458,7 @@ test('notify cancels unresponsive synthesis with the turn and delivers nothing a
   assert.equal(store.nextOutboxEvent(principal, 0), undefined);
 });
 
-test('notify limits Voice Gateway synthesis to 12 seconds and still commits the visual event', async t => {
+test('notify limits Voice Gateway synthesis to 12 seconds and still commits the notification', async t => {
   const { store } = automation(t, '2026-11-24T02:00:00Z');
   const deadline = new AbortController();
   const timeout = t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
@@ -469,13 +467,13 @@ test('notify limits Voice Gateway synthesis to 12 seconds and still commits the 
     upstream = signal;
     return new Promise(() => {});
   });
-  const pending = store.notify(principal, { urgency: 'normal', text: 'Speech timed out', sceneXml: scene },
+  const pending = store.notify(principal, { urgency: 'normal', text: 'Speech timed out' },
     new AbortController().signal);
   assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[12_000]]);
   deadline.abort(new DOMException('Synthesis timed out', 'TimeoutError'));
   assert.equal(upstream?.aborted, true);
   assert.equal((await pending).audio, false);
-  assert.equal(store.nextOutboxEvent(principal, 0)?.scene?.xml, scene);
+  assert.equal(store.nextOutboxEvent(principal, 0)?.text, 'Speech timed out');
 });
 
 test('outbox authenticates, streams live by principal, and replays after a cursor', async t => {
@@ -562,7 +560,7 @@ test('Pi edits automation during a user turn and delivers a webhook notification
     const prompt = modelText(current.content);
     if (prompt.includes('kind: trigger')) {
       return modelReply(res, undefined, [{ name: 'notify_user', args: { urgency: 'normal', text: 'Webhook received.',
-        speakText: '', sceneXml: scene, ttlSeconds: 12 } }]);
+        speakText: '' } }]);
     }
     if (prompt.endsWith('configure my automation')) return modelReply(res, undefined, [
       { name: 'trigger_rule_upsert', args: { id: 'custom.demo', source: 'custom', eventMatch: 'demo.ready', mode: 'auto',
@@ -594,7 +592,6 @@ test('Pi edits automation during a user turn and delivers a webhook notification
   assert.equal((await delivery.json()).decision, 'queued_auto');
   const frame = await stream.next();
   assert.equal(frame.text, 'Webhook received.');
-  assert.equal(frame.scene?.ttlSeconds, 12);
   await stream.cancel();
 
   const inspection = await post(base, '/v1/turn', user('inspect my automation'));

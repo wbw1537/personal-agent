@@ -6,6 +6,7 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/tsconfig.json web/vite.config.ts web/index.html ./
 COPY web/src ./src
+COPY packages/a2ui-kit /app/packages/a2ui-kit
 RUN npm run build
 
 FROM base AS build

@@ -123,7 +123,7 @@ export type TelemetrySpan = {
 
 const knownArguments: Record<string, readonly string[]> = {
   get_surface_state: [], codemode: ['code'], bash: ['command', 'timeout'], web_search: ['query', 'limit'],
-  speak: ['text'], present_scene: ['xml', 'ttlSeconds'],
+  speak: ['text'], render_a2ui: ['messages'],
   compact_context: ['instructions', 'keepRecentTokens'],
   spawn_subagent: ['task', 'model', 'contextBrief', 'notifyOnComplete'],
   update_state: ['action', 'section', 'op', 'match', 'content'],
@@ -226,7 +226,7 @@ export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: 
       generation?.end({}, true);
       compaction?.end({}, true);
       for (const { span } of tools.values()) span.end({ isError: true }, true);
-      const metadata = JSON.stringify({ characters: output.text.length, speech: !!output.speech, scene: !!output.scene });
+      const metadata = JSON.stringify({ characters: output.text.length, speech: !!output.speech, a2uiMessages: output.a2ui?.length ?? 0 });
       root.end({ 'langfuse.trace.output': metadata, 'langfuse.observation.output': metadata,
         ...(error && { 'error.type': error }) }, !!error);
     },

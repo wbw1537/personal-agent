@@ -193,7 +193,7 @@ function sseEvents(stream: string, name: string) {
     .map(frame => JSON.parse(frame.split('\ndata: ')[1]!));
 }
 
-test('Pi streams validated A2UI, repairs invalid batches, accepts console actions, and replays saved episodes', async t => {
+test('Pi streams validated A2UI, repairs invalid batches, accepts desktop turns and console actions, and replays saved episodes', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'homeview-a2ui-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const requests: ModelRequest[] = [];
@@ -244,7 +244,7 @@ test('Pi streams validated A2UI, repairs invalid batches, accepts console action
 
   const bootstrap = await get(base, '/v1/console/bootstrap');
   assert.deepEqual(bootstrap.a2ui, { version, catalogId });
-  const sse = await post({ text: 'Show a worker status dashboard' }, bearer, 'text/event-stream');
+  const sse = await post({ text: 'Show a worker status dashboard', originSurfaceId: 'desk-main' }, bearer, 'text/event-stream');
   assert.equal(sse.status, 200);
   const stream = await sse.text();
   assert.deepEqual(sseEvents(stream, 'a2ui'), [{ messages: [normalized] }, { messages: [ready] }]);
@@ -258,12 +258,16 @@ test('Pi streams validated A2UI, repairs invalid batches, accepts console action
   assert.equal(content(requests[1]?.messages.at(-1)), unknownComponentError);
   const renderDeclaration = requests[0]?.tools.find(tool => tool.function.name === 'render_a2ui');
   assert(renderDeclaration);
+  assert.match(renderDeclaration.function.description, /Omit catalogId to use the default https:\/\/a2ui.org/);
+  assert.match(renderDeclaration.function.description, /"body" or "caption"/);
+  assert.match(renderDeclaration.function.description, /desk-main or dev-preview/);
+  assert(!requests[0]?.tools.some(tool => tool.function.name === 'present_scene'));
   for (const request of requests) assert.deepEqual(request.tools.find(tool => tool.function.name === 'render_a2ui'), renderDeclaration);
 
   const auth = await fetch(base + '/v1/console/auth', { method: 'POST', headers: { ...bearer, Origin: origin } });
   assert.equal(auth.status, 200);
   const cookie = { Cookie: auth.headers.get('set-cookie')!.split(';')[0]!, Origin: origin };
-  const fromCookie = await post({ a2uiAction: { version, action: { ...action, userMessage: 'Refresh status from button' } } }, cookie);
+  const fromCookie = await post({ originSurfaceId: undefined, a2uiAction: { version, action: { ...action, userMessage: 'Refresh status from button' } } }, cookie);
   assert.equal(fromCookie.status, 200);
   assert.deepEqual(await fromCookie.json(), { version: 1, text: '', a2ui: [refreshed] });
   const fromBearer = await post({ text: 'Explicit text', a2uiAction }, bearer, 'text/event-stream');
@@ -291,6 +295,7 @@ test('Pi streams validated A2UI, repairs invalid batches, accepts console action
   await run.runSubagent!({ principalId: principal, source: 'trigger:ha:fixture', task: 'Background trigger', isTrigger: true,
     notifyOnComplete: false }, signal);
   await run({ ...turnInput.parse({ ...turn, text: 'Direct trigger' }), principalId: principal,
+    a2uiAction: turnInput.parse({ ...turn, a2uiAction }).a2uiAction,
     trigger: { source: 'ha', kind: 'fixture', quietHours: false } }, signal);
   assert.equal(requests.length - backgroundStarted, 3);
   for (const request of requests.slice(backgroundStarted)) {

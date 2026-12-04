@@ -1,18 +1,5 @@
-import type { CreateSurfaceMessage, DeleteSurfaceMessage, UpdateComponentsMessage, UpdateDataModelMessage } from '@a2ui/web_core/v1_0';
-
-export type A2uiAgentMessage = CreateSurfaceMessage | UpdateComponentsMessage | UpdateDataModelMessage | DeleteSurfaceMessage;
-
-export type A2uiActionMessage = {
-  version: '1.0';
-  action: {
-    name: string;
-    surfaceId: string;
-    sourceComponentId: string;
-    timestamp: string;
-    context: Record<string, unknown>;
-    userMessage?: string;
-  };
-};
+import type { A2uiAgentMessage } from '../../packages/a2ui-kit/src/index.ts';
+export type { A2uiAgentMessage, A2uiActionMessage } from '../../packages/a2ui-kit/src/index.ts';
 
 export type ToolCall = {
   id: string;

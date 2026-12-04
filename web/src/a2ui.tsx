@@ -1,11 +1,19 @@
-import { A2uiSurface, MarkdownComponentContext, type MarkdownComponentProps } from '@a2ui/react';
-import { injectBasicCatalogStyles } from '@a2ui/web_core/catalogs/basic/v1';
 import { Component, memo, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { A2uiStore, type A2uiSurfaceModel, type A2uiSurfaces } from './a2ui-store.ts';
+import {
+  A2uiStore, registerA2uiSurfaceElement, type A2uiSurfaceModel, type A2uiSurfaces, type HvA2uiSurfaceElement,
+} from '../../packages/a2ui-kit/src/index.ts';
+import '../../packages/a2ui-kit/src/styles.css';
+import type { DetailedHTMLProps, HTMLAttributes } from 'react';
 import type { A2uiActionMessage, Message } from './api.ts';
-import { renderMarkdown } from './markdown.ts';
+declare module 'react' {
+  namespace JSX {
+    interface IntrinsicElements {
+      'hv-a2ui-surface': DetailedHTMLProps<HTMLAttributes<HvA2uiSurfaceElement>, HvA2uiSurfaceElement>;
+    }
+  }
+}
 
-if (typeof document !== 'undefined') injectBasicCatalogStyles();
+registerA2uiSurfaceElement();
 
 export function useA2uiSurfaces(messages: readonly Message[], onAction: (action: A2uiActionMessage) => void) {
   const store = useRef<A2uiStore>(null);
@@ -26,10 +34,6 @@ export function useA2uiSurfaces(messages: readonly Message[], onAction: (action:
   return surfaces;
 }
 
-function A2uiMarkdown({ markdown }: MarkdownComponentProps) {
-  return <>{renderMarkdown(markdown)}</>;
-}
-
 type BoundaryProps = { surface: A2uiSurfaceModel; children: ReactNode };
 
 class SurfaceBoundary extends Component<BoundaryProps, { failed: boolean }> {
@@ -46,12 +50,15 @@ class SurfaceBoundary extends Component<BoundaryProps, { failed: boolean }> {
   }
 }
 
+function SurfaceElement({ surface }: { surface: A2uiSurfaceModel }) {
+  const ref = useRef<HvA2uiSurfaceElement>(null);
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (element) element.surface = surface;
+  }, [surface]);
+  return <hv-a2ui-surface data-theme="console" ref={ref} />;
+}
+
 export const A2uiSurfaceView = memo(function A2uiSurfaceView({ surface }: { surface: A2uiSurfaceModel }) {
-  return <div className="a2ui-surface-host a2ui-light">
-    <SurfaceBoundary surface={surface}>
-      <MarkdownComponentContext.Provider value={A2uiMarkdown}>
-        <A2uiSurface surface={surface} />
-      </MarkdownComponentContext.Provider>
-    </SurfaceBoundary>
-  </div>;
+  return <SurfaceBoundary surface={surface}><SurfaceElement surface={surface} /></SurfaceBoundary>;
 });

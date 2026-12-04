@@ -96,8 +96,8 @@ async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: 
     if (output.superseded) speechStop.abort();
     if (speech) await speech.finish(15_000, speechOverride ?? output.speech);
     if (signal.aborted) throw abortError(signal);
-    const { version, text, speech: spoken, scene, a2ui, superseded: wasSuperseded, usage } = output;
-    send('done', { version, turnId: ensureMeta(), text, speech: spoken, scene, ...(a2ui?.length && { a2ui }),
+    const { version, text, speech: spoken, a2ui, superseded: wasSuperseded, usage } = output;
+    send('done', { version, turnId: ensureMeta(), text, speech: spoken, ...(a2ui?.length && { a2ui }),
       superseded: wasSuperseded, usage });
   } catch (error) {
     speechStop.abort();

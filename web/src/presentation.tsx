@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
-import type { A2uiSurfaceModel } from './a2ui-store.ts';
+import type { A2uiSurfaceModel } from '../../packages/a2ui-kit/src/index.ts';
 import { A2uiSurfaceView } from './a2ui.tsx';
 import type { Episode, Message, Proactive, ToolCall } from './api.ts';
 import { renderMarkdown } from './markdown.ts';

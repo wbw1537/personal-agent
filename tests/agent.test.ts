@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
+import { A2UI_BASIC_CATALOG_ID, type A2uiAgentMessage } from '../src/a2ui.js';
 import { turnInput } from '../src/contract.js';
 import { audioFromEnv } from '../src/audio.js';
 import { agentServer } from '../src/http.js';
@@ -24,10 +25,14 @@ import type { Runner } from '../src/contract.js';
 
 const staticTools = ['attention_policy_get', 'attention_policy_set', 'compact_context', 'get_surface_state',
   'history_search', 'notify_user',
-  'present_scene', 'render_a2ui', 'schedule_delete', 'schedule_list', 'schedule_upsert', 'spawn_subagent', 'speak',
+  'render_a2ui', 'schedule_delete', 'schedule_list', 'schedule_upsert', 'spawn_subagent', 'speak',
   'trigger_history_list', 'trigger_rule_delete', 'trigger_rule_list', 'trigger_rule_upsert', 'update_state'];
 const token = 'fixture-internal-token-test-only';
-const turn = { version: 1, sessionId: 'desk-main', text: '客厅空气怎么样？', request: 'preview', state: {} } as const;
+const turn = { version: 1, sessionId: 'desk-main', originSurfaceId: 'desk-main', text: '客厅空气怎么样？', request: 'preview', state: {} } as const;
+function visual(surfaceId: string): A2uiAgentMessage[] {
+  return [{ version: '1.0', createSurface: { surfaceId, catalogId: A2UI_BASIC_CATALOG_ID,
+    components: [{ id: 'root', component: 'Text', text: 'Fixture view' }] } }];
+}
 async function listen(server: ReturnType<typeof createServer>, port = 0) {
   server.listen(port, '127.0.0.1');
   await once(server, 'listening');
@@ -35,7 +40,7 @@ async function listen(server: ReturnType<typeof createServer>, port = 0) {
   assert(address && typeof address !== 'string');
   return address.port;
 }
-test('validates bearer and input, then returns the fixture XML', async t => {
+test('validates bearer and input, then returns the fixture A2UI', async t => {
   const server = agentServer(fixtureRunner, token);
   const port = await listen(server);
   t.after(() => server.close());
@@ -52,7 +57,10 @@ test('validates bearer and input, then returns the fixture XML', async t => {
   assert.equal((await post({ ...turn, text: '' }, token)).status, 400);
   const response = await post(turn, token);
   assert.equal(response.status, 200);
-  assert.match((await response.json()).scene.xml, /mode="pinned"/);
+  const output = await response.json();
+  assert.equal(output.a2ui[0].createSurface.surfaceId, 'agent_air');
+  assert.equal(output.a2ui[0].createSurface.dataModel.reading, 'CO₂ · 620 ppm');
+  assert.equal('scene' in output, false);
   assert.equal((await fetch('http://127.0.0.1:' + port + '/v1/audio/speech', {
     method: 'POST', headers: { Authorization: 'Bearer ' + token },
   })).status, 503);
@@ -156,7 +164,7 @@ test('native MCP discovers HA, Windmill and Codex, executes allowed tools, and k
       { name: 'mcp__ha__GetLiveContext', args: { area: 'fixture-kitchen' } },
       { name: 'mcp__windmill__probe_http_target', args: { target: 'fixture-navidrome' } },
       { name: 'mcp__codex__submit_task', args: { mandate: 'fixture-private-mandate' } },
-      { name: 'present_scene', args: { xml: '<Scene id="model_card" mode="temporary"/>' } },
+      { name: 'render_a2ui', args: { messages: visual('model_card') } },
     ]);
   });
   t.after(() => model.close());
@@ -165,7 +173,7 @@ test('native MCP discovers HA, Windmill and Codex, executes allowed tools, and k
   t.after(() => run.close?.());
   const result = await run({ ...turn, request: 'temporary' }, AbortSignal.timeout(10_000));
   assert.equal(result.text, 'Fixture answer');
-  assert.match(result.scene?.xml ?? '', /model_card/);
+  assert.deepEqual(result.a2ui, visual('model_card'));
   assert.deepEqual(invoked.sort(), ['codex:fixture-private-mandate', 'ha:fixture-kitchen', 'windmill:fixture-navidrome']);
   await run({ ...turn, request: 'chat', text: 'try host tools' }, AbortSignal.timeout(5000));
   assert.equal(requests.length, 4);
@@ -525,7 +533,7 @@ test('the model sees a byte-stable prefix and runtime guards honor each delivery
     requests.push(request);
     if (request.messages.at(-1)?.role !== 'user') return streamReply(res, '收到。');
     streamReply(res, undefined, [
-      { name: 'present_scene', args: { xml: '<Scene id="guard_test"/>' } },
+      { name: 'render_a2ui', args: { messages: visual(latestUser(request).includes('request: preview') ? 'guard_preview' : 'guard_test') } },
       { name: 'speak', args: { text: '说话测试' } },
       { name: 'get_surface_state', args: {} },
     ]);
@@ -537,27 +545,27 @@ test('the model sees a byte-stable prefix and runtime guards honor each delivery
   const ask = (options: object) => run(turnInput.parse({ ...turn, ...options, state: {
     'air.co2': { source: 'mock', observedAt: 1, value: 842 },
   } }), AbortSignal.timeout(5000));
-  assert.deepEqual(await ask({ request: 'chat', inputMode: 'text', replyModes: ['text'], originSurfaceId: 'first-screen' }),
+  assert.deepEqual(await ask({ request: 'chat', inputMode: 'text', replyModes: ['text'], originSurfaceId: undefined }),
     { version: 1, text: '收到。' });
   const temporary = await ask({ request: 'temporary', inputMode: 'speech', replyModes: ['text', 'speech'],
     originSurfaceId: 'second-screen', timezone: 'America/New_York' });
   assert.equal(temporary.speech, '说话测试');
-  assert.match(temporary.scene?.xml ?? '', /guard_test/);
+  assert.deepEqual(temporary.a2ui, visual('guard_test'));
   const preview = await ask({ request: 'preview', replyModes: ['text'], originSurfaceId: 'third-screen', timezone: 'Bogus/Zone' });
   assert.equal(preview.speech, undefined);
-  assert.ok(preview.scene);
+  assert.deepEqual(preview.a2ui, visual('guard_preview'));
   assert.equal(requests.length, 6);
   const prefix = (request: ModelRequest) => JSON.stringify({
     system: request.messages.filter(message => message.role === 'system'), tools: request.tools,
   });
   for (const request of requests) assert.equal(prefix(request), prefix(requests[0]!));
   assert.deepEqual(requests[0]?.tools.map(tool => tool.function.name).sort(), staticTools);
-  assert.match(latestUser(requests[0]!), /<turn_meta>\ntime: .*\+08:00 .*\ntimezone: Asia\/Shanghai\nprincipal: wbw1537\nsource: homeview:first-screen\nkind: user_turn\ninput_mode: text\nreply_modes: text\nscene_mode: none\n<\/turn_meta>/);
-  assert.match(latestUser(requests[2]!), /timezone: America\/New_York[\s\S]*homeview:second-screen\nkind: user_turn\ninput_mode: speech\nreply_modes: text,speech,scene\nscene_mode: temporary/);
-  assert.match(latestUser(requests[4]!), /timezone: Asia\/Shanghai[\s\S]*homeview:third-screen[\s\S]*scene_mode: pinned/);
+  assert.match(latestUser(requests[0]!), /<turn_meta>\ntime: .*\+08:00 .*\ntimezone: Asia\/Shanghai\nprincipal: wbw1537\nsource: homeview:desk-main\nkind: user_turn\ninput_mode: text\nreply_modes: text\nrequest: chat\n<\/turn_meta>/);
+  assert.match(latestUser(requests[2]!), /timezone: America\/New_York[\s\S]*homeview:second-screen\nkind: user_turn\ninput_mode: speech\nreply_modes: text,speech\nrequest: temporary\norigin_surface_id: second-screen/);
+  assert.match(latestUser(requests[4]!), /timezone: Asia\/Shanghai[\s\S]*homeview:third-screen[\s\S]*request: preview\norigin_surface_id: third-screen/);
   const toolResults = (index: number) => requests[index]!.messages.filter(message => message.role === 'tool');
   assert.deepEqual(toolResults(1).map(message => plainText(message.content)), [
-    'Scene delivery is unavailable in chat.', 'Speech is unavailable for this turn.', '{}',
+    'A2UI delivery requires an interactive visual surface or action.', 'Speech is unavailable for this turn.', '{}',
   ]);
   assert(toolResults(3).some(message => /842/.test(plainText(message.content))));
 });
@@ -611,7 +619,7 @@ test('legacy session IDs mapped to one principal queue through HTTP and receive 
   assert.deepEqual(order, ['first', 'second']);
 });
 
-test('Pi steering resolves both HTTP callers and switches source, speech, and scene at delivery', async t => {
+test('Pi steering resolves both HTTP callers and switches source, speech, and A2UI at delivery', async t => {
   const firstStarted = latch();
   const steered = latch();
   const release = latch();
@@ -630,7 +638,7 @@ test('Pi steering resolves both HTTP callers and switches source, speech, and sc
     if (provider.messages.at(-1)?.role === 'user') {
       return streamReply(res, undefined, [
         { name: 'speak', args: { text: 'new speech' } },
-        { name: 'present_scene', args: { xml: '<Scene id="new"/>' } },
+        { name: 'render_a2ui', args: { messages: visual('new') } },
       ]);
     }
     streamReply(res, 'new reply');
@@ -658,7 +666,7 @@ test('Pi steering resolves both HTTP callers and switches source, speech, and sc
   assert.equal(newResponse.status, 200);
   assert.deepEqual(await oldResponse.json(), { version: 1, text: 'Turn superseded by a newer request.' });
   assert.deepEqual(await newResponse.json(), { version: 1, text: 'new reply', speech: 'new speech',
-    scene: { xml: '<Scene id="new"/>' } });
+    a2ui: visual('new') });
   assert.equal(requests.length, 3);
   assert.match(requests[0]!, /source: homeview:old-screen/);
   assert.match(requests[1]!, /source: homeview:new-screen/);

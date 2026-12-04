@@ -15,3 +15,8 @@
 !web/src/**
 web/node_modules/
 web/dist/
+!packages/
+!packages/a2ui-kit/
+!packages/a2ui-kit/package.json
+!packages/a2ui-kit/src/
+!packages/a2ui-kit/src/**
