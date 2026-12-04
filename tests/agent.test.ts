@@ -992,19 +992,27 @@ test('a failed steered delivery preserves the earlier answer and releases the ma
 
 test('foreground and background turns exceed the former maximum and foreground progress precedes execution', async t => {
   const events: TurnStreamEvent[] = [];
-  let expectedPreamble = true;
   let completed = 0;
+  let backgroundResults = 0;
   const ha = await mcpFixture(t, 'ha', server => {
     server.registerTool('GetLiveContext', {}, () => {
-      if (expectedPreamble) assert(events.some(event => event.type === 'tool_preamble'));
+      assert(events.some(event => event.type === 'tool_preamble'));
       completed++;
       return mcpText('fixture tool result');
     });
   });
   const model = createServer(async (req, res) => {
     const request = await readJson(req) as ModelRequest;
-    if (request.messages.at(-1)?.role === 'tool') return streamReply(res, 'Finished checking.');
-    streamReply(res, undefined, Array.from({ length: 70 }, () => ({ name: 'mcp__ha__GetLiveContext', args: {} })));
+    const background = latestUser(request).includes('Check again');
+    if (request.messages.at(-1)?.role === 'tool') {
+      if (background) {
+        const results = request.messages.filter(message => message.role === 'tool');
+        backgroundResults = results.filter(message => plainText(message.content).trim() === '{}').length;
+      }
+      return streamReply(res, 'Finished checking.');
+    }
+    const name = background ? 'get_surface_state' : 'mcp__ha__GetLiveContext';
+    streamReply(res, undefined, Array.from({ length: 70 }, () => ({ name, args: {} })));
   });
   t.after(() => model.close());
   const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env });
@@ -1015,12 +1023,11 @@ test('foreground and background turns exceed the former maximum and foreground p
   assert.deepEqual(events.filter(event => event.type === 'tool_preamble'), [
     { type: 'tool_preamble', text: '我先查一下相关服务。' },
   ]);
-  expectedPreamble = false;
   const background = await run.runSubagent!({
     principalId: 'background', task: 'Check again', source: 'fixture', notifyOnComplete: false,
   }, AbortSignal.timeout(25_000));
   assert.equal(background.summary, 'Finished checking.');
-  assert.equal(completed, 140);
+  assert.equal(backgroundResults, 70);
 });
 
 test('telemetry keeps at most 128 spans queued or in flight and rate-limits failed exports', { timeout: 10_000 }, async t => {
