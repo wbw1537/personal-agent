@@ -1,5 +1,9 @@
 # Personal Agent
 
+For the current system design, component ownership and development entry points,
+start with the [Personal Agent architecture](https://github.com/wbw1537/personal-agent/blob/codex/homeview-agent/ARCHITECTURE.md). The guides on
+this branch describe the public release snapshot.
+
 An independent, Pi SDK-backed personal interaction service. It accepts a
 versioned chat or HomeView turn and returns text, optional short speech and
 optional Live XML. HomeView owns device state, XML validation, display and
@@ -196,7 +200,7 @@ token usage, timing and redacted tool arguments asynchronously.
 ## Package the Debian service
 
 The [Dockerfile](Dockerfile) builds the real Pi entrypoint. The
-[Debian Compose template](deploy/agent-host.compose.yml) publishes
+[Debian Compose template](deploy/debian-notification.compose.yml) publishes
 only host loopback `127.0.0.1:4180`. Use the exact tested image and provision
 the two bind directories before applying the template. The process runs as
 UID/GID 10001. Its session parent must be writable only by that identity.

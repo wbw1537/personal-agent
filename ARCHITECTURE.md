@@ -1,5 +1,8 @@
 # Personal Agent architecture
 
+This page records the public release design. Use the [current system
+architecture](https://github.com/wbw1537/personal-agent/blob/codex/homeview-agent/ARCHITECTURE.md) for cross-repository development and protocol ownership.
+
 The Personal Agent is the long-running user interaction service on
 `agent-host`. HomeView is its first client. Later channel adapters
 can take over the conversations currently served by AstrBot. The Voice
