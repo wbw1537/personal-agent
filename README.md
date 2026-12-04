@@ -1,9 +1,8 @@
 # Personal Agent
 
-An independent, Pi SDK-backed personal interaction service. It accepts a
-versioned chat or HomeView turn and returns text, optional short speech and
-optional Live XML. HomeView owns device state, XML validation, display and
-Scene persistence. See [architecture and acceptance](ARCHITECTURE.md).
+A Pi SDK-backed personal interaction service for HomeView, the bundled
+Web Console, and channel adapters. Start with the [system architecture and
+contract map](ARCHITECTURE.md) for dependencies and cross-repository changes.
 
 ## Run
 
@@ -15,6 +14,22 @@ npm run build
 npm test
 ```
 
+Build the React Web Console separately before opening `http://127.0.0.1:4180/`.
+
+```sh
+npm --prefix web ci
+npm run check:web
+npm --prefix web test
+npm run build:web
+```
+
+The Console build writes `dist/web`. Set
+`HOMEVIEW_ALLOWED_ORIGINS=http://127.0.0.1:4180` for local same-origin Console
+requests. Use the service token to unlock the Console in the default `token`
+mode. A trusted private deployment can opt into
+`HOMEVIEW_CONSOLE_AUTH_MODE=trusted-lan` with an explicit allowed origin. That
+mode uses the configured default principal.
+
 Export a dedicated `HOMEVIEW_AGENT_TOKEN` of at least 24 printable characters
 and pass the same secret to the Surface Runtime. The Agent serves
 `127.0.0.1:4180` by default; `HOMEVIEW_AGENT_PORT` overrides the port. Run
@@ -25,21 +40,20 @@ and pass the same secret to the Surface Runtime. The Agent serves
   `HOMEVIEW_PI_API_KEY`. These use Pi's bundled model catalog. To test an
   OpenAI-compatible provider, set `HOMEVIEW_PI_PROVIDER=homeview-compatible`
   and `HOMEVIEW_PI_BASE_URL` to its HTTPS API base or a loopback HTTP base.
-- For the Debian pilot, Pi 1.6.0 includes `deepseek` / `deepseek-flash` in
-  its catalog. `HOMEVIEW_PI_SESSION_DIR` enables restart-safe Pi transcripts
-  in a private, absolute directory owned by the service.
-- For multi-model routing on the single foreground timeline, configure
+- `HOMEVIEW_PI_SESSION_DIR` enables restart-safe Pi transcripts in a private,
+  absolute directory owned by the service. Pi 1.6.0 includes
+  `deepseek` / `deepseek-flash` in its catalog.
+- For per-turn model routing, configure
   `HOMEVIEW_PI_MODELS` (JSON) or `HOMEVIEW_PI_MODELS_FILE` (JSON file path)
   with optional top-level `contextWindow` (or `HOMEVIEW_PI_CONTEXT_WINDOW` to
-  cap every model's compaction window, e.g. `272000`), named aliases
-  (`provider`, `model`, optional `thinkingLevel`, `maxTokens`, `contextWindow`,
-  `baseUrl`, `apiKeyEnv`, `apiKeyFile`, `fallback`) plus optional
-  `HOMEVIEW_PI_ROUTES` (`voice`, `text`, `trigger`, `subagent`).
+  cap every model's compaction window), a physical `catalog`, named settings
+  under `models`, and optional `routes` (`voice`, `text`, `trigger`, `subagent`).
+  `HOMEVIEW_PI_ROUTES` can override the route map. A turn can select a named
+  preset or a physical model with a `thinkingLevel`.
   The Agent registers a Pi SDK virtual router (`homeview-router/auto`) that
-  routes voice turns to `voice`, text-only turns to `text`, explicit per-turn
-  `model` overrides to the named alias, keeps tool continuations sticky,
-  walks `fallback` chains automatically on `retry`, and runs both automatic
-  and manual compaction on whichever model is currently working in that session.
+  routes voice turns to `voice` and text-only turns to `text`, keeps tool
+  continuations on the selected model, and follows configured `fallback`
+  chains on retries. Compaction defaults to the active model.
 - Manual context compaction is available both via `POST /v1/compact` (Bearer
   authenticated with `HOMEVIEW_AGENT_TOKEN`, serialized per principal through
   the mailbox, accepting optional `principalId`, `sessionId`, `instructions`,
@@ -61,25 +75,26 @@ permit speech. Pi allows up to 12 tool calls per turn, including nested
 codemode calls. Project extensions, skills and local Pi shell and filesystem
 tools are disabled.
 
-## Phase 2 tools
+## Tools and MCP
 
 | Capability | URL variable | Token variable | Mounted credential |
 | --- | --- | --- | --- |
 | Home Assistant Assist | `HOMEVIEW_MCP_HA_URL` | `HOMEVIEW_MCP_HA_TOKEN` | `homeview-mcp-ha-token` |
 | Windmill | `HOMEVIEW_MCP_WINDMILL_URL` | `HOMEVIEW_MCP_WINDMILL_TOKEN` | `homeview-mcp-windmill-token` |
-| Codex orchestration | `HOMEVIEW_MCP_CODEX_URL` | `HOMEVIEW_MCP_CODEX_TOKEN` | `homeview-mcp-codex-token` |
+| Worker orchestration | `HOMEVIEW_MCP_CODEX_URL` | `HOMEVIEW_MCP_CODEX_TOKEN` | `homeview-mcp-codex-token` |
+| Colab | `HOMEVIEW_MCP_COLAB_URL` | `HOMEVIEW_MCP_COLAB_TOKEN` | `homeview-mcp-colab-token` |
+| Knowledge | `HOMEVIEW_MCP_KNOWLEDGE_URL` | `HOMEVIEW_MCP_KNOWLEDGE_TOKEN` | `homeview-mcp-knowledge-token` |
+| Email | `HOMEVIEW_MCP_EMAIL_URL` | `HOMEVIEW_MCP_EMAIL_TOKEN` | `homeview-mcp-email-token` |
 | Sandbox Bash | `HOMEVIEW_SANDBOX_URL` | `HOMEVIEW_SANDBOX_TOKEN` | `homeview-sandbox-token` |
 | Web search | `HOMEVIEW_WEB_SEARCH_URL` | `HOMEVIEW_WEB_SEARCH_API_KEY` (optional) | `homeview-web-search-api-key` |
 
-Native Pi MCP discovers all tools exposed by the configured HA, Windmill
-and Codex endpoints. Their tokens control access. By default
-`HOMEVIEW_MCP_EXPOSURE=direct` exposes discovered tools as
-`mcp__<server>__<tool>`. The Agent freezes direct tool declarations for all
-principals after the first discovery window, up to four seconds. Healthy tools
-and chat remain usable during an outage. Restart the Agent to refresh the
-catalog. Known tools use the current session's connection when available.
-With `HOMEVIEW_MCP_EXPOSURE=codemode`,
-the fixed `codemode` declaration can discover MCP tools from scripts.
+Native Pi MCP discovers tools exposed by the configured endpoints. The
+endpoint tokens control access. Default `HOMEVIEW_MCP_EXPOSURE=hybrid` exposes
+Home Assistant directly and the other MCP entries via `codemode`. Use
+`direct` for `mcp__<server>__<tool>` declarations or `codemode` for a fixed
+declaration that discovers tools during script execution. Direct declarations
+freeze after discovery. Restart the Agent to refresh them. Known tools use
+the current session's connection when available.
 
 Sandbox Bash runs in `/workspace` through a private HTTP or HTTPS endpoint.
 With no Sandbox URL the `bash` tool is absent. For web search, setting
@@ -94,10 +109,11 @@ Each principal has one active Pi run. Other requests for that principal queue
 by priority and arrival order and receive their own outputs. Waiting foreground
 turns take precedence over scheduled and webhook turns. The service runs up to four
 principals concurrently and admits up to eight queued requests per principal
-and 32 waiting principals. The deadline includes queue time and is 23 seconds
-for JSON turns and 90 seconds for SSE turns. Disconnecting removes a queued
-request. A full mailbox returns HTTP 429 for JSON and a `capacity` error event
-for SSE.
+and 32 waiting principals. The deadline includes queue time. Source defaults
+are 120 seconds for JSON and 90 seconds for SSE. Override them with
+`HOMEVIEW_JSON_TURN_TIMEOUT_MS` and `HOMEVIEW_SSE_TURN_TIMEOUT_MS`.
+Disconnecting removes a queued request. A full mailbox returns HTTP 429 for
+JSON and a `capacity` error event for SSE.
 
 With `interrupt: true`, an active Pi run can accept one steering request.
 When Pi delivers the steering message, later tool calls use that request's
@@ -170,7 +186,7 @@ The tests run the real Pi SDK against local model, Streamable HTTP MCP,
 sandbox and search fixtures. Proxy tests use deterministic DNS and local HTTP
 and TLS fixtures.
 
-## Phase 4 automation
+## Automation and notifications
 
 - **L1 trigger ingress.** Set `HOMEVIEW_TRIGGER_TOKEN` or mount
   `homeview-trigger-token` in the Agent credential directory. With that
@@ -267,12 +283,12 @@ The credential directory is read-only in the container. Mount only the
 service's own credential files and grant the process read access to them.
 
 With `CREDENTIALS_DIRECTORY`, the process reads `homeview-agent-token`,
-`homeview-pi-api-key` and the mounted Phase 2 credentials above.
-Environment-based credentials still work for local testing. The base Compose
-template leaves Phase 2 tools disabled by default. The
-[private Nginx route](deploy/debian-private-nginx.conf) serves the NodeDeck
-text pilot. Deployments, credential provisioning and runtime routes
-follow Homelab change control.
+`homeview-pi-api-key` and the mounted tool credentials above.
+Environment-based credentials work for local testing. The base template is
+combined with the deployment overlays and the site release selector. The
+[private Nginx pilot template](deploy/debian-private-nginx.conf) documents the
+early text-only cutover. The [homelab ingress source](https://github.com/wbw1537/My_Server/blob/main/services/homeview-agent/nginx/homeview-agent-private.conf)
+provides the current Console, SSE, audio and trigger routes.
 
 Apply the Phase 2 overlay with the base template to add the sandbox and
 egress proxy. Set `HOMEVIEW_SANDBOX_IMAGE` and `HOMEVIEW_EGRESS_PROXY_IMAGE`
@@ -286,44 +302,8 @@ When Codex orchestration is deployed, add the Codex overlay to join its
 existing internal network and set the MCP URL. `HOMEVIEW_CODEX_NETWORK`
 defaults to `homeview-codex-backend`. [Codex overlay](deploy/debian-codex.compose.yml)
 
-The Fedora pilot passed three Agent tests, including a Pi transcript reopen
-and independent sessions against local model fixtures. The runtime image
-booted its Pi entrypoint under UID 10001 with a read-only root filesystem.
-The health check returned 200 and a turn without the service token returned
-401. A mocked request verified the native DeepSeek model ID, non-thinking
-mode and a 3,000-token output cap.
-
-On 2026-11-22, three synthetic turns sent through the Pi SDK to the public
-DeepSeek Flash endpoint passed. A Chinese chat turn and `speak` tool took
-1.77 s, a same-session follow-up took 0.45 s, and a generated temporary Live
-XML card took 1.34 s including response retrieval and validation. All five
-model HTTP requests returned 200. The checks used invented text and no
-live tool data.
-
-CR-20261122-006 deployed the real Pi pilot on `debian-notification` at
-`127.0.0.1:4180`, on source `d93ca67f4a345fc2ab18de1d7a08e4e2230f0bc7`
-and OCI image `sha256:c5d18cb328894f627c31276587a74af7e025b269e9abc7a718738bd802df8c14`.
-The service passed readiness, 401 without a bearer, real DeepSeek chat
-and `speak` in 1.882 s, then recalled its synthetic session after a
-container restart in 0.808 s. An independent session passed in 0.597 s.
-Both private JSONL files had mode 0600. The Compose project and state live
-under `/opt/homelab/compose/homeview-agent` and `/opt/homelab/data/homeview-agent`.
-CR-20261122-008 and A1 connected NodeDeck to this image using dedicated TLS
-trust and the service bearer. The deployed Surface sends text turns with
-empty provider snapshots. Chromium verified a Chinese reply and a targeted
-Live XML card resolved on the initiating Surface.
-
-CR-20261122-009 enabled the dedicated Windmill MCP credential for
-`probe_http_target(target="navidrome")`. A live Pi turn used the tool and
-received HTTP 200 in 6 ms. NodeDeck continues resolving its own bindings.
-
-CR-20261122-010 activated both loopback audio endpoints on source
-`c00faa83c207aeff35f216e2794a5599f9b8ee02`. The
-[Debian voice overlay](deploy/debian-voice.compose.yml) joins the independent
-Voice Gateway's internal network while retaining the default network for
-the model and MCP. Production smoke checks returned a Mandarin transcript
-and 24 kHz WAV, and real text still worked with the Gateway stopped.
-The existing NodeDeck ingress serves text turns.
+For the installed topology, active Compose overlay order, release identities
+and rollback instructions, use the [homelab operations index](https://github.com/wbw1537/My_Server/blob/main/OPERATIONS.md#debian-personal-agent). Individual rollout and acceptance records are linked there.
 
 ## Package the device demo
 
