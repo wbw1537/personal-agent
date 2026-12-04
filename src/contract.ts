@@ -125,6 +125,7 @@ export type TurnStreamEvent =
   | { type: 'meta'; turnId: string; principalId: string; sessionId: string; replyModes: string[] }
   | { type: 'status'; phase: 'queued' | 'thinking' | 'tool_start' | 'tool_end'; tool?: string; isError?: boolean;
     summary?: string; durationMs?: number }
+  | { type: 'tool_preamble'; text: string }
   | { type: 'text_delta'; delta: string }
   | { type: 'a2ui'; messages: A2uiAgentMessage[] }
   | { type: 'speech_override'; text: string }

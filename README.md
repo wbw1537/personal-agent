@@ -145,6 +145,11 @@ Send `Accept: text/event-stream` to stream a turn. After request validation,
 the Agent opens the stream with HTTP 200. Each event has a named `event` field
 and a JSON `data` field. `meta` carries the turn ID, principal, session and
 resolved reply modes. `status` reports queueing, thinking and tool activity.
+`tool_preamble` carries a short progress message before selected foreground
+tools run. Clients can display this separately from the answer. The text uses
+predefined descriptions and excludes tool arguments. Tool execution is bounded
+by the request deadline and cancellation. Foreground and background turns have
+no limit based on the number of tool calls.
 `text_delta`, `a2ui` and `speech_override` deliver model and tool output as
 it arrives. The stream ends with `done`, which includes the final turn output,
 `turnId` and model token usage when available, or an `error` with a category

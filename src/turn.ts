@@ -1,6 +1,6 @@
 import type { Turn } from './contract.js';
 
-export type TurnErrorCategory = 'tool_budget_exceeded' | 'model_error' | 'timeout' | 'aborted' | 'capacity' | 'empty_turn';
+export type TurnErrorCategory = 'model_error' | 'timeout' | 'aborted' | 'capacity' | 'empty_turn';
 
 export class AgentTurnError extends Error {
   constructor(readonly category: TurnErrorCategory) {

@@ -42,8 +42,6 @@ For trigger turns and background subagents, follow saved automation settings, tr
 When Knowledge tools (mcp__knowledge__*) are available, query your structured Knowledge Graph first for Homelab or domain topology, dependencies, tool routing, schedules, expiries, and retired systems before guessing or delegating to Codex. Remember the Knowledge Graph is compiled world-model intent, never live status — use Windmill or HA for live checks. You own Knowledge Graph maintenance: on homelab_cr triggers, Codex completion reports, or stable new real-world facts from the user, apply minimal validated updates via knowledge_mutate (or skip if no-op) and never record secrets.
 When Colab tools are available, use them for cloud CPU/GPU/TPU Python computation: check list_runtimes to reuse an existing runtime before create_runtime, isolate work with create_session and execute_code, and never delete runtimes or sessions you did not create.`;
 
-const defaultToolBudget = 12;
-const defaultSubagentToolBudget = 24;
 const defaultSubagentTimeoutMs = 180_000;
 const maxOutputTextChars = 64_000;
 const maxSubagentReportChars = 2000;
@@ -110,7 +108,7 @@ type Delivery = {
   signal: AbortSignal;
   envelope: string;
   output: Output;
-  calls: number;
+  lastPreamble?: { text: string; at: number };
   model: ResolvedModel;
   onEvent?: TurnEventListener;
   usage?: TurnUsage;
@@ -124,6 +122,17 @@ function emit(current: Delivery, event: TurnStreamEvent) {
   if (current.signal.aborted) return;
   try { current.onEvent?.(event); }
   catch { /* Keep stream listeners out of Pi's execution. */ }
+}
+
+function toolPreamble(tool: string) {
+  if (tool === 'web_search') return '我先查一下相关资料。';
+  if (tool === 'history_search') return '我先查一下之前的记录。';
+  if (tool === 'schedule_list' || tool === 'attention_policy_get') return '我先确认一下现有的推送安排。';
+  if (tool.startsWith('schedule_')) return '我来处理定时安排。';
+  if (tool.startsWith('trigger_')) return '我来处理触发规则。';
+  if (tool === 'spawn_subagent') return '我会把这部分交给后台处理。';
+  if (tool === 'bash' || tool === 'codemode') return '我先用工具核对一下。';
+  if (tool.startsWith('mcp__')) return '我先查一下相关服务。';
 }
 
 function emitMeta(current: Delivery, principal: string) {
@@ -226,10 +235,6 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
   const defaultPrincipal = env.HOMEVIEW_DEFAULT_PRINCIPAL?.trim();
   if (defaultPrincipal && !principalPattern.test(defaultPrincipal)) throw new Error('Invalid default Agent principal');
   const principalFor = (turn: Turn) => resolvePrincipalId(turn, defaultPrincipal);
-  const toolBudget = parsePositiveInt(env.HOMEVIEW_TOOL_BUDGET, 'HOMEVIEW_TOOL_BUDGET', defaultToolBudget, 1, 64);
-  const subagentToolBudget = parsePositiveInt(
-    env.HOMEVIEW_SUBAGENT_TOOL_BUDGET, 'HOMEVIEW_SUBAGENT_TOOL_BUDGET', defaultSubagentToolBudget, 1, 64,
-  );
   const subagentTimeoutMs = parsePositiveInt(
     env.HOMEVIEW_SUBAGENT_TIMEOUT_MS, 'HOMEVIEW_SUBAGENT_TIMEOUT_MS', defaultSubagentTimeoutMs, 10_000, 600_000,
   );
@@ -318,7 +323,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     }
     catch { /* Keep observation errors out of Pi. */ }
     return { turn, signal, envelope: formatTurnEnvelope(turn, principal, env.HOMEVIEW_TIMEZONE),
-      output: { version: 1, text: '' }, calls: 0, model: routed, telemetry, onEvent };
+      output: { version: 1, text: '' }, model: routed, telemetry, onEvent };
   }
 
   function spawnSubagentTool(onSpawn: (input: {
@@ -349,7 +354,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     let entry: SessionEntry | undefined;
     const permitted = () => {
       const current = entry?.active?.current;
-      return current && !current.signal.aborted && current.calls <= toolBudget ? current : undefined;
+      return current && !current.signal.aborted ? current : undefined;
     };
     const local = [
       defineTool({
@@ -456,8 +461,16 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
           ?? resolveSessionCompactionModel(entry!.session, entry?.active?.current.model);
         return compactPersonalTimeline(event, entry?.active?.current.turn.trigger ? undefined : store, target);
       });
-      pi.on('tool_call', () => {
-        if (!permitted()) return { block: true, reason: 'Tool unavailable for this turn', terminate: true };
+      pi.on('tool_call', event => {
+        const current = permitted();
+        if (!current) return { block: true, reason: 'Tool unavailable for this turn', terminate: true };
+        if (!current.onEvent || current.turn.trigger || event.parentToolCallId) return;
+        const text = toolPreamble(event.toolName);
+        const previous = current.lastPreamble;
+        const at = performance.now();
+        if (!text || (previous && (previous.text === text || at - previous.at < 5000))) return;
+        current.lastPreamble = { text, at };
+        emit(current, { type: 'tool_preamble', text });
       });
     }];
     if (mcpExtension) extensionFactories.push(mcpExtension(signal));
@@ -572,11 +585,10 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
       let outcomeRecorded = false;
       try {
         store = memory.store(principal);
-        let calls = 0;
         let finalText = '';
         let physicalModel: string | undefined = target.modelId;
         let assistantFailed = false;
-        const permitted = () => !signal.aborted && calls <= subagentToolBudget;
+        const permitted = () => !signal.aborted;
         const activeSignal = () => permitted() ? signal : undefined;
         const local = [
           defineTool({
@@ -642,9 +654,6 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
         let cycleStarted = 0;
         const unsubscribe = subagentSession.subscribe(event => {
           if (event.type === 'turn_start' && exporter) cycleStarted = performance.now();
-          if (event.type === 'tool_execution_start') {
-            if (++calls > subagentToolBudget) abort();
-          }
           if (event.type === 'message_end' && event.message.role === 'assistant') {
             const message = event.message;
             if (message.model) physicalModel = message.model;
@@ -678,7 +687,6 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
 
         let errorCategory: AgentTurnError['category'] | undefined;
         if (signal.aborted) errorCategory = abortError(signal).category;
-        else if (calls > subagentToolBudget) errorCategory = 'tool_budget_exceeded';
         else if (failure || assistantFailed) {
           errorCategory = failure instanceof AgentTurnError ? failure.category : 'model_error';
         }
@@ -730,7 +738,6 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     const output = deliveryOutput(current);
     let error: AgentTurnError | undefined;
     if (current.signal.aborted) error = abortError(current.signal);
-    else if (current.calls > toolBudget) error = new AgentTurnError('tool_budget_exceeded');
     else if (failure || current.assistantFailed) {
       error = failure instanceof AgentTurnError ? failure : new AgentTurnError('model_error');
     } else if (!hasDelivery(output)) {
@@ -816,7 +823,6 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
         toolStarts.set(event.toolCallId, performance.now());
         const summary = toolSummary(event.toolName, event.args);
         emit(current, { type: 'status', phase: 'tool_start', tool: event.toolName, ...(summary && { summary }) });
-        if (++current.calls > toolBudget) abort();
       }
       if (event.type === 'tool_execution_end') {
         if (episodes && !event.isError && episodeWriteTools.has(event.toolName)) {
@@ -875,8 +881,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
       indexRecords();
       const current = active.current;
       const deliveredInbox = episodes ? entry.bootstrapInboxIds : first.inboxEventIds;
-      if (deliveredInbox?.length && !failure && !current.assistantFailed && !current.signal.aborted
-        && current.calls <= toolBudget && hasDelivery(current.output)) {
+      if (deliveredInbox?.length && !failure && !current.assistantFailed && !current.signal.aborted && hasDelivery(current.output)) {
         try {
           store.markInboxConsumed(principal, deliveredInbox, session.sessionId);
           entry.bootstrapInboxIds = undefined;

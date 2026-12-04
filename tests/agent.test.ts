@@ -21,7 +21,7 @@ import { AgentTurnError } from '../src/turn.js';
 import { TelemetryExporter } from '../src/telemetry.js';
 import { loadMcpConfigFromEnv } from '../src/mcp.js';
 import { webSearchToolFromEnv } from '../src/web-search.js';
-import type { Runner } from '../src/contract.js';
+import type { Runner, TurnStreamEvent } from '../src/contract.js';
 
 const staticTools = ['attention_policy_get', 'attention_policy_set', 'compact_context', 'get_surface_state',
   'history_search', 'notify_user',
@@ -367,7 +367,7 @@ test('hybrid MCP freezes the first catalog and prefix while late tools remain ca
   }
 });
 
-test('codemode uses the same allowlist and counts nested MCP calls against the turn budget', async t => {
+test('codemode uses the same allowlist across nested MCP calls', async t => {
   let calls = 0;
   const ha = await mcpFixture(t, 'ha', server => {
     server.registerTool('GetLiveContext', {}, () => {
@@ -385,8 +385,8 @@ test('codemode uses the same allowlist and counts nested MCP calls against the t
       assert.doesNotMatch(output, /"name":"(?:read|write|edit|bash|find|grep|ls)"/);
       return streamReply(res, 'codemode fixture answer');
     }
-    const code = latestUser(request).includes('exhaust budget')
-      ? 'for (let i = 0; i < 20; i++) await tools.mcp__ha__GetLiveContext({});'
+    const code = latestUser(request).includes('many calls')
+      ? 'let result; for (let i = 0; i < 20; i++) result = await tools.mcp__ha__GetLiveContext({}); return result;'
       : 'return { catalog: await searchTools(""), result: await tools.mcp__ha__GetLiveContext({}) };';
     streamReply(res, undefined, [{ name: 'codemode', args: { code } }]);
   });
@@ -397,8 +397,8 @@ test('codemode uses the same allowlist and counts nested MCP calls against the t
   assert.equal((await ask('native codemode')).text, 'codemode fixture answer');
   assert.equal((await ask('use it again')).text, 'codemode fixture answer');
   assert.equal(calls, 2);
-  await assert.rejects(ask('exhaust budget'), { category: 'tool_budget_exceeded' });
-  assert.equal(calls, 13, 'one codemode call and eleven nested calls fit each turn budget');
+  assert.equal((await ask('many calls')).text, 'codemode fixture answer');
+  assert.equal(calls, 22);
   for (const request of requests) {
     assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), [...staticTools, 'codemode'].sort());
     assert.match(request.tools.find(tool => tool.function.name === 'codemode')!.function.description, /mcp__ha__GetLiveContext/);
@@ -718,7 +718,6 @@ test('turn errors map to safe status bodies and structured logs', async t => {
   t.after(() => server.close());
   for (const [input, category, status, label] of [
     [privateText, 'model_error', 502, 'Agent model unavailable'],
-    ['tool_budget_exceeded', 'tool_budget_exceeded', 502, 'Agent model unavailable'],
     ['empty_turn', 'empty_turn', 502, 'Agent model unavailable'],
     ['timeout', 'timeout', 504, 'Agent model unavailable'],
     ['capacity', 'capacity', 429, 'Agent busy'],
@@ -991,26 +990,37 @@ test('a failed steered delivery preserves the earlier answer and releases the ma
   assert.equal((await followup.json()).text, 'follow-up answer');
 });
 
-test('a tool budget failure is categorized and marks the root telemetry span as an error', async t => {
-  const log = t.mock.method(console, 'error', () => {});
-  const collector = await collectSpans(t);
+test('foreground and background turns exceed the former maximum and foreground progress precedes execution', async t => {
+  const events: TurnStreamEvent[] = [];
+  let expectedPreamble = true;
+  let completed = 0;
+  const ha = await mcpFixture(t, 'ha', server => {
+    server.registerTool('GetLiveContext', {}, () => {
+      if (expectedPreamble) assert(events.some(event => event.type === 'tool_preamble'));
+      completed++;
+      return mcpText('fixture tool result');
+    });
+  });
   const model = createServer(async (req, res) => {
-    await readJson(req);
-    streamReply(res, undefined, [{ name: 'get_surface_state', args: {} }]);
+    const request = await readJson(req) as ModelRequest;
+    if (request.messages.at(-1)?.role === 'tool') return streamReply(res, 'Finished checking.');
+    streamReply(res, undefined, Array.from({ length: 70 }, () => ({ name: 'mcp__ha__GetLiveContext', args: {} })));
   });
   t.after(() => model.close());
-  const run = await piRunner({ ...modelEnv(await listen(model)), ...collector.env });
-  const server = agentServer(run, token);
-  t.after(() => server.close());
-  const response = await postTurn(await listen(server), { request: 'chat' }, AbortSignal.timeout(5000));
-  assert.equal(response.status, 502);
-  assert.deepEqual(await response.json(), { error: 'Agent model unavailable' });
-  assert.equal(JSON.parse(String(log.mock.calls[0]?.arguments[0])).category, 'tool_budget_exceeded');
-  await collector.waitFor(() => collector.spans.some(span => span.name === 'turn'));
-  const root = collector.spans.find(span => span.name === 'turn')!;
-  assert.deepEqual(root.status, { code: 2 });
-  assert.equal(attrs(root)['langfuse.observation.level'], 'ERROR');
-  assert.equal(attrs(root)['error.type'], 'tool_budget_exceeded');
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env });
+  t.after(() => run.close?.());
+  const foreground = await run({ ...turn, principalId: 'foreground' }, AbortSignal.timeout(25_000), event => events.push(event));
+  assert.equal(foreground.text, 'Finished checking.');
+  assert.equal(completed, 70);
+  assert.deepEqual(events.filter(event => event.type === 'tool_preamble'), [
+    { type: 'tool_preamble', text: '我先查一下相关服务。' },
+  ]);
+  expectedPreamble = false;
+  const background = await run.runSubagent!({
+    principalId: 'background', task: 'Check again', source: 'fixture', notifyOnComplete: false,
+  }, AbortSignal.timeout(25_000));
+  assert.equal(background.summary, 'Finished checking.');
+  assert.equal(completed, 140);
 });
 
 test('telemetry keeps at most 128 spans queued or in flight and rate-limits failed exports', { timeout: 10_000 }, async t => {
