@@ -47,6 +47,33 @@ test('resets event metadata on empty frames and discards an incomplete last fram
   assert.deepEqual(frames, [{ event: 'message', data: 'first\n' }]);
 });
 
+test('reads streamed A2UI and cumulative done messages while skipping malformed A2UI frames', async () => {
+  const create = { version: '1.0', createSurface: { surfaceId: 'fixture' } };
+  const update = { version: '1.0', updateDataModel: { surfaceId: 'fixture', path: '/label', value: '更新' } };
+  const done = { turnId: 'fixture', text: '', a2ui: [create, update] };
+  const stream = chunks(`event: a2ui\ndata: ${JSON.stringify({ messages: [create] })}\n\n` +
+    'event: a2ui\ndata: {\n\nevent: a2ui\ndata: {"messages":{}}\n\n' +
+    `event: a2ui\ndata: ${JSON.stringify({ messages: [update] })}\n\n` +
+    `event: done\ndata: ${JSON.stringify(done)}\n\n`, 2);
+  const events = [];
+  for await (const event of readTurnEvents(stream)) events.push(event);
+  assert.deepEqual(events, [
+    { type: 'a2ui', messages: [create] }, { type: 'a2ui', messages: [update] }, { type: 'done', ...done },
+  ]);
+});
+
+test('accepts A2UI first delivered on done and keeps valid text if done A2UI is invalid', async () => {
+  const a2ui = [{ version: '1.0', deleteSurface: { surfaceId: 'fixture' } }];
+  const valid = { turnId: 'first', text: '', a2ui };
+  const invalid = { turnId: 'second', text: 'Available reply' };
+  const events = [];
+  for await (const event of readTurnEvents(chunks(
+    `event: done\ndata: ${JSON.stringify(valid)}\n\n` +
+    `event: done\ndata: ${JSON.stringify({ ...invalid, a2ui: {} })}\n\n`, 7,
+  ))) events.push(event);
+  assert.deepEqual(events, [{ type: 'done', ...valid }, { type: 'done', ...invalid }]);
+});
+
 test('cancels and releases the body when the consumer stops on done', async () => {
   let cancelled = false;
   const stream = new ReadableStream({

@@ -1,14 +1,17 @@
 :root {
   font-family: "Inter", "Noto Sans SC", "PingFang SC", "Adwaita Sans", system-ui, -apple-system, sans-serif;
   font-variant-numeric: tabular-nums;
-  color: rgba(20, 29, 42, 0.90);
+  color: var(--ink);
   background: #ffffff;
   color-scheme: light;
   --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-mono: var(--mono);
+  --ink: rgba(20, 29, 42, 0.90);
   --secondary: rgba(34, 48, 68, 0.62);
   --tertiary: rgba(44, 60, 82, 0.44);
   --hairline: rgba(24, 46, 82, 0.085);
   --blue: #0067c0;
+  --accent: var(--blue);
   --blue-soft: #0067c01a;
   --sage: #147854;
   --amber: #a85b04;
@@ -162,6 +165,38 @@ details[open] > summary .chevron { transform: rotate(90deg); }
 .message-footer button { padding: 5px 4px; min-height: 30px; color: var(--secondary); }
 .turn-notice { margin: 5px 0; color: var(--secondary); font-size: 13px; line-height: 1.6; }
 
+.a2ui-surface-host.a2ui-light {
+  --a2ui-color-background: #ffffff;
+  --a2ui-color-surface: #ffffff;
+  --a2ui-color-on-background: var(--ink);
+  --a2ui-color-on-surface: var(--ink);
+  --a2ui-color-border: rgba(25, 29, 36, 0.11);
+  --a2ui-color-primary: var(--accent);
+  --a2ui-color-on-primary: #ffffff;
+  --a2ui-color-secondary: rgba(25, 29, 36, 0.05);
+  --a2ui-color-on-secondary: var(--ink);
+  --a2ui-color-input: #ffffff;
+  --a2ui-color-on-input: var(--ink);
+  --a2ui-border-radius: 10px;
+  --a2ui-font-family-title: inherit;
+  --a2ui-font-family-monospace: var(--font-mono);
+  --a2ui-button-border-radius: var(--a2ui-border-radius);
+  --a2ui-button-box-shadow: none;
+  --a2ui-text-a-color: var(--accent);
+  min-width: 0;
+  margin-block: 10px;
+  padding: 20px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--a2ui-border-radius);
+  background: var(--a2ui-color-surface);
+  color: var(--ink);
+  overflow-x: auto;
+  overflow-wrap: anywhere;
+}
+.a2ui-surface-host:empty { display: none; }
+.a2ui-surface-host a2ui-basic-row { flex-wrap: wrap; }
+.a2ui-surface-host a2ui-basic-row > * { min-width: 0; max-width: 100%; }
+
 .tools { margin: 0 0 8px; color: var(--secondary); font-size: 13px; }
 .tool-toggle {
   display: flex;
@@ -292,6 +327,7 @@ details[open] > summary .chevron { transform: rotate(90deg); }
   :root { --gutter: 16px; }
   .topbar { min-height: 58px; }
   .viewport { padding-block: 6px 13px; }
+  .a2ui-surface-host.a2ui-light { padding: 14px; }
   .composer-area { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
   .composer { padding: 7px; }
   .icon-button, .send { width: 44px; height: 44px; }

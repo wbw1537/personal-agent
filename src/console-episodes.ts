@@ -1,27 +1,21 @@
 import { realpath } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { thinkingLevelInput, type Turn } from './contract.js';
+import { readA2uiMessages, type A2uiAgentMessage } from './a2ui.js';
+import { thinkingLevelInput, type ConsoleBootstrap, type ConsoleMessage } from './contract.js';
 import { lastJsonlEntries } from './episode-files.js';
 import type { MemoryManager, Transcript } from './memory.js';
-import type { ModelPool } from './models.js';
 import { toolSummary } from './tool-summary.js';
 import { splitTurnEnvelope } from './turn.js';
 
-export type ConsoleToolCall = { id: string; name: string; summary: string; isError: boolean };
-export type ConsoleTurn = {
-  id: string; role: 'user' | 'assistant'; text: string; timestamp: number;
-  source?: string; model?: string; thinkingLevel?: Turn['thinkingLevel'];
-  toolCalls?: ConsoleToolCall[];
-};
+export type ConsoleToolCall = NonNullable<ConsoleMessage['toolCalls']>[number];
+export type ConsoleTurn = ConsoleMessage;
 type EpisodeRow = ReturnType<MemoryManager['readEpisodePage']>[number];
 export type ConsoleEpisode = Omit<EpisodeRow, 'jsonl_path' | 'managed'> & { turns: ConsoleTurn[] };
 type EpisodePage = { episodes: ConsoleEpisode[]; hasMore: boolean; nextBefore?: string };
 
 export interface ConsoleReader {
   readonly defaultPrincipal?: string;
-  readonly bootstrap: Pick<ModelPool, 'presets' | 'routes'> & {
-    timezone: string; lifecycle: 'episode' | 'timeline'; models: ModelPool['catalog'];
-  };
+  readonly bootstrap: Omit<ConsoleBootstrap, 'principalId' | 'audioEnabled'>;
   episodes(principal: string, limit: number, before: string | null): Promise<EpisodePage>;
 }
 
@@ -68,10 +62,14 @@ function parseTurns(entries: readonly unknown[]) {
   const turns: ConsoleTurn[] = [];
   let reply: ConsoleTurn | undefined;
   const calls = new Map<string, ConsoleToolCall>();
+  const a2ui: A2uiAgentMessage[] = [];
   function flush() {
-    if (reply && (reply.text || calls.size)) turns.push({ ...reply, ...(calls.size && { toolCalls: [...calls.values()] }) });
+    if (reply && (reply.text || calls.size || a2ui.length)) {
+      turns.push({ ...reply, ...(calls.size && { toolCalls: [...calls.values()] }), ...(a2ui.length && { a2ui: [...a2ui] }) });
+    }
     reply = undefined;
     calls.clear();
+    a2ui.length = 0;
   }
 
   for (const raw of entries) {
@@ -82,6 +80,10 @@ function parseTurns(entries: readonly unknown[]) {
     if (message.role === 'toolResult' && typeof message.toolCallId === 'string') {
       const call = calls.get(message.toolCallId);
       if (call) call.isError = Boolean(message.isError);
+      if (reply && (message.toolName ?? call?.name) === 'render_a2ui' && !message.isError) {
+        const messages = readA2uiMessages(object(message.details)?.a2ui);
+        if (messages) a2ui.push(...messages);
+      }
       continue;
     }
     if (message.role !== 'user' && message.role !== 'assistant') continue;

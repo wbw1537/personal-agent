@@ -1,3 +1,5 @@
+import type { A2uiAgentMessage } from './api.ts';
+
 export type Status = {
   type: 'status';
   phase: 'queued' | 'thinking' | 'tool_start' | 'tool_end';
@@ -11,7 +13,8 @@ export type TurnEvent =
   | { type: 'meta'; turnId: string }
   | Status
   | { type: 'text_delta'; delta: string }
-  | { type: 'done'; turnId: string; text: string; superseded?: boolean }
+  | { type: 'a2ui'; messages: A2uiAgentMessage[] }
+  | { type: 'done'; turnId: string; text: string; a2ui?: A2uiAgentMessage[]; superseded?: boolean }
   | { type: 'error'; category: string; message: string };
 
 type Frame = { event: string; data: string };
@@ -69,13 +72,20 @@ export async function* sseFrames(stream: ReadableStream<Uint8Array>): AsyncGener
   }
 }
 
-const turnEvents = new Set(['meta', 'status', 'text_delta', 'done', 'error']);
+const turnEvents = new Set(['meta', 'status', 'text_delta', 'a2ui', 'done', 'error']);
 
 export async function* readTurnEvents(stream: ReadableStream<Uint8Array>): AsyncGenerator<TurnEvent> {
   for await (const { event, data } of sseFrames(stream)) {
     if (!turnEvents.has(event)) continue;
-    const payload = JSON.parse(data);
+    let payload;
+    try { payload = JSON.parse(data); }
+    catch (error) {
+      if (event === 'a2ui') continue;
+      throw error;
+    }
+    if (event === 'a2ui' && !Array.isArray(payload?.messages)) continue;
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Invalid turn event');
+    if (event === 'done' && !Array.isArray(payload.a2ui)) delete payload.a2ui;
     yield { ...payload, type: event } as TurnEvent;
   }
 }

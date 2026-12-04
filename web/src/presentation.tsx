@@ -1,4 +1,6 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import type { A2uiSurfaceModel } from './a2ui-store.ts';
+import { A2uiSurfaceView } from './a2ui.tsx';
 import type { Episode, Message, Proactive, ToolCall } from './api.ts';
 import { renderMarkdown } from './markdown.ts';
 import { levelsFor, type Bootstrap, type ThinkingLevel } from './models.ts';
@@ -105,19 +107,23 @@ const Markdown = memo(function Markdown({ text }: { text: string }) {
     <CodeBlock key={key} code={code} language={language} />)}</div>;
 });
 
-export const MessageView = memo(function MessageView({ message, clock, audioEnabled, speaking, speak }: {
+export const MessageView = memo(function MessageView({ message, clock, audioEnabled, speaking, speak, surfaces }: {
   message: Message; clock: Clock; audioEnabled: boolean; speaking: boolean; speak: (id: string, text: string) => void;
+  surfaces?: readonly A2uiSurfaceModel[];
 }) {
   if (message.role === 'user') return <div className="message user"><p>{message.text}</p></div>;
+  const hasText = typeof message.text === 'string' && Boolean(message.text.trim());
+  const hasContent = hasText || Boolean(message.toolCalls?.length || surfaces?.length);
   return <article className="message assistant" aria-label="助手回复" aria-busy={message.pending || undefined}
     data-turn-id={message.turnId}>
     {message.toolCalls?.length ? <ToolCalls calls={message.toolCalls} /> : null}
-    {message.text && <Markdown text={message.text} />}
-    {!message.text && !message.toolCalls?.length && message.pending && <p className="turn-notice">等待回复…</p>}
+    {hasText && <Markdown text={message.text} />}
+    {surfaces?.map(surface => <A2uiSurfaceView key={surface.id} surface={surface} />)}
+    {!hasContent && message.pending && <p className="turn-notice">等待回复…</p>}
     {message.notice && <p className="turn-notice" role="status">{message.notice}</p>}
-    {!message.pending && (message.text || Boolean(message.toolCalls?.length)) && <footer className="message-footer">
+    {!message.pending && hasContent && <footer className="message-footer">
       <Timestamp value={message.timestamp} format={clock.time} />
-      {audioEnabled && message.text && <button type="button" onClick={() => speak(message.id, message.text)}>
+      {audioEnabled && hasText && <button type="button" onClick={() => speak(message.id, message.text)}>
         {speaking ? '停止朗读' : '朗读'}
       </button>}
     </footer>}

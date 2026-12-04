@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import Type from 'typebox';
+import { A2UI_BASIC_CATALOG_ID, A2UI_PROTOCOL_VERSION, A2uiSessionValidator } from './a2ui.js';
 import { maxContextBriefBytes, modelAliasPattern, principalPattern, type CompactRequest, type CompactResult, type Output, type Runner,
   type SubagentRequest, type SubagentResult, type Turn, type TurnEventListener, type TurnStreamEvent, type TurnUsage } from './contract.js';
 import { compactPersonalTimeline, type CompactionTarget } from './compaction.js';
@@ -138,10 +139,14 @@ function emitMeta(current: Delivery, principal: string) {
 
 function deliveryOutput(current: Delivery): Output {
   const { output, onEvent, superseded, usage } = current;
-  const text = superseded && !output.text && !output.scene && !output.speech
+  const text = superseded && !hasDelivery(output)
     ? 'Turn superseded by a newer request.' : output.text;
   if (!onEvent) return text === output.text ? output : { ...output, text };
   return { ...output, text, ...(usage && { usage }), ...(superseded && { superseded }) };
+}
+
+function hasDelivery(output: Output) {
+  return Boolean(output.text || output.scene || output.speech || output.a2ui?.length);
 }
 
 type Steering = {
@@ -199,6 +204,20 @@ function latestAssistantPhysicalModel(branch: readonly PiSessionEntry[]): { prov
 
 const textResult = (text: string) => ({ content: [{ type: 'text' as const, text }], details: {} });
 
+const renderA2uiName = 'render_a2ui';
+const renderA2uiDescription = [
+  'Use only in an interactive visual console (originSurfaceId web-console) when the user asks for a structured interactive view, status dashboard, comparison table, approval controls, or form.',
+  'Never use for normal short chat replies. Update the same surface when handling an <a2ui_action>.',
+  'Send A2UI v1.0 messages with version "1.0" and exactly one operation: createSurface {surfaceId, catalogId?, components?, dataModel?} (components and dataModel may be inline),',
+  'updateComponents {surfaceId, components}, updateDataModel {surfaceId, path?, value}, or deleteSurface {surfaceId}.',
+  'Components use {id, component, ...props}, root id "root", and bindings like {"@path":"/status"}. Use identifiers such as refresh_label for component IDs.',
+  'basic/v1 components include Column, Row, List, Card, Tabs, Divider, Text, Icon, Button, TextField, CheckBox, ChoicePicker, Slider, and DateTimeInput.',
+  'Button.action = {event: {name, context?}}.',
+].join(' ');
+const renderA2uiParameters = Type.Object({
+  messages: Type.Array(Type.Record(Type.String(), Type.Unknown()), { minItems: 1, maxItems: 16 }),
+}, { additionalProperties: false });
+
 export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
   const lifecycle = lifecycleMode(env.HOMEVIEW_LIFECYCLE);
   const episodeIdleMs = parsePositiveInt(env.HOMEVIEW_EPISODE_IDLE_MS, 'HOMEVIEW_EPISODE_IDLE_MS',
@@ -231,6 +250,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
   const spillExtension = toolResultSpillExtension(resolveSpillDirectory(env, sessionDirectory));
   const legacyDirectory = sessionDirectory && await archiveLegacySessions(sessionDirectory, lifecycle === 'episode');
   const automation = new AutomationStore(memory.directory);
+  const a2ui = new A2uiSessionValidator();
   const sessions = new Map<string, SessionEntry>();
   const running = new Map<string, Promise<unknown>>();
   const activeSubagents = new Set<Promise<unknown>>();
@@ -362,6 +382,21 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
           current.output.scene = { xml, ttlSeconds };
           emit(current, { type: 'scene', xml, ttlSeconds });
           return textResult('Scene submitted for validation.');
+        },
+      }),
+      defineTool({
+        name: renderA2uiName, label: 'Render A2UI', description: renderA2uiDescription, parameters: renderA2uiParameters,
+        async execute(_id, { messages }) {
+          const current = permitted();
+          if (!current || current.turn.trigger || current.turn.originSurfaceId !== 'web-console' && !current.turn.a2uiAction) {
+            throw new Error('A2UI delivery is only available in an interactive visual console.');
+          }
+          const validated = a2ui.validate(principal, messages);
+          if (!validated.ok) throw new Error(validated.errors.join('\n'));
+          (current.output.a2ui ??= []).push(...validated.messages);
+          emit(current, { type: 'a2ui', messages: validated.messages });
+          return { ...textResult(JSON.stringify({ ok: true, messageCount: validated.messages.length })),
+            details: { a2ui: validated.messages } };
         },
       }),
       compactContextTool(({ instructions, keepRecentTokens }) => {
@@ -715,7 +750,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     else if (current.calls > toolBudget) error = new AgentTurnError('tool_budget_exceeded');
     else if (failure || current.assistantFailed) {
       error = failure instanceof AgentTurnError ? failure : new AgentTurnError('model_error');
-    } else if (!output.text && !output.scene && !output.speech) {
+    } else if (!hasDelivery(output)) {
       error = new AgentTurnError('empty_turn');
     }
     try { current.telemetry?.end(output, error?.category); }
@@ -843,11 +878,14 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
       try { current.telemetry?.event(event, cycleStarted); } catch { /* Keep observation errors out of Pi. */ }
     });
     let failure: unknown;
+    const foregroundTools = first.turn.trigger ? session.getActiveToolNames() : undefined;
     try {
+      if (foregroundTools) session.setActiveToolsByName(foregroundTools.filter(name => name !== renderA2uiName));
       await session.prompt(first.envelope, { expandPromptTemplates: false, preflightResult: active.abortIfUnobserved });
     } catch (error) {
       failure = error;
     } finally {
+      if (foregroundTools) session.setActiveToolsByName(foregroundTools);
       unsubscribe();
       signal.removeEventListener('abort', active.abortIfUnobserved);
       shutdown.signal.removeEventListener('abort', abort);
@@ -855,7 +893,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
       const current = active.current;
       const deliveredInbox = episodes ? entry.bootstrapInboxIds : first.inboxEventIds;
       if (deliveredInbox?.length && !failure && !current.assistantFailed && !current.signal.aborted
-        && current.calls <= toolBudget && (current.output.text || current.output.scene || current.output.speech)) {
+        && current.calls <= toolBudget && hasDelivery(current.output)) {
         try {
           store.markInboxConsumed(principal, deliveredInbox, session.sessionId);
           entry.bootstrapInboxIds = undefined;
@@ -1016,6 +1054,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
   run.automation = automation;
   run.console = consoleEpisodeReader(memory, {
     timezone: resolveTimezone(env.HOMEVIEW_TIMEZONE), lifecycle, models: pool.catalog, presets: pool.presets, routes: pool.routes,
+    a2ui: { version: A2UI_PROTOCOL_VERSION, catalogId: A2UI_BASIC_CATALOG_ID },
   }, (principal, id) => {
     const session = sessions.get(principal)?.session;
     if (session?.sessionId === id) return session.sessionManager.getBranch();
@@ -1062,6 +1101,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     await Promise.allSettled([...sessions.values()].map(entry => disposeSession(entry.session)));
     await Promise.allSettled(disposing);
     sessions.clear();
+    a2ui.clear();
     memory.close();
   })();
   return run;

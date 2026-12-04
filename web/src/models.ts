@@ -6,7 +6,11 @@ export type Catalog = {
   presets: { alias: string; modelId: string; thinkingLevel: ThinkingLevel }[];
 };
 
-export type Bootstrap = Catalog & { timezone: string; audioEnabled: boolean };
+export type Bootstrap = Catalog & {
+  timezone: string;
+  audioEnabled: boolean;
+  a2ui?: { version: '1.0'; catalogId: string };
+};
 
 export function levelsFor(catalog: Catalog, selection: string): ThinkingLevel[] {
   const id = catalog.presets.find(preset => preset.alias === selection)?.modelId ?? selection;

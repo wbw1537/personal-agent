@@ -108,7 +108,7 @@ function closed(store: Awaited<ReturnType<typeof fixture>>['store'], id: string)
   return episode?.status === 'closed' ? episode : undefined;
 }
 
-test('light idle close has no reflection and the next episode gets one ordered bootstrap with a static prefix in both lanes', async t => {
+test('light idle close has no reflection and the next episode gets one ordered bootstrap with a static foreground prefix', async t => {
   const f = await fixture(t, (body, res) => reply(res, 'Answer for ' + latest(body).split('\n').at(-1)), 250);
   f.store.documents.patchMemory({ section: 'Communication Preferences', op: 'add', content: 'Prefer concise answers.' });
   f.store.documents.updateWorking('Current garden plan.');
@@ -149,7 +149,10 @@ test('light idle close has no reflection and the next episode gets one ordered b
   await run.runSubagent!({ principalId: principal, source: 'subagent:fixture', task: 'Standalone check',
     notifyOnComplete: false }, AbortSignal.timeout(5000));
   assert.doesNotMatch(all(f.requests[3]!), /Prefer concise answers|Current garden plan|Late result ready/);
-  assert.ok(f.requests.every(request => prefix(request) === prefix(f.requests[0]!)));
+  const foreground = f.requests[0]!;
+  assert.ok(f.requests.slice(0, 3).every(request => prefix(request) === prefix(foreground)));
+  assert.equal(prefix(f.requests[3]!), prefix({ ...foreground,
+    tools: foreground.tools?.filter(tool => tool.function.name !== 'render_a2ui') }));
   await run.close?.();
 });
 

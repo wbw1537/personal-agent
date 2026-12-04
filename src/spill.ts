@@ -51,6 +51,8 @@ async function writeSpill(directory: string, call: string, buffer: Buffer) {
 }
 
 export async function spillToolResult(event: ToolResultEvent, root: string, episodeId: string): Promise<ToolResultEventResult | undefined> {
+  // The model needs the full validation diagnostic to repair an A2UI batch in the same turn.
+  if (event.toolName === 'render_a2ui' && event.isError) return;
   const text = event.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('');
   if (Buffer.byteLength(text) <= toolTextLimit) return;
   const buffer = Buffer.from(text);

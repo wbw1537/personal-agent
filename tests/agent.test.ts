@@ -24,7 +24,7 @@ import type { Runner } from '../src/contract.js';
 
 const staticTools = ['attention_policy_get', 'attention_policy_set', 'compact_context', 'get_surface_state',
   'history_search', 'notify_user',
-  'present_scene', 'schedule_delete', 'schedule_list', 'schedule_upsert', 'spawn_subagent', 'speak',
+  'present_scene', 'render_a2ui', 'schedule_delete', 'schedule_list', 'schedule_upsert', 'spawn_subagent', 'speak',
   'trigger_history_list', 'trigger_rule_delete', 'trigger_rule_list', 'trigger_rule_upsert', 'update_state'];
 const token = 'fixture-internal-token-test-only';
 const turn = { version: 1, sessionId: 'desk-main', text: '客厅空气怎么样？', request: 'preview', state: {} } as const;

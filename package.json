@@ -16,6 +16,7 @@
     "build:fixture": "node scripts/build-fixture.mjs"
   },
   "dependencies": {
+    "@a2ui/web_core": "0.17.0",
     "@earendil-works/pi-ai": "1.6.0",
     "@earendil-works/pi-coding-agent": "1.6.0",
     "@modelcontextprotocol/sdk": "1.32.2",

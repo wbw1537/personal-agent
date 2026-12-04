@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { episodePage, HttpError, json, jsonPost, request, type Auth, type Episode, type Message, type Proactive } from './api.ts';
+import { useA2uiSurfaces } from './a2ui.tsx';
+import { episodePage, HttpError, json, jsonPost, request, type A2uiActionMessage, type Auth, type Episode, type Message, type Proactive } from './api.ts';
 import { retainThinking, turnSelection, type Bootstrap, type ThinkingLevel } from './models.ts';
 import { Brand, clockFor, Composer, EpisodeSection, Icon, MessageView, Notification } from './presentation.tsx';
 import { readTurnEvents, type Status } from './sse.ts';
@@ -153,16 +154,6 @@ function Console({ locked }: { locked: () => void }) {
     };
   }, [load, locked]);
 
-  useLayoutEffect(() => {
-    const scroller = viewport.current;
-    if (!scroller) return;
-    const previous = anchor.current;
-    if (previous) {
-      anchor.current = null;
-      scroller.scrollTop += previous.element.getBoundingClientRect().top - previous.top;
-    } else if (follow.current) scroller.scrollTop = scroller.scrollHeight;
-  }, [episodes, live]);
-
   useEffect(() => {
     const scroller = viewport.current;
     if (!scroller) return;
@@ -217,13 +208,22 @@ function Console({ locked }: { locked: () => void }) {
       ? { ...entry, message: change(entry.message) } : entry));
   }
 
-  async function submit() {
+  function submit() {
     const text = draft.trim();
     if (!text) {
       for (const stream of streams.current.values()) stream.abort();
       return;
     }
-    if (!bootstrap || draft.length > 32_000 || lifetime.current?.signal.aborted) return;
+    if (draft.length <= 32_000) void submitTurn(text);
+  }
+
+  function onA2uiAction(actionMessage: A2uiActionMessage) {
+    const { name, userMessage } = actionMessage.action;
+    void submitTurn(userMessage?.trim() || '执行操作：' + name, actionMessage);
+  }
+
+  async function submitTurn(text: string, a2uiAction?: A2uiActionMessage) {
+    if (!bootstrap || !lifetime.current || lifetime.current.signal.aborted) return;
     const interrupt = [...streams.current.values()].some(stream => !stream.signal.aborted);
     const sequence = ++nextMessage.current;
     const id = 'assistant-' + sequence;
@@ -231,7 +231,7 @@ function Console({ locked }: { locked: () => void }) {
     const { signal } = controller;
     streams.current.set(id, controller);
     setActive(true);
-    setDraft('');
+    if (!a2uiAction) setDraft('');
     setFeedback('');
     follow.current = true;
     const timestamp = Date.now();
@@ -243,6 +243,7 @@ function Console({ locked }: { locked: () => void }) {
       const payload = jsonPost({
         version: 1, sessionId: 'web-console', text, request: 'chat', originSurfaceId: 'web-console',
         inputMode: 'text', replyModes: ['text'], ...(interrupt && { interrupt }),
+        ...(a2uiAction && { a2uiAction }),
         ...turnSelection(bootstrap, model, thinking),
       });
       const response = await request('/v1/turn', {
@@ -263,12 +264,16 @@ function Console({ locked }: { locked: () => void }) {
           case 'text_delta':
             update(id, message => ({ ...message, text: message.text + event.delta }));
             break;
+          case 'a2ui':
+            if (event.messages.length) update(id, message => ({ ...message, a2ui: [...(message.a2ui ?? []), ...event.messages] }));
+            break;
           case 'done':
             update(id, message => ({
               ...finishTools(message),
               text: event.superseded && event.text === 'Turn superseded by a newer request.' ? message.text : event.text,
               turnId: event.turnId,
               pending: false,
+              ...(event.a2ui?.length && { a2ui: event.a2ui }),
               ...(event.superseded && { notice: '已中断' }),
             }));
             return;
@@ -287,18 +292,39 @@ function Console({ locked }: { locked: () => void }) {
         return;
       }
       const invalid = error instanceof HttpError && error.status === 400;
-      if (invalid && sequence === nextMessage.current) setDraft(current => current || text);
+      if (invalid && !a2uiAction && sequence === nextMessage.current) setDraft(current => current || text);
       update(id, message => ({ ...finishTools(message), pending: false,
-        notice: signal.aborted ? '已停止' : invalid ? '请检查模型和思考级别' : '回复失败' }));
+        notice: signal.aborted ? '已停止' : invalid ? (a2uiAction ? '无法执行此操作' : '请检查模型和思考级别') : '回复失败' }));
     } finally {
       streams.current.delete(id);
       if (!lifetime.current?.signal.aborted) setActive(streams.current.size > 0);
     }
   }
 
+  const transcript = useMemo(() => [
+    ...episodes.flatMap(episode => episode.turns),
+    ...live.flatMap(entry => entry.kind === 'message' ? [entry.message] : []),
+  ], [episodes, live]);
+  const surfaces = useA2uiSurfaces(transcript, onA2uiAction);
+
+  useLayoutEffect(() => {
+    // Measure the scroll anchor after the inline surfaces have rendered.
+    const frame = requestAnimationFrame(() => {
+      const scroller = viewport.current;
+      if (!scroller) return;
+      const previous = anchor.current;
+      if (previous) {
+        anchor.current = null;
+        scroller.scrollTop += previous.element.getBoundingClientRect().top - previous.top;
+      } else if (follow.current) scroller.scrollTop = scroller.scrollHeight;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [episodes, live, surfaces]);
+
   const renderMessage = useCallback((message: Message) => <MessageView key={message.id} message={message} clock={clock}
-    audioEnabled={Boolean(bootstrap?.audioEnabled)} speaking={voice.speaking === message.id} speak={voice.speak} />,
-  [clock, bootstrap?.audioEnabled, voice.speaking, voice.speak]);
+    audioEnabled={Boolean(bootstrap?.audioEnabled)} speaking={voice.speaking === message.id} speak={voice.speak}
+    surfaces={surfaces.get(message.id)} />,
+  [clock, bootstrap?.audioEnabled, voice.speaking, voice.speak, surfaces]);
 
   return <div className="console">
     <header className="topbar">

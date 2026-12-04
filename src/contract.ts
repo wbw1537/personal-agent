@@ -1,5 +1,7 @@
 import { z } from 'zod';
+import { A2UI_PROTOCOL_VERSION, type A2uiAgentMessage } from './a2ui.js';
 import type { ConsoleReader } from './console-episodes.js';
+import type { ModelPool } from './models.js';
 
 export const principalPattern = /^[a-z0-9][a-z0-9_-]{0,79}$/;
 export const modelAliasPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -10,12 +12,29 @@ export const thinkingLevelInput = z.enum(thinkingLevels);
 export const defaultAgentPrincipal = 'wbw1537';
 export const maxContextBriefBytes = 4096;
 
+const actionIdentifier = z.string().min(1).max(120);
+export const a2uiActionInput = z.strictObject({
+  version: z.literal(A2UI_PROTOCOL_VERSION),
+  action: z.strictObject({
+    name: actionIdentifier,
+    surfaceId: actionIdentifier,
+    sourceComponentId: actionIdentifier,
+    timestamp: z.iso.datetime({ offset: true }).max(64),
+    context: z.record(z.string(), z.unknown()).refine(context => {
+      try { return Buffer.byteLength(JSON.stringify(context)) <= 8192; }
+      catch { return false; }
+    }, 'Context must fit within 8192 UTF-8 bytes').optional(),
+    userMessage: z.string().max(500).optional(),
+  }),
+});
+
 export const turnInput = z.strictObject({
   version: z.literal(1), sessionId: z.string().regex(/^[a-z0-9-]{1,80}$/),
   principalId: z.string().regex(principalPattern).optional(),
   interrupt: z.boolean().optional(),
   timezone: z.string().min(1).max(64).optional(),
-  text: z.string().trim().min(1).max(32_000),
+  text: z.string().trim().max(32_000).optional(),
+  a2uiAction: a2uiActionInput.optional(),
   request: z.enum(['chat', 'temporary', 'preview']),
   originSurfaceId: z.string().regex(/^[a-z0-9-]{1,80}$/).optional(),
   inputMode: z.enum(['text', 'speech']).optional(),
@@ -29,6 +48,14 @@ export const turnInput = z.strictObject({
       source: z.enum(['mock', 'navidrome', 'homeassistant']), observedAt: z.number().int(),
       expiresAt: z.number().int().optional(),
     })).refine(state => Object.keys(state).length <= 32).default({}),
+}).transform((turn, ctx) => {
+  const action = turn.a2uiAction?.action;
+  const text = turn.text || (action && (action.userMessage?.trim() || `UI action: ${action.name}`));
+  if (!text) {
+    ctx.addIssue({ code: 'custom', path: ['text'], message: 'Text is required' });
+    return z.NEVER;
+  }
+  return { ...turn, text };
 });
 export const urgencies = ['low', 'normal', 'critical'] as const;
 export type Urgency = typeof urgencies[number];
@@ -92,7 +119,7 @@ export type SubagentResult = {
 export type TurnUsage = { input: number; output: number; cacheRead: number };
 export type Output = {
   version: 1; text: string; speech?: string; scene?: { xml: string; ttlSeconds?: number };
-  usage?: TurnUsage; superseded?: true;
+  a2ui?: A2uiAgentMessage[]; usage?: TurnUsage; superseded?: true;
 };
 export type TurnStreamEvent =
   | { type: 'meta'; turnId: string; principalId: string; sessionId: string; replyModes: string[] }
@@ -100,10 +127,22 @@ export type TurnStreamEvent =
     summary?: string; durationMs?: number }
   | { type: 'text_delta'; delta: string }
   | { type: 'scene'; xml: string; ttlSeconds?: number }
+  | { type: 'a2ui'; messages: A2uiAgentMessage[] }
   | { type: 'speech_override'; text: string }
   // Internal delivery notifications, consumed by the HTTP stream.
   | { type: 'speech_cancel' }
   | { type: 'superseded'; output: Output };
+export type ConsoleBootstrap = Pick<ModelPool, 'presets' | 'routes'> & {
+  principalId: string; audioEnabled: boolean;
+  timezone: string; lifecycle: 'episode' | 'timeline'; models: ModelPool['catalog'];
+  a2ui: { version: typeof A2UI_PROTOCOL_VERSION; catalogId: string };
+};
+export type ConsoleMessage = {
+  id: string; role: 'user' | 'assistant'; text: string; timestamp: number;
+  source?: string; model?: string; thinkingLevel?: Turn['thinkingLevel'];
+  toolCalls?: { id: string; name: string; summary: string; isError: boolean }[];
+  a2ui?: A2uiAgentMessage[];
+};
 export const compactInput = z.strictObject({
   principalId: z.string().regex(principalPattern).optional(),
   sessionId: z.string().regex(/^[a-z0-9-]{1,80}$/).optional(),

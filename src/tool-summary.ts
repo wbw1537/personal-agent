@@ -1,3 +1,5 @@
+import { summarizeA2uiToolArgs } from './a2ui.js';
+
 const credentialName = /\b(?:authorization|bearer|password|passwd|passphrase|secret|cookie|(?:[a-z0-9]+[-_])*(?:api[-_]?key|token|credentials?|private[-_]?key))\b/i;
 const shellCredentialArgument = /(?:^|[\s;&|])(?:[a-z_][\w]*=|(?:--(?:user|proxy-user|header|proxy-header|data(?:-raw|-binary|-urlencode)?|form|env)|-[uUHdF])(?:=|\s|$))/i;
 const credentialValue = /\b(?:sk-[\w-]{8,}|gh[pousr]_[\w]{8,}|github_pat_[\w]{8,}|xox[baprs]-[\w-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+|[\da-f]{32,}|[\w+/=-]{32,})\b/gi;
@@ -43,6 +45,7 @@ export function toolSummary(tool: string, input: unknown): string | undefined {
   const args = asRecord(input);
   if (!args) return;
   switch (tool) {
+    case 'render_a2ui': return safePreview(summarizeA2uiToolArgs(args));
     case 'codemode': return safePreview(codemodeSummary(args.code));
     case 'update_state': return safePreview(args.action);
     case 'history_search': return safePreview(args.query) ?? safePreview(args.episode_id);

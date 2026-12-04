@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { compactInput, defaultAgentPrincipal, principalPattern, triggerInput, turnInput,
-  type Output, type Runner, type Turn, type TurnEventListener } from './contract.js';
+  type ConsoleBootstrap, type Output, type Runner, type Turn, type TurnEventListener } from './contract.js';
 import { credential } from './credentials.js';
 import { audioError, audioFromEnv, isAudioPath, type AudioProxy } from './audio.js';
 import { AutomationStore } from './automation.js';
@@ -95,8 +95,9 @@ async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: 
     if (output.superseded) speechStop.abort();
     if (speech) await speech.finish(15_000, speechOverride ?? output.speech);
     if (signal.aborted) throw abortError(signal);
-    const { version, text, speech: spoken, scene, superseded: wasSuperseded, usage } = output;
-    send('done', { version, turnId: ensureMeta(), text, speech: spoken, scene, superseded: wasSuperseded, usage });
+    const { version, text, speech: spoken, scene, a2ui, superseded: wasSuperseded, usage } = output;
+    send('done', { version, turnId: ensureMeta(), text, speech: spoken, scene, ...(a2ui?.length && { a2ui }),
+      superseded: wasSuperseded, usage });
   } catch (error) {
     speechStop.abort();
     const category = error instanceof AgentTurnError ? error.category : signal.aborted ? abortError(signal).category : 'model_error';
@@ -312,8 +313,10 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     if (cookieAuth && cookieForbidden) return json(res, 403, { error: 'Forbidden' });
     if (isBootstrap) {
       if (!run.console) return json(res, 503, { error: 'Console unavailable' });
-      const { timezone, lifecycle, models, presets, routes } = run.console.bootstrap;
-      return json(res, 200, { principalId: defaultPrincipal, timezone, lifecycle, audioEnabled: Boolean(audio), models, presets, routes });
+      const { timezone, lifecycle, models, presets, routes, a2ui } = run.console.bootstrap;
+      const bootstrap: ConsoleBootstrap = { principalId: defaultPrincipal, timezone, lifecycle,
+        audioEnabled: Boolean(audio), models, presets, routes, a2ui };
+      return json(res, 200, bootstrap);
     }
     if (isEpisodes) {
       if (!run.console) return json(res, 503, { error: 'Console unavailable' });

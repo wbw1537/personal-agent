@@ -136,6 +136,21 @@ it arrives. The stream ends with `done`, which includes the final turn output,
 and message. A keepalive comment is sent every 15 seconds while the stream is
 open. HomeView validates streamed scenes before displaying or saving them.
 
+The console discovers A2UI v1.0 and its basic catalog ID from
+`GET /v1/console/bootstrap`. For interactive requests, send
+`originSurfaceId: "web-console"`. Each successful `render_a2ui` call emits an
+`a2ui` event with `{ messages }`. The JSON turn response and SSE `done` include
+the accepted messages in `a2ui`, in delivery order. Console episode history
+replays these messages from the assistant's saved tool results.
+Live validation state is held in memory for up to 16 principals and 16 surfaces
+per principal. Each surface can accumulate up to 256 KiB of state. Data-model
+update paths can contain up to 38 segments.
+
+Send a renderer action as `a2uiAction: { version: "1.0", action: { name,
+surfaceId, sourceComponentId, timestamp, context?, userMessage? } }` on
+`POST /v1/turn`. The turn uses `userMessage` or the action name when `text` is
+empty or omitted. Cookie-authenticated turn requests require an allowed Origin.
+
 With speech enabled and a Voice Gateway configured, the Agent synthesizes
 cleaned text in sentences with two requests in flight. Each `audio_chunk`
 carries `seq`, `text`, `mime` and base64-encoded audio `data`. Sequence

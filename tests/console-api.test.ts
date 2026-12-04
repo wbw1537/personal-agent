@@ -117,7 +117,8 @@ test('console bootstrap publishes the physical catalog and explicit model and th
   });
   assert.deepEqual(bootstrap.models.find((model: { id: string }) => model.id === 'remote/plain').thinkingLevels, ['off']);
   assert.equal(bootstrap.models.find((model: { id: string }) => model.id === 'primary/flash').maxTokens, 4_000);
-  assert.doesNotMatch(JSON.stringify(bootstrap), /apiKey|fixture-key|remote-key-file|baseUrl|https?:\/\//);
+  const { a2ui: _a2ui, ...modelBootstrap } = bootstrap;
+  assert.doesNotMatch(JSON.stringify(modelBootstrap), /apiKey|fixture-key|remote-key-file|baseUrl|https?:\/\//);
 
   for (const [body, error] of [
     [{ model: 'nonexistent' }, 'Unknown model'],

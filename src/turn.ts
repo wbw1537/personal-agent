@@ -45,6 +45,13 @@ export function resolveTimezone(timeZone?: string) {
   return timeZone && formatter(timeZone)?.resolvedOptions().timeZone || 'Asia/Shanghai';
 }
 
+function formatA2uiAction({ action }: NonNullable<Turn['a2uiAction']>) {
+  const { surfaceId, name, sourceComponentId, timestamp, context = {} } = action;
+  const json = JSON.stringify({ surfaceId, name, sourceComponentId, timestamp, context })
+    .replace(/[<>\u007f-\u009f\u2028\u2029]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+  return ['<a2ui_action>', json, '</a2ui_action>'];
+}
+
 export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimezone?: string, now = new Date()) {
   const format = (turn.timezone && formatter(turn.timezone)) || (defaultTimezone && formatter(defaultTimezone))
     || formatter('Asia/Shanghai')!;
@@ -72,6 +79,7 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
     'scene_mode: ' + sceneMode,
     ...(model ? [(model.includes('/') ? 'model_id: ' : 'model_alias: ') + model] : []),
     ...(turn.thinkingLevel ? ['thinking_level: ' + turn.thinkingLevel] : []),
+    ...(turn.a2uiAction ? formatA2uiAction(turn.a2uiAction) : []),
     '</turn_meta>',
     turn.text,
   ].join('\n');
@@ -138,6 +146,7 @@ export function splitTurnEnvelope(text: string): { meta: Record<string, string>;
   const meta: Record<string, string> = Object.create(null);
   if (end < 0) return { meta, text };
   for (const line of text.slice('<turn_meta>\n'.length, end).split('\n')) {
+    if (line === '<a2ui_action>') break;
     const colon = line.indexOf(': ');
     if (colon <= 0) continue;
     meta[line.slice(0, colon)] = line.slice(colon + 2);
