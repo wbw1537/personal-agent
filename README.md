@@ -305,6 +305,35 @@ defaults to `homeview-codex-backend`. [Codex overlay](deploy/debian-codex.compos
 For the installed topology, active Compose overlay order, release identities
 and rollback instructions, use the [homelab operations index](https://github.com/wbw1537/My_Server/blob/main/OPERATIONS.md#debian-personal-agent). Individual rollout and acceptance records are linked there.
 
+## Local release build and plan
+
+Use Python 3.11 or newer. `check` and `package` also need Git, tar, Node
+22.19 or newer, and npm. Packaging needs a Docker Buildx builder capable of
+exporting a single Linux amd64 image. The npm lockfiles control dependency
+installation. npm and the builder need their dependencies available from the
+cache or network.
+
+```sh
+python3 scripts/release.py check --revision HEAD
+python3 scripts/release.py package --revision HEAD --output /tmp/personal-agent-bundle
+```
+
+`package` runs the same checks, tests and builds from an isolated export of
+the selected Git commit. It writes `image.tar` and `release.json` to a new
+directory after the build succeeds. The manifest records the source revision,
+platform, image tag, archive SHA-256 and image config digest. The build
+exports a loadable Docker archive directly. Published bundles are identified
+by the recorded digest as well as the commit-derived tag.
+
+`plan` only needs Python and the Docker Compose CLI. Pass the bundle, a site
+profile, the staged Compose directory and the reviewed current image tag.
+The command verifies the archive, compares the staged image selector with the
+reviewed baseline, and checks that Compose renders the proposed selector.
+It does not read live container state. See the
+[My_Server planning example](https://github.com/wbw1537/My_Server/blob/main/services/homeview-agent/deploy/README.md)
+for a complete local invocation. Run planner tests with
+`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_release.py`.
+
 ## Package the device demo
 
 `npm run build:fixture` creates `dist/fixture-agent.mjs`, a standalone
