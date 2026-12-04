@@ -222,6 +222,20 @@ test('Colab MCP rejects invalid timeouts', async () => {
   }
 });
 
+test('Email MCP loads bearer credentials in codemode with 30s default timeout', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'homeview-mcp-email-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await writeFile(join(directory, 'homeview-mcp-email-token'), 'fixture-email-token\n', { mode: 0o600 });
+  const url = 'http://email-mcp:8080/mcp';
+  const { config } = await loadMcpConfigFromEnv({
+    CREDENTIALS_DIRECTORY: directory,
+    HOMEVIEW_MCP_EMAIL_URL: url,
+  });
+  assert.deepEqual(config.servers.find(server => server.name === 'email')?.config, {
+    type: 'http', url, exposure: 'codemode', timeout: 30, headers: { Authorization: 'Bearer fixture-email-token' },
+  });
+});
+
 test('hybrid MCP inlines Knowledge signatures and exposes server instructions once', async t => {
   let called = 0;
   const knowledge = await mcpFixture(t, 'knowledge', server => {
