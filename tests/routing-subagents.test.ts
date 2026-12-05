@@ -8,12 +8,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
-import { AutomationStore } from '../src/automation.js';
-import type { ProactiveEvent } from '../src/contract.js';
+import { AutomationStore, type TriggerJob } from '../src/automation.js';
+import type { ProactiveEvent, Runner } from '../src/contract.js';
 import { agentServer, parseJsonTurnTimeoutMs, parseSubagentTimeoutMs } from '../src/http.js';
 import { loadModelPool } from '../src/models.js';
 import { MemoryManager } from '../src/memory.js';
+import { PrincipalMailbox } from '../src/mailbox.js';
 import { piRunner } from '../src/pi.js';
+import { startTriggers } from '../src/triggers.js';
+import { AgentTurnError } from '../src/turn.js';
 
 const token = 'routing-subagents-fixture-token';
 const triggerToken = 'routing-subagents-trigger-token';
@@ -466,6 +469,98 @@ test('custom triggers start isolated and only notified outcomes reach the foregr
   assert.equal(check.status, 200);
   assert.equal((await check.json()).text, 'cr1=false,noop=false,notice=true');
   assert.deepEqual(stored.listUnseenInbox('wbw1537'), []);
+});
+
+test('Pi preserves sanitized provider error detail in both lanes and trigger dispatch retries only once', async t => {
+  const apiKey = 'fixture-bare-model-credential';
+  let recovered = false;
+  const provider = createServer(async (req, res) => {
+    const body = await readJson(req);
+    const prompt = plain(body.messages.at(-1).content);
+    if (prompt.includes('recovery') && recovered) return sseReply(res, body.model, 'Recovered.');
+    if (prompt.includes('recovery')) recovered = true;
+    res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      error: { message: `Fixture provider error\nBearer bearer-fixture api_key=labelled-fixture password="quoted fixture" rejected ${apiKey}` },
+    }));
+  });
+  const providerUrl = await listen(t, provider);
+  const run = await piRunner({
+    HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'failure-fixture',
+    HOMEVIEW_PI_API_KEY: apiKey, HOMEVIEW_PI_BASE_URL: providerUrl + '/v1',
+  });
+  t.after(() => run.close!());
+  const expectDetail = (detail: string | undefined) => {
+    assert.match(detail!, /400.*Fixture provider error/);
+    assert.doesNotMatch(detail!, /bearer-fixture|labelled-fixture|quoted fixture|fixture-bare-model-credential|\\n|[\r\n]/);
+  };
+  await assert.rejects(run({ version: 1, sessionId: 'test-pi-detail', text: 'Foreground failure',
+    request: 'chat', replyModes: ['text'], state: {} }, AbortSignal.timeout(5000)), error => {
+    assert(error instanceof AgentTurnError);
+    assert.equal(error.category, 'model_error');
+    expectDetail(error.detail);
+    return true;
+  });
+
+  const store = run.automation!;
+  const warn = t.mock.method(console, 'warn', () => {});
+  const jobs: { eventId?: string; signal: AbortSignal }[] = [];
+  let completed = false;
+  const scheduler = startTriggers(store, new PrincipalMailbox(run), 10_000, async (request, signal) => {
+    jobs.push({ eventId: request.trigger?.eventId, signal });
+    const outcome = await run.runSubagent!(request, signal);
+    if (outcome.summary === 'Recovered.') completed = true;
+    return outcome;
+  }, 5000, 5);
+  t.after(() => scheduler.stop());
+
+  scheduler.enqueue({ event: { principal: 'wbw1537', source: 'codex', kind: 'ticket.completed' },
+    eventId: 'failed-event', ruleId: 'codex.ticket_terminal', priority: 'normal', respectQuietHours: true });
+  const failures = () => warn.mock.calls.flatMap(call => {
+    const log = JSON.parse(String(call.arguments[0]));
+    return log.event === 'background_trigger_failed' ? [log] : [];
+  });
+  await waitFor(() => failures().length === 1);
+  assert.equal(jobs.length, 2);
+  assert.notEqual(jobs[0]?.signal, jobs[1]?.signal);
+  const [{ detail, ...log }] = failures();
+  expectDetail(detail);
+  assert.deepEqual(log, { event: 'background_trigger_failed', source: 'codex', kind: 'ticket.completed',
+    ruleId: 'codex.ticket_terminal', eventId: 'failed-event', category: 'model_error', attempts: 2 });
+
+  scheduler.enqueue({ event: { principal: 'wbw1537', source: 'custom', kind: 'test.recovery' },
+    eventId: 'recovered-event', priority: 'normal', respectQuietHours: true });
+  await waitFor(() => completed);
+  assert.deepEqual(jobs.map(job => job.eventId), ['failed-event', 'failed-event', 'recovered-event', 'recovered-event']);
+  assert.equal(failures().length, 1);
+});
+
+test('trigger dispatch skips non-model retries and cancels model backoff on shutdown', async t => {
+  const store = new AutomationStore();
+  t.after(() => store.close());
+  const warn = t.mock.method(console, 'warn', () => {});
+  const calls: string[] = [];
+  const runSubagent: NonNullable<Runner['runSubagent']> = async request => {
+    calls.push(request.trigger!.kind);
+    throw new AgentTurnError(request.trigger!.kind === 'capacity' ? 'capacity' : 'model_error');
+  };
+  const mailbox = new PrincipalMailbox(async () => ({ version: 1, text: '' }));
+  const scheduler = startTriggers(store, mailbox, 10_000, runSubagent, 1000, 30);
+  t.after(() => scheduler.stop());
+  const job = (kind: string): TriggerJob => ({ event: { principal: 'wbw1537', source: 'custom', kind },
+    eventId: `${kind}-event`, priority: 'normal', respectQuietHours: true });
+  scheduler.enqueue(job('capacity'));
+  await waitFor(() => warn.mock.callCount() === 1);
+  assert.deepEqual(JSON.parse(String(warn.mock.calls[0]!.arguments[0])), {
+    event: 'background_trigger_failed', source: 'custom', kind: 'capacity', ruleId: null,
+    eventId: 'capacity-event', category: 'capacity', attempts: 1,
+  });
+  scheduler.enqueue(job('model'));
+  // Let the first rejection enter the abortable retry delay.
+  await Promise.resolve();
+  scheduler.stop();
+  await delay(50);
+  assert.deepEqual(calls, ['capacity', 'model']);
+  assert.equal(warn.mock.callCount(), 1);
 });
 
 test('timeout parsers, fallback references and heavy route guards validate configuration strictly', async () => {

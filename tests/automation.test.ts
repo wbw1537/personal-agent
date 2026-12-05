@@ -6,7 +6,9 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as nextTick, setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
+import { Check } from 'typebox/value';
 import type { AudioProxy } from '../src/audio.js';
+import { automationTools } from '../src/automation-tools.js';
 import { AutomationStore, quietHoursActive } from '../src/automation.js';
 import { turnInput, type ProactiveEvent, type Runner, type Turn } from '../src/contract.js';
 import { nextCronOccurrence } from '../src/cron.js';
@@ -299,6 +301,7 @@ test('trigger decisions use exact and longest-prefix rules and call the runner o
   const first = formatTurnEnvelope(turns[0]!, principal);
   assert.match(first, /principal: wbw1537\nsource: trigger:codex:ticket.completed\nkind: trigger\nrule_id: codex.ticket_terminal\nquiet_hours: active/);
   assert.match(first, /Summarize Codex task completion/);
+  assert.match(first, /deterministic dedupeKey such as codex:\\u003ctaskId\\u003e/);
   assert.match(first, /1795537800\.123/);
   assert.equal(first.match(/<turn_meta>/g)?.length, 1);
   assert.equal(first.match(/<\/untrusted_trigger_event>/g)?.length, 1);
@@ -372,6 +375,120 @@ test('scheduler claims a persisted one-shot only once across connections and res
   } finally { restarted.close(); }
 });
 
+test('notify_user validates channel and dedupe arguments and defaults to silent AstrBot delivery', async t => {
+  const { store } = automation(t, '2026-11-24T02:00:00Z');
+  const notices: string[] = [];
+  const tool = automationTools(store, principal, signal, text => notices.push(text)).find(tool => tool.name === 'notify_user')!;
+  assert.match(tool.description, /astrbot is the default and primary trusted QQ\/chat archival channel/);
+  assert.match(tool.description, /HomeView presence or Home Assistant context/);
+  const input = { urgency: 'normal', text: 'Archived', speakText: 'Say this', dedupeKey: 'codex:fixture' };
+  for (const invalid of [
+    { channels: [] }, { channels: ['unknown'] }, { channels: ['surface', 'astrbot', 'surface'] },
+    { dedupeKey: '' }, { dedupeKey: 'x'.repeat(161) },
+    { dedupeWindowSeconds: -1 }, { dedupeWindowSeconds: 86_401 }, { dedupeWindowSeconds: 1.5 },
+  ]) assert.equal(Check(tool.parameters, { ...input, ...invalid }), false, JSON.stringify(invalid));
+  assert.equal(Check(tool.parameters, { ...input, channels: ['surface', 'astrbot'], dedupeWindowSeconds: 86_400 }), true);
+
+  const synthesize = t.mock.fn(async (text: string) => ({ mime: 'audio/mpeg', data: Buffer.from(text) }));
+  store.setSynthesizer(synthesize);
+  await tool.execute('first', input, signal());
+  await tool.execute('duplicate', input, signal());
+  assert.deepEqual(notices, ['Archived']);
+  const archived = store.nextOutboxEvent(principal, 0)!;
+  assert.deepEqual(archived.channels, ['astrbot']);
+  assert.equal(archived.speechText, undefined);
+  assert.equal(archived.audio, undefined);
+  assert.equal(synthesize.mock.callCount(), 0);
+  assert.equal(store.nextOutboxEvent(principal, archived.seq), undefined);
+  const both = await store.notify(principal, {
+    urgency: 'normal', text: 'On both', channels: ['surface', 'astrbot', 'surface'],
+  }, signal());
+  assert.equal(both.audio, true);
+  assert.deepEqual(store.nextOutboxEvent(principal, archived.seq)!.channels, ['surface', 'astrbot']);
+  assert.equal(synthesize.mock.callCount(), 1);
+});
+
+test('outbox dedupe runs before synthesis and budget checks, and expires at the window boundary', async t => {
+  const { store, advance } = automation(t, '2026-11-24T02:00:00Z');
+  store.setPolicy(principal, { maxNotificationsPerHour: 1 });
+  const synthesize = t.mock.fn(async (text: string) => ({ mime: 'audio/mpeg', data: Buffer.from(text) }));
+  store.setSynthesizer(synthesize);
+  const listener = t.mock.fn();
+  store.onOutbox(listener);
+  const input = { urgency: 'normal', text: 'Finished', channels: ['surface'], dedupeKey: 'codex:task' } as const;
+  const send = (owner = principal, dedupeWindowSeconds?: number) => store.notify(owner, {
+    ...input, channels: [...input.channels], dedupeWindowSeconds,
+  }, signal());
+  const original = await send();
+  assert.equal(original.audio, true);
+  assert.deepEqual(await send(), { ...original, deduped: true });
+  assert.equal(synthesize.mock.callCount(), 1);
+  assert.equal(listener.mock.callCount(), 1);
+  assert.notEqual((await send('another')).id, original.id);
+  advance(21_600_000 - 1);
+  assert.deepEqual(await send(), { ...original, deduped: true });
+  advance(1);
+  const fresh = await send();
+  assert.notEqual(fresh.id, original.id);
+  assert.equal(fresh.deduped, undefined);
+  assert.equal(listener.mock.callCount(), 3);
+  await assert.rejects(send(principal, 0), /budget exceeded/);
+  advance(3_600_000);
+  const bypassed = await send(principal, 0);
+  assert.notEqual(bypassed.id, fresh.id);
+  assert.equal(listener.mock.callCount(), 4);
+});
+
+test('outbox migrates existing rows and dedupes concurrent writes across SQLite connections', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'homeview-outbox-dedupe-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = join(directory, 'automation.sqlite3');
+  const now = () => date('2026-11-24T02:00:00Z');
+  const initial = new AutomationStore(directory, now);
+  initial.setSynthesizer(async text => ({ mime: 'audio/mpeg', data: Buffer.from(text) }));
+  const legacy = await initial.notify(principal, { urgency: 'critical', text: 'Stored', channels: ['surface'] }, signal());
+  initial.close();
+  const legacyDb = new DatabaseSync(filename);
+  legacyDb.exec('DROP INDEX outbox_dedupe; ALTER TABLE outbox_events DROP COLUMN dedupe_key;');
+  legacyDb.close();
+
+  const first = new AutomationStore(directory, now);
+  const second = new AutomationStore(directory, now);
+  t.after(() => { first.close(); second.close(); });
+  const audio = { mime: 'audio/mpeg', data: Buffer.from('Stored').toString('base64') };
+  assert.deepEqual(second.nextOutboxEvent(principal, 0)?.audio, audio);
+  assert.deepEqual(second.outboxAudio(principal, legacy.id), audio);
+  const db = new DatabaseSync(filename, { readOnly: true });
+  assert.deepEqual(db.prepare('PRAGMA index_info(outbox_dedupe)').all().map(row => row.name),
+    ['principal', 'dedupe_key', 'created_at_ms']);
+  db.close();
+
+  first.setPolicy(principal, { maxNotificationsPerHour: 1 });
+  const gate = Promise.withResolvers<void>();
+  const synthesize = t.mock.fn(async () => {
+    await gate.promise;
+    return { mime: 'audio/mpeg', data: Buffer.from('Audio') };
+  });
+  const listener = t.mock.fn();
+  const send = (store: AutomationStore) => {
+    store.setSynthesizer(synthesize);
+    store.onOutbox(listener);
+    return store.notify(principal, { urgency: 'normal', text: 'Concurrent', channels: ['surface'],
+      dedupeKey: 'codex:task', dedupeWindowSeconds: 60 }, signal());
+  };
+  const pending = [send(first), send(second)];
+  assert.equal(synthesize.mock.callCount(), 2);
+  gate.resolve();
+  const [original, duplicate] = (await Promise.all(pending)).sort((a, b) => Number(!!a.deduped) - Number(!!b.deduped));
+  assert.deepEqual(duplicate, { ...original, audio: true, deduped: true });
+  assert.equal(listener.mock.callCount(), 1);
+  assert.equal(first.nextOutboxEvent(principal, legacy.seq)?.id, original!.id);
+  assert.equal(second.nextOutboxEvent(principal, original!.seq), undefined);
+  const budget = new DatabaseSync(filename, { readOnly: true });
+  assert.equal(budget.prepare('SELECT count(*) AS used FROM notification_budget').get()?.used, 1);
+  budget.close();
+});
+
 test('notify enforces quiet hours and hourly budget and tolerates synthesis failure', async t => {
   const { store, advance } = automation(t);
   const calls: string[] = [];
@@ -384,36 +501,40 @@ test('notify enforces quiet hours and hourly budget and tolerates synthesis fail
   store.setSynthesizer(synth);
   store.setPolicy(principal, { maxNotificationsPerHour: 1, defaultSpeak: false });
   const normal = await store.notify(principal, { urgency: 'normal', title: 'Reminder', text: 'Visual', speakText: 'Read this',
-    channels: ['surface', 'desk'] }, signal());
+    channels: ['surface', 'astrbot'] }, signal());
   const quiet = store.nextOutboxEvent(principal, 0)!;
   assert.deepEqual(quiet, {
     seq: normal.seq, id: normal.id, principalId: principal, urgency: 'normal', title: 'Reminder', text: 'Visual',
-    channels: ['surface', 'desk'], quietDowngraded: true, createdAt: '2026-11-24T16:30:00.000Z',
+    channels: ['surface', 'astrbot'], quietDowngraded: true, createdAt: '2026-11-24T16:30:00.000Z',
   });
   assert.deepEqual(calls, []);
   await assert.rejects(store.notify(principal, { urgency: 'low', text: 'Over budget' }, signal()),
     { message: 'Notification budget exceeded; wait or skip.' });
-  const critical = await store.notify(principal, { urgency: 'critical', text: 'Urgent', speakText: 'Read urgently' }, signal());
+  const critical = await store.notify(principal, { urgency: 'critical', text: 'Urgent', speakText: 'Read urgently',
+    channels: ['surface'] }, signal());
   const urgent = store.nextOutboxEvent(principal, quiet.seq)!;
   assert.equal(urgent.quietDowngraded, false);
   assert.equal(urgent.speechText, 'Read urgently');
   assert.deepEqual(urgent.audio, { mime: 'audio/mpeg', data: Buffer.from('voice:Read urgently').toString('base64') });
+  assert.deepEqual(store.outboxAudio(principal, urgent.id), urgent.audio);
 
   store.setPolicy(principal, { allowCriticalInQuiet: false });
-  const muted = await store.notify(principal, { urgency: 'critical', text: 'Urgent', speakText: 'Respect quiet hours' }, signal());
+  assert.equal(store.outboxAudio(principal, urgent.id), undefined);
+  const muted = await store.notify(principal, { urgency: 'critical', text: 'Urgent', speakText: 'Respect quiet hours',
+    channels: ['surface'] }, signal());
   assert.equal(muted.quietDowngraded, true);
   assert.equal(store.nextOutboxEvent(principal, critical.seq)!.speechText, undefined);
   assert.deepEqual(calls, ['Read urgently']);
 
   advance(3_600_000);
   store.setPolicy(principal, { quietStart: '08:00', quietEnd: '08:00', defaultSpeak: true });
-  const failed = await store.notify(principal, { urgency: 'normal', text: 'Voice fixture failure' }, signal());
+  const failed = await store.notify(principal, { urgency: 'normal', text: 'Voice fixture failure', channels: ['surface'] }, signal());
   assert.equal(failed.audio, false);
   const delivered = store.nextOutboxEvent(principal, muted.seq)!;
   assert.equal(delivered.speechText, 'Voice fixture failure');
   assert.equal(delivered.audio, undefined);
   assert.deepEqual(delivered.channels, ['surface']);
-  await store.notify(principal, { urgency: 'critical', text: 'Silent by request', speakText: '' }, signal());
+  await store.notify(principal, { urgency: 'critical', text: 'Silent by request', speakText: '', channels: ['surface'] }, signal());
   assert.deepEqual(calls, ['Read urgently', 'Voice fixture failure']);
 });
 
@@ -427,7 +548,7 @@ test('concurrent notifications recheck budget and quiet hours before persisting 
     await gate.promise;
     return { mime: 'audio/wav', data: Buffer.from('voice') };
   });
-  const send = (text: string) => store.notify(principal, { urgency: 'normal', text }, signal());
+  const send = (text: string) => store.notify(principal, { urgency: 'normal', text, channels: ['surface'] }, signal());
   const started = [send('One'), send('Two')];
   assert.equal(active, 2);
   advance(1000);
@@ -451,7 +572,7 @@ test('notify cancels unresponsive synthesis with the turn and delivers nothing a
     upstream = signal;
     return new Promise(() => {});
   });
-  const pending = store.notify(principal, { urgency: 'normal', text: 'Pending speech' }, abort.signal);
+  const pending = store.notify(principal, { urgency: 'normal', text: 'Pending speech', channels: ['surface'] }, abort.signal);
   abort.abort();
   assert.equal(upstream?.aborted, true);
   await assert.rejects(pending, { name: 'AbortError' });
@@ -467,7 +588,7 @@ test('notify limits Voice Gateway synthesis to 12 seconds and still commits the 
     upstream = signal;
     return new Promise(() => {});
   });
-  const pending = store.notify(principal, { urgency: 'normal', text: 'Speech timed out' },
+  const pending = store.notify(principal, { urgency: 'normal', text: 'Speech timed out', channels: ['surface'] },
     new AbortController().signal);
   assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[12_000]]);
   deadline.abort(new DOMException('Synthesis timed out', 'TimeoutError'));
@@ -492,12 +613,30 @@ test('outbox authenticates, streams live by principal, and replays after a curso
   const mirror = await connect(base);
   const otherStream = await connect(base, '?principal=other');
   const other = await store.notify('other', { urgency: 'normal', text: 'Other user' }, signal());
-  const live = await store.notify(principal, { urgency: 'normal', text: 'Live now' }, signal());
+  const live = await store.notify(principal, { urgency: 'normal', text: 'Live now', channels: ['surface'] }, signal());
   assert.equal((await otherStream.next()).seq, other.seq);
   const frame = await stream.next();
   assert.equal(frame.seq, live.seq);
   assert.deepEqual(await mirror.next(), frame);
-  assert.equal(frame.audio?.mime, 'audio/mpeg');
+  assert.equal(Object.hasOwn(frame, 'audio'), false);
+  assert.equal(frame.audioRef, `/v1/events/${live.id}/audio?principal=${principal}`);
+  const audioUrl = base + frame.audioRef;
+  assert.equal((await fetch(audioUrl)).status, 401);
+  assert.equal((await fetch(audioUrl, { headers: triggerAuth })).status, 401);
+  const storedAudio = { mime: 'audio/mpeg', data: Buffer.from('Live now').toString('base64') };
+  assert.deepEqual(await (await fetch(audioUrl, { headers: agentAuth })).json(), storedAudio);
+  const login = await fetch(base + '/v1/console/auth', { method: 'POST', headers: agentAuth });
+  assert.equal(login.status, 200);
+  const cookie = { Cookie: login.headers.get('set-cookie')!.split(';')[0]! };
+  const defaultAudioUrl = audioUrl.split('?')[0]!;
+  assert.deepEqual(await (await fetch(defaultAudioUrl, { headers: cookie })).json(), storedAudio);
+  assert.equal((await fetch(defaultAudioUrl + '?principal=other', { headers: cookie })).status, 403);
+  assert.equal((await fetch(audioUrl, { headers: { ...cookie, 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  for (const unavailable of [defaultAudioUrl + '?principal=other', base + `/v1/events/${old.id}/audio`]) {
+    const response = await fetch(unavailable, { headers: agentAuth });
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), { error: 'Notification audio unavailable' });
+  }
   await Promise.all([stream.cancel(), mirror.cancel(), otherStream.cancel()]);
   const replay = await connect(base, '?after=0', { 'Last-Event-ID': String(old.seq) });
   assert.deepEqual(await replay.next(), frame);
@@ -508,9 +647,41 @@ test('outbox authenticates, streams live by principal, and replays after a curso
   assert.equal(late.seq, live.seq);
   assert.equal(late.quietDowngraded, true);
   assert.equal(late.audio, undefined);
+  assert.equal(late.audioRef, undefined);
   assert.equal(late.speechText, undefined);
+  assert.deepEqual(store.forStreamDelivery(frame), late);
+  const quietAudio = await fetch(audioUrl, { headers: agentAuth });
+  assert.equal(quietAudio.status, 404);
+  assert.deepEqual(await quietAudio.json(), { error: 'Notification audio unavailable' });
   await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
   assert.equal(await replayInQuiet.closed(), true);
+});
+
+test('outbox filters live and replay events and advances past each skipped sequence', async t => {
+  const { store } = automation(t, '2026-11-24T02:00:00Z');
+  const base = await listen(t, agentServer(async () => ({ version: 1, text: '' }), agentToken, undefined,
+    { automation: store, triggerToken }));
+  for (const query of ['?channel=', '?channel=astrbot,surface', '?channels=surface,', '?channels=surface,Upper',
+    '?channel=' + 'x'.repeat(33), '?channel=surface&channel=%2F']) {
+    const response = await fetch(base + '/v1/events/stream' + query, { headers: agentAuth });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: 'Invalid event stream channel' });
+  }
+  const notify = (channel: 'astrbot' | 'surface') => store.notify(principal, {
+    urgency: 'critical', text: channel, channels: [channel],
+  }, signal());
+  await notify('astrbot');
+  const surface = await notify('surface');
+  const chatStream = await connect(base, '?channel=astrbot');
+  const surfaceStream = await connect(base, '?after=0&channels=surface,legacy_channel-1');
+  assert.equal((await surfaceStream.next()).seq, surface.seq);
+  const chat = await notify('astrbot');
+  const anotherSurface = await notify('surface');
+  const anotherChat = await notify('astrbot');
+  assert.equal((await chatStream.next()).seq, chat.seq);
+  assert.equal((await surfaceStream.next()).seq, anotherSurface.seq);
+  assert.equal((await chatStream.next()).seq, anotherChat.seq);
+  await Promise.all([chatStream.cancel(), surfaceStream.cancel()]);
 });
 
 test('outbox limits concurrent subscribers and releases the slot on disconnect', async t => {

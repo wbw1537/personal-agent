@@ -3,9 +3,17 @@ import type { Turn } from './contract.js';
 export type TurnErrorCategory = 'model_error' | 'timeout' | 'aborted' | 'capacity' | 'empty_turn';
 
 export class AgentTurnError extends Error {
-  constructor(readonly category: TurnErrorCategory) {
+  readonly detail?: string;
+
+  constructor(readonly category: TurnErrorCategory, detail?: string) {
     super(category);
     this.name = 'AgentTurnError';
+    // Provider errors can embed JSON-escaped messages as well as plain text.
+    this.detail = detail
+      ?.replace(/\\+(?:[nrt]|u(?:000[9ad]|202[89]))/gi, ' ')
+      .replace(/\bBearer\s+[^\s"',;<>]+/gi, 'Bearer [redacted]')
+      .replace(/\b((?:[a-z0-9]+[-_])*(?:token|secret|password|api[-_]?key))(?:\\?["'])?\s*(?:[=:]\s*|\s+)(?:\\".*?(?:\\"|$)|\\'.*?(?:\\'|$)|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&"'<>]+)/gis, '$1=[redacted]')
+      .replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim().slice(0, 200).replace(/[\uD800-\uDBFF]$/, '') || undefined;
   }
 }
 

@@ -10,6 +10,7 @@ import { agentServer, parseSseTurnTimeoutMs } from '../src/http.js';
 import { piRunner } from '../src/pi.js';
 import { OrderedSpeechPipeline, SentenceSplitter } from '../src/speech-pipeline.js';
 import type { SpeechChunk, SpeechSynthesizer } from '../src/speech-pipeline.js';
+import { AgentTurnError } from '../src/turn.js';
 
 const token = 'streaming-fixture-agent-token';
 const gatewayToken = 'streaming-fixture-gateway-token';
@@ -293,7 +294,9 @@ test('turn SSE streams text and tool events, then ordered gateway audio and a us
 });
 
 test('SSE validates before headers and sends a redacted event for a runner failure', async t => {
-  const origin = await listen(t, agentServer(async () => { throw new Error('private model credential'); }, token));
+  const origin = await listen(t, agentServer(async () => {
+    throw new AgentTurnError('model_error', 'Private upstream detail with credential Bearer fixture-model-token');
+  }, token));
   const url = origin + '/v1/turn';
   for (const [headers, body, status, error] of [
     [{ 'Content-Type': 'application/json' }, JSON.stringify(turn), 401, 'Unauthorized'],

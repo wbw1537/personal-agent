@@ -114,7 +114,7 @@ async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: 
   }
 }
 
-function outboxStream(store: AutomationStore, defaultPrincipal: string) {
+function outboxStream(store: AutomationStore) {
   const clients = new Map<ServerResponse, { principal: string; send: () => void }>();
   const unsubscribe = store.onOutbox(event => {
     for (const client of clients.values()) {
@@ -127,13 +127,15 @@ function outboxStream(store: AutomationStore, defaultPrincipal: string) {
     }
   }, 20_000).unref();
 
-  function open(req: IncomingMessage, res: ServerResponse, query: string | undefined) {
-    const params = new URLSearchParams(query);
-    const principal = params.get('principal') ?? defaultPrincipal;
+  function open(req: IncomingMessage, res: ServerResponse, params: URLSearchParams, principal: string) {
     const after = req.headers['last-event-id'] ?? params.get('after') ?? undefined;
     if (!principalPattern.test(principal) || (after !== undefined &&
       (typeof after !== 'string' || !/^\d+$/.test(after) || !Number.isSafeInteger(Number(after))))) {
       return json(res, 400, { error: 'Invalid event stream cursor or principal' });
+    }
+    const channels = new Set([...params.getAll('channel'), ...params.getAll('channels').flatMap(value => value.split(','))]);
+    for (const channel of channels) {
+      if (!/^[a-z0-9_-]{1,32}$/.test(channel)) return json(res, 400, { error: 'Invalid event stream channel' });
     }
     if (clients.size >= 16) return json(res, 429, { error: 'Too many event stream subscribers' });
     let cursor = after === undefined ? store.latestOutboxSeq(principal) : Number(after);
@@ -143,7 +145,8 @@ function outboxStream(store: AutomationStore, defaultPrincipal: string) {
           const event = store.nextOutboxEvent(principal, cursor);
           if (!event) return;
           cursor = event.seq;
-          if (!res.write(`id: ${event.seq}\nevent: proactive\ndata: ${JSON.stringify(store.forDelivery(event))}\n\n`)) return;
+          if (channels.size && !event.channels.some(channel => channels.has(channel))) continue;
+          if (!res.write(`id: ${event.seq}\nevent: proactive\ndata: ${JSON.stringify(store.forStreamDelivery(event))}\n\n`)) return;
         }
       } catch {
         res.destroy();
@@ -228,7 +231,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
   const sessions = new ConsoleSessionStore(defaultPrincipal);
   const serveConsole = consoleStatic(options.consoleDir ?? (process.env.HOMEVIEW_CONSOLE_DIR || undefined));
   const store = run.automation ?? options.automation ?? new AutomationStore();
-  const events = outboxStream(store, defaultPrincipal);
+  const events = outboxStream(store);
   if (audio?.synthesize) store.setSynthesizer(audio.synthesize.bind(audio));
   const mailbox = new PrincipalMailbox(run);
   run.bindMailbox?.(mailbox);
@@ -261,13 +264,14 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       return;
     }
     const isOutbox = req.method === 'GET' && path === '/v1/events/stream';
+    const outboxAudioId = req.method === 'GET' ? /^\/v1\/events\/([a-f0-9-]{1,80})\/audio$/.exec(path)?.[1] : undefined;
     const isCompact = req.method === 'POST' && path === '/v1/compact';
     const isTurn = req.method === 'POST' && req.url === '/v1/turn';
     const isConsoleAuth = path === '/v1/console/auth';
     const isBootstrap = req.method === 'GET' && path === '/v1/console/bootstrap';
     const isEpisodes = req.method === 'GET' && path === '/v1/console/episodes';
     const audioPath = isAudioPath(req.url) ? req.url : undefined;
-    if (!isOutbox && !isCompact && !isTurn && !isConsoleAuth && !isBootstrap && !isEpisodes
+    if (!isOutbox && !outboxAudioId && !isCompact && !isTurn && !isConsoleAuth && !isBootstrap && !isEpisodes
       && !(audioPath && req.method === 'POST')) {
       try {
         if (await serveConsole(req, res, path)) return;
@@ -349,11 +353,16 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       try { return json(res, 200, await run.console.episodes(defaultPrincipal, Number(rawLimit), before)); }
       catch { return json(res, 500, { error: 'Episode history unavailable' }); }
     }
-    if (isOutbox) {
+    if (isOutbox || outboxAudioId) {
+      const params = new URLSearchParams(query);
+      const principal = params.get('principal') ?? defaultPrincipal;
+      if (browserAuth && principal !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
+      if (outboxAudioId) {
+        const notificationAudio = !store.signal.aborted && store.outboxAudio(principal, outboxAudioId);
+        return notificationAudio ? json(res, 200, notificationAudio) : json(res, 404, { error: 'Notification audio unavailable' });
+      }
       if (!triggers || store.signal.aborted) return json(res, 503, { error: 'Event stream unavailable' });
-      const principal = new URLSearchParams(query).get('principal');
-      if (browserAuth && principal !== null && principal !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
-      return events.open(req, res, query);
+      return events.open(req, res, params, principal);
     }
     if (audioPath) {
       if (!audio) return audioError(res, 503, 'Voice Gateway unavailable');

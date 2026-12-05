@@ -81,9 +81,11 @@ export const triggerInput = z.object({
 }).refine(input => input.kind !== undefined || input.eventType !== undefined);
 
 export type TriggerResponse = { accepted: boolean; decision: TriggerDecision; ruleId?: string; eventId: string };
+export const proactiveChannels = ['astrbot', 'surface'] as const;
+export type ProactiveChannel = typeof proactiveChannels[number];
 export type ProactiveEvent = {
   seq: number; id: string; principalId: string; urgency: Urgency; title?: string; text: string;
-  speechText?: string; audio?: { mime: string; data: string };
+  speechText?: string; audio?: { mime: string; data: string }; audioRef?: string;
   channels: string[]; quietDowngraded: boolean; createdAt: string;
 };
 

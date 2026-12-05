@@ -114,6 +114,7 @@ type Delivery = {
   usage?: TurnUsage;
   superseded?: boolean;
   assistantFailed?: boolean;
+  assistantErrorMessage?: string;
   inboxEventIds?: string[];
   telemetry?: ReturnType<typeof observeTurn>;
 };
@@ -245,6 +246,22 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false,
   });
   const pool = await loadModelPool(env, modelRuntime);
+  const modelKeys = [...new Set([
+    ...pool.aliases.map(alias => pool.resolveAlias(alias).apiKey),
+    ...pool.catalog.map(model => pool.select(model.id).apiKey),
+  ])].filter(Boolean).sort((a, b) => b.length - a.length);
+
+  function modelTurnError(failure: unknown, assistantErrorMessage?: string) {
+    const turnError = failure instanceof AgentTurnError ? failure : undefined;
+    let detail = assistantErrorMessage || turnError?.detail;
+    if (!detail && !turnError && failure && typeof failure === 'object') {
+      const status = 'status' in failure ? failure.status : 'statusCode' in failure ? failure.statusCode : undefined;
+      if (typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599) detail = `HTTP ${status}`;
+      else if (failure instanceof Error) detail = failure.message;
+    }
+    if (detail) for (const key of modelKeys) detail = detail.replaceAll(key, '[redacted]');
+    return new AgentTurnError(turnError?.category ?? 'model_error', detail);
+  }
   const { config: mcp, exposure } = await loadMcpConfigFromEnv(env);
   const codemode = exposure === 'codemode' || mcp.servers.some(server => server.config.exposure === 'codemode');
   const mcpExtension = codemode || mcp.servers.length ? homeviewMcpExtension(mcp, codemode) : undefined;
@@ -588,6 +605,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
         let finalText = '';
         let physicalModel: string | undefined = target.modelId;
         let assistantFailed = false;
+        let assistantErrorMessage: string | undefined;
         const permitted = () => !signal.aborted;
         const activeSignal = () => permitted() ? signal : undefined;
         const local = [
@@ -658,6 +676,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
             const message = event.message;
             if (message.model) physicalModel = message.model;
             assistantFailed = ['error', 'aborted', 'length'].includes(message.stopReason);
+            assistantErrorMessage = assistantFailed ? message.errorMessage : undefined;
             const text = message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('').trim();
             if (!assistantFailed && (text || message.stopReason === 'stop')) finalText = text.slice(0, maxOutputTextChars);
           }
@@ -685,11 +704,9 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
           signal.removeEventListener('abort', abort);
         }
 
-        let errorCategory: AgentTurnError['category'] | undefined;
-        if (signal.aborted) errorCategory = abortError(signal).category;
-        else if (failure || assistantFailed) {
-          errorCategory = failure instanceof AgentTurnError ? failure.category : 'model_error';
-        }
+        const turnError = signal.aborted ? abortError(signal)
+          : failure || assistantFailed ? modelTurnError(failure, assistantErrorMessage) : undefined;
+        const errorCategory = turnError?.category;
         try { telemetry?.end({ version: 1, text: finalText }, errorCategory); }
         catch { /* Keep observation errors out of Pi. */ }
 
@@ -702,7 +719,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
           errorCategory ? 'failed' : 'completed', summary, notification);
         outcomeRecorded = true;
 
-        if (errorCategory) throw new AgentTurnError(errorCategory);
+        if (turnError) throw turnError;
         return {
           subagentId,
           modelAlias: target.alias,
@@ -739,7 +756,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     let error: AgentTurnError | undefined;
     if (current.signal.aborted) error = abortError(current.signal);
     else if (failure || current.assistantFailed) {
-      error = failure instanceof AgentTurnError ? failure : new AgentTurnError('model_error');
+      error = modelTurnError(failure, current.assistantErrorMessage);
     } else if (!hasDelivery(output)) {
       error = new AgentTurnError('empty_turn');
     }
@@ -844,6 +861,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
           const { input, output, cacheRead } = message.usage;
           current.usage = { input, output, cacheRead };
           current.assistantFailed = ['error', 'aborted', 'length'].includes(message.stopReason);
+          current.assistantErrorMessage = current.assistantFailed ? message.errorMessage : undefined;
           text = message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('').trim();
           if (!current.assistantFailed && (text || message.stopReason === 'stop')) {
             current.output.text = text.slice(0, maxOutputTextChars);

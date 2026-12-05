@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import type { AudioProxy } from './audio.js';
-import { modelAliasPattern, principalPattern, triggerSourcePattern, type ProactiveEvent, type TriggerDecision, type TriggerResponse,
-  type TriggerSource, type Urgency } from './contract.js';
+import { modelAliasPattern, principalPattern, triggerSourcePattern, type ProactiveChannel, type ProactiveEvent, type TriggerDecision,
+  type TriggerResponse, type TriggerSource, type Urgency } from './contract.js';
 import { defaultTimezone, localTimeFormatter, localTimeParts, nextCronOccurrence } from './cron.js';
 import { initializeFile } from './private-storage.js';
 
@@ -70,7 +70,7 @@ type RuleRow = {
 const bootstrapRules: TriggerRuleInput[] = [
   { id: 'codex.ticket_terminal', source: 'codex', eventMatch: 'ticket.*', mode: 'auto',
     cooldownSeconds: 10, dedupeWindowSeconds: 300, priority: 'normal',
-    instruction: 'Summarize Codex task completion, failure, or approval request concisely and call notify_user so the user sees the outcome or can approve.' },
+    instruction: 'Summarize Codex task completion, failure, or approval request concisely and call notify_user so the user sees the outcome or can approve. Pass a deterministic dedupeKey such as codex:<taskId> for the same outcome across callbacks, polls, and follow-ups.' },
   { id: 'ha.default', source: 'ha', eventMatch: '*', mode: 'observe',
     cooldownSeconds: 1800, dedupeWindowSeconds: 120, priority: 'normal',
     instruction: 'Observe Home Assistant events until the user or assistant promotes specific rules to auto.' },
@@ -128,8 +128,10 @@ function mustBeQuiet(urgency: Urgency, policy: AttentionPolicy, time: number) {
 }
 
 export type NotificationInput = {
-  urgency: Urgency; title?: string; text: string; speakText?: string; channels?: string[];
+  urgency: Urgency; title?: string; text: string; speakText?: string; channels?: ProactiveChannel[];
+  dedupeKey?: string; dedupeWindowSeconds?: number;
 };
+type NotificationReceipt = { seq: number; id: string; quietDowngraded: boolean; audio: boolean; deduped?: true };
 type OutboxRow = {
   seq: number; id: string; principal: string; urgency: Urgency; title: string | null; text: string;
   speech_text: string | null; audio_mime: string | null; audio_data: string | null;
@@ -257,7 +259,7 @@ export class AutomationStore {
         CREATE TABLE IF NOT EXISTS outbox_events (
           seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, principal TEXT NOT NULL,
           urgency TEXT NOT NULL CHECK(urgency IN ('low','normal','critical')), title TEXT, text TEXT NOT NULL,
-          speech_text TEXT, audio_mime TEXT, audio_data TEXT,
+          speech_text TEXT, audio_mime TEXT, audio_data TEXT, dedupe_key TEXT,
           channels_json TEXT NOT NULL, quiet_downgraded INTEGER NOT NULL CHECK(quiet_downgraded IN (0,1)), created_at_ms INTEGER NOT NULL
         ) STRICT;
         CREATE INDEX IF NOT EXISTS outbox_principal ON outbox_events(principal, seq);
@@ -270,6 +272,10 @@ export class AutomationStore {
       const columns = (table: string) => new Set(
         (this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(col => col.name),
       );
+      this.transaction(() => {
+        if (!columns('outbox_events').has('dedupe_key')) this.db.exec('ALTER TABLE outbox_events ADD COLUMN dedupe_key TEXT');
+        this.db.exec('CREATE INDEX IF NOT EXISTS outbox_dedupe ON outbox_events(principal, dedupe_key, created_at_ms)');
+      });
       const scheduleCols = columns('schedules');
       if (!scheduleCols.has('model')) this.db.exec('ALTER TABLE schedules ADD COLUMN model TEXT');
       if (!scheduleCols.has('inherit_context')) {
@@ -587,30 +593,47 @@ export class AutomationStore {
     check(used.count < policy.maxNotificationsPerHour, 'Notification budget exceeded; wait or skip.');
   }
 
-  async notify(principal: string, input: NotificationInput, parent: AbortSignal) {
+  private duplicateNotification(principal: string, key: string | undefined, windowSeconds: number, now: number): NotificationReceipt | undefined {
+    if (key === undefined || windowSeconds === 0) return;
+    const row = this.db.prepare(`
+      SELECT seq, id, quiet_downgraded, audio_data IS NOT NULL AS has_audio FROM outbox_events
+      WHERE principal = ? AND dedupe_key = ? AND created_at_ms > ?
+      ORDER BY created_at_ms DESC, seq DESC LIMIT 1
+    `).get(principal, key, now - windowSeconds * 1000) as
+      (Pick<OutboxRow, 'seq' | 'id' | 'quiet_downgraded'> & { has_audio: number }) | undefined;
+    if (row) return { seq: row.seq, id: row.id, quietDowngraded: Boolean(row.quiet_downgraded),
+      audio: Boolean(row.has_audio), deduped: true };
+  }
+
+  async notify(principal: string, input: NotificationInput, parent: AbortSignal): Promise<NotificationReceipt> {
     const signal = AbortSignal.any([parent, this.signal]);
     signal.throwIfAborted();
-    const { urgency, title, text } = input;
+    const { urgency, title, text, dedupeKey, dedupeWindowSeconds = 21_600 } = input;
+    const channels = [...new Set(input.channels ?? ['astrbot'])];
     const now = this.now();
+    const duplicate = this.duplicateNotification(principal, dedupeKey, dedupeWindowSeconds, now);
+    if (duplicate) return duplicate;
     const policy = this.getPolicy(principal);
     this.checkBudget(principal, urgency, policy, now);
     const startedQuiet = mustBeQuiet(urgency, policy, now);
     const requestedSpeech = input.speakText ?? (policy.defaultSpeak ? [...text].slice(0, 500).join('') : '');
-    const speechText = startedQuiet ? null : requestedSpeech || null;
+    const speechText = !startedQuiet && channels.includes('surface') ? requestedSpeech || null : null;
     const audio = speechText && this.synthesize ? await synthesizeSpeech(this.synthesize, speechText, signal) : undefined;
     signal.throwIfAborted();
-    const event = this.transaction(() => {
+    const result = this.transaction(() => {
       const now = this.now();
+      const duplicate = this.duplicateNotification(principal, dedupeKey, dedupeWindowSeconds, now);
+      if (duplicate) return { duplicate };
       const policy = this.getPolicy(principal);
       this.checkBudget(principal, urgency, policy, now);
       const quiet = startedQuiet || mustBeQuiet(urgency, policy, now);
       const speech = !quiet && (input.speakText !== undefined || policy.defaultSpeak) ? speechText : null;
       const row = this.db.prepare(`
         INSERT INTO outbox_events (id, principal, urgency, title, text, speech_text, audio_mime, audio_data,
-          channels_json, quiet_downgraded, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
+          channels_json, quiet_downgraded, created_at_ms, dedupe_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
       `).get(uuid(), principal, urgency, title ?? null, text, speech, speech && audio ? audio.mime : null,
         speech && audio ? audio.data : null,
-        JSON.stringify(input.channels ?? ['surface']), Number(quiet), now) as OutboxRow;
+        JSON.stringify(channels), Number(quiet), now, dedupeKey ?? null) as OutboxRow;
       if (urgency !== 'critical') {
         this.db.prepare('DELETE FROM notification_budget WHERE principal = ? AND created_at_ms <= ?').run(principal, now - hourMs);
         this.db.prepare('INSERT INTO notification_budget VALUES (?, ?)').run(principal, now);
@@ -620,8 +643,10 @@ export class AutomationStore {
           SELECT seq FROM outbox_events WHERE principal = ? ORDER BY seq DESC LIMIT 1 OFFSET 200
         )
       `).run(principal, principal);
-      return outboxView(row);
+      return { event: outboxView(row) };
     });
+    if (result.duplicate) return result.duplicate;
+    const { event } = result;
     for (const listener of this.outboxListeners) {
       try { listener(event); } catch { /* Subscribers cannot undo committed delivery. */ }
     }
@@ -639,11 +664,25 @@ export class AutomationStore {
     return row && outboxView(row);
   }
 
+  outboxAudio(principal: string, id: string) {
+    const row = this.db.prepare('SELECT urgency, audio_mime, audio_data FROM outbox_events WHERE principal = ? AND id = ?')
+      .get(principal, id) as Pick<OutboxRow, 'urgency' | 'audio_mime' | 'audio_data'> | undefined;
+    if (!row || row.audio_mime === null || row.audio_data === null ||
+      mustBeQuiet(row.urgency, this.getPolicy(principal), this.now())) return;
+    return { mime: row.audio_mime, data: row.audio_data };
+  }
+
   forDelivery(event: ProactiveEvent) {
     // A reconnect or slow subscriber can reach a previously spoken event after quiet hours begin.
-    if ((event.speechText === undefined && event.audio === undefined) ||
-      !mustBeQuiet(event.urgency, this.getPolicy(event.principalId), this.now())) return event;
-    const { speechText: _speech, audio: _audio, ...visual } = event;
+    if (event.speechText === undefined && event.audio === undefined && event.audioRef === undefined) return event;
+    if (!event.quietDowngraded && !mustBeQuiet(event.urgency, this.getPolicy(event.principalId), this.now())) return event;
+    const { speechText: _speech, audio: _audio, audioRef: _audioRef, ...visual } = event;
     return { ...visual, quietDowngraded: true };
+  }
+
+  forStreamDelivery(event: ProactiveEvent) {
+    const { audio, ...payload } = this.forDelivery(event);
+    return audio ? { ...payload, audioRef: `/v1/events/${encodeURIComponent(event.id)}/audio?principal=${encodeURIComponent(event.principalId)}` }
+      : payload;
   }
 }

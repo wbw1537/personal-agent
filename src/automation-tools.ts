@@ -2,7 +2,7 @@ import { defineTool } from '@earendil-works/pi-coding-agent';
 import Type from 'typebox';
 import type { TProperties } from 'typebox';
 import { automationError, type AutomationStore, ruleModes, scheduleKinds } from './automation.js';
-import { triggerDecisions, urgencies } from './contract.js';
+import { proactiveChannels, triggerDecisions, urgencies } from './contract.js';
 
 const object = <T extends TProperties>(properties: T) =>
   Type.Object(properties, { additionalProperties: false });
@@ -88,15 +88,17 @@ export function automationTools(store: AutomationStore, principal: string, signa
     }),
     defineTool({
       name: 'notify_user', label: 'Notify user',
-      description: 'Deliver a proactive notification. Use critical for genuinely urgent events. Quiet hours and the hourly budget are enforced. An empty speakText requests silent delivery.',
+      description: 'Deliver a proactive notification. astrbot is the default and primary trusted QQ/chat archival channel. Add or use surface for the HomeView screen/speaker when HomeView presence or Home Assistant context indicates the user is available, or when on-screen or spoken delivery is appropriate. Use critical for genuinely urgent events. Quiet hours and the hourly budget are enforced. An empty speakText requests silent delivery.',
       parameters: object({
         urgency, title: Type.Optional(string(160)), text: string(3000), speakText: Type.Optional(string(500, 0)),
-        channels: Type.Optional(Type.Array(string(64), { minItems: 1, maxItems: 8 })),
+        channels: Type.Optional(Type.Array(Type.Union(proactiveChannels.map(v => Type.Literal(v))), { minItems: 1, maxItems: 2 })),
+        dedupeKey: Type.Optional(string(160)),
+        dedupeWindowSeconds: Type.Optional(Type.Integer({ minimum: 0, maximum: 86400 })),
       }),
       async execute(_id, input) {
         return perform(async signal => {
           const receipt = await store.notify(principal, input, signal);
-          onNotified?.(input.text);
+          if (!receipt.deduped) onNotified?.(input.text);
           return receipt;
         });
       },

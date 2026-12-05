@@ -217,7 +217,10 @@ and TLS fixtures.
   colon-separated segment. The fallback is `HOMEVIEW_DEFAULT_PRINCIPAL` or
   `wbw1537`. Use credential-free event payloads. The response reports the
   admission decision and audit ID. `accepted: true` means `queued_auto`.
-  The background turn can finish after the response.
+  The background turn can finish after the response. A background subagent
+  retries a model error once after 30 seconds. A final failure logs the
+  source, kind, rule and event IDs, error category, attempt count, and any
+  sanitized model detail.
 - **Agent-managed automation.** Ask the Personal Agent to create or edit
   schedules, pause them, inspect trigger history, or tune rules and attention
   settings. Schedules start empty. The initial Codex and HA rules are ordinary
@@ -227,17 +230,25 @@ and TLS fixtures.
   occurrence. A matching rule for `schedule.fired` can change admission.
   Schedules, rules, policy and recent history live in `automation.sqlite3`
   in the memory directory, or in SQLite memory for ephemeral operation.
-- **L2 notification delivery.** `notify_user` sends text and optional speech. An explicit empty `speakText` requests silence.
+- **L2 notification delivery.** `notify_user` defaults to `astrbot` for trusted
+  QQ/chat delivery. Add or select `surface` for the HomeView screen and optional
+  speech. An explicit empty `speakText` requests silence. A `dedupeKey` reuses
+  the prior receipt for the same principal and key without spending the hourly
+  budget. `dedupeWindowSeconds` defaults to six hours and accepts `0` to disable
+  the lookup.
   Quiet hours preserve visual delivery and suppress non-critical speech.
   The rolling hourly budget counts low and normal notifications, including
   silent deliveries. Equal quiet-hour endpoints disable the quiet window.
   Resetting the policy deletes overrides and restores the default guardrails.
 - **L3 event stream.** Use the Agent bearer on `GET /v1/events/stream`.
   Select a principal with `?principal=<id>` or use the default principal.
+  Filter delivery with `?channel=surface` or `?channels=surface,astrbot`.
   Connections without a cursor receive live events. Reconnect with
   `Last-Event-ID` (or `?after=<seq>`) to replay newer events from the last
   200 notifications. Each `proactive` event carries its sequence, text,
-  channels and any available audio. Replay honors current quiet hours.
+  channels and an `audioRef` when audio is available. Fetch that URL with the
+  same authentication to receive `{ "mime": "...", "data": "<base64>" }`.
+  Replay and audio fetches both honor current quiet hours.
 
 ## Memory and telemetry
 

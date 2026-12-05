@@ -706,12 +706,23 @@ test('a queued HTTP disconnect is logged and never executes', async t => {
   assert.equal(JSON.parse(String(log.mock.calls[0]?.arguments[0])).status, 499);
 });
 
+test('turn error details redact credentials and fit on one bounded line', () => {
+  const error = new AgentTurnError('model_error',
+    'Upstream 503\r\nBearer bearer-fixture TOKEN=token-fixture\n"secret": "quoted fixture" ' +
+    'password: \'password fixture\' nested_api_key=api-key-fixture\u2028' + 'x'.repeat(250));
+  assert.equal(error.message, 'model_error');
+  assert.equal(error.detail?.length, 200);
+  assert.match(error.detail!, /^Upstream 503 Bearer \[redacted\]/);
+  assert.doesNotMatch(error.detail!, /fixture|[\r\n\u2028]/);
+  assert.equal(new AgentTurnError('timeout', '\n\t ').detail, undefined);
+});
+
 test('turn errors map to safe status bodies and structured logs', async t => {
   const privateText = 'fixture client text and hidden detail';
   const log = t.mock.method(console, 'error', () => {});
   const run: Runner = async input => {
     if (input.text === privateText) throw new Error('internal stack and ' + privateText);
-    throw new AgentTurnError(input.text as AgentTurnError['category']);
+    throw new AgentTurnError(input.text as AgentTurnError['category'], 'private upstream message token=fixture-internal-token');
   };
   const server = agentServer(run, token);
   const port = await listen(server);
@@ -727,7 +738,7 @@ test('turn errors map to safe status bodies and structured logs', async t => {
     assert.equal(response.status, status);
     assert.deepEqual(await response.json(), { error: label });
     const logged = String(log.mock.calls.at(-1)?.arguments[0]);
-    assert.doesNotMatch(logged, /hidden detail|internal stack|fixture-internal-token/);
+    assert.doesNotMatch(logged, /hidden detail|internal stack|fixture-internal-token|private upstream message/);
     const { durationMs, ...data } = JSON.parse(logged);
     assert.ok(Number.isInteger(durationMs) && durationMs >= 0);
     assert.deepEqual(data, { event: 'turn_error', category, status, principalId: 'owner' });
