@@ -1209,6 +1209,54 @@ test('MCP validates each endpoint and AnySearch uses its JSON request and result
   assert.equal(requests, replies.length);
 });
 
+test('DeepSeek search uses /v1/tools/search contract, fallback DeepSeek key, and summary excerpts', async t => {
+  await assert.rejects(
+    webSearchToolFromEnv({ HOMEVIEW_WEB_SEARCH_PROVIDER: 'deepseek' }),
+    /Configure HOMEVIEW_WEB_SEARCH_API_KEY or HOMEVIEW_PI_DEEPSEEK_API_KEY/,
+  );
+  const seen: { auth?: string; body?: unknown }[] = [];
+  const search = createServer(async (req, res) => {
+    seen.push({ auth: req.headers.authorization, body: await readJson(req) });
+    if (seen.length === 2) {
+      res.statusCode = 429;
+      return res.end('rate limit');
+    }
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({
+      results: [
+        { rerank_score: 2.5, title: 'DS Result', url: 'https://deepseek.example/doc', snippet: 'short', summary: 'model summary', content: '' },
+        { rerank_score: 1.9, title: 'Fallback Snippet', url: 'https://deepseek.example/s', snippet: 'snippet fallback', summary: '', content: '' },
+        { title: 'Blocked', url: 'javascript:alert(1)', snippet: 'bad', summary: 'bad' },
+      ],
+    }));
+  });
+  t.after(() => search.close());
+  const url = 'http://127.0.0.1:' + await listen(search) + '/v1/tools/search';
+  const bind = await webSearchToolFromEnv({
+    HOMEVIEW_WEB_SEARCH_PROVIDER: 'deepseek',
+    HOMEVIEW_WEB_SEARCH_URL: url,
+    HOMEVIEW_PI_DEEPSEEK_API_KEY: 'ds-fallback-key',
+  });
+  const signal = AbortSignal.timeout(5000);
+  const tool = bind!(() => signal);
+  const longQuery = '  ' + 'q'.repeat(150) + '  ';
+  const first = await tool.execute('ds-1', { query: longQuery, limit: 3 }, signal, undefined, {} as never);
+  assert.equal(first.isError, undefined);
+  assert.deepEqual(JSON.parse(first.content[0]!.text), {
+    untrusted: true,
+    results: [
+      { title: 'DS Result', url: 'https://deepseek.example/doc', snippet: 'model summary' },
+      { title: 'Fallback Snippet', url: 'https://deepseek.example/s', snippet: 'snippet fallback' },
+    ],
+  });
+  assert.deepEqual(seen[0], {
+    auth: 'Bearer ds-fallback-key',
+    body: { query: 'q'.repeat(128), count: 3, need_content: false },
+  });
+  const second = await tool.execute('ds-2', { query: 'rate limited' }, signal, undefined, {} as never);
+  assert.equal(second.isError, true);
+});
+
 test('foreground state updates append hidden snapshots with an unchanged system and tool prefix', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'homeview-state-turn-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

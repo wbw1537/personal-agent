@@ -11,21 +11,34 @@ const parameters = Type.Object({
 const object = (value: unknown) =>
   value !== null && typeof value === 'object' ? value as Record<string, unknown> : undefined;
 const clip = (value: unknown, max: number) => typeof value === 'string' ? value.slice(0, max) : '';
+const nonEmpty = (value: unknown) => typeof value === 'string' && value.trim() ? value : undefined;
 const failed = () => ({
   content: [{ type: 'text' as const, text: 'Web search is unavailable.' }], details: {}, isError: true,
 });
+const defaultEndpoints: Record<string, string> = {
+  anysearch: 'https://api.anysearch.com/v1/search',
+  deepseek: 'https://api.deepseek.com/v1/tools/search',
+};
 
 export async function webSearchToolFromEnv(env: NodeJS.ProcessEnv) {
   const provider = env.HOMEVIEW_WEB_SEARCH_PROVIDER;
   if (!provider && !env.HOMEVIEW_WEB_SEARCH_URL) return;
-  if (provider && provider !== 'anysearch' && provider !== 'json') throw new Error('Invalid HOMEVIEW_WEB_SEARCH_PROVIDER');
-  const endpoint = env.HOMEVIEW_WEB_SEARCH_URL || (provider === 'anysearch' && 'https://api.anysearch.com/v1/search');
+  if (provider && provider !== 'anysearch' && provider !== 'deepseek' && provider !== 'json') {
+    throw new Error('Invalid HOMEVIEW_WEB_SEARCH_PROVIDER');
+  }
+  const endpoint = env.HOMEVIEW_WEB_SEARCH_URL || (provider ? defaultEndpoints[provider] : undefined);
   if (!endpoint) throw new Error('Configure HOMEVIEW_WEB_SEARCH_URL');
   const url = new URL(endpoint);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href.includes('#')) {
     throw new Error('Invalid HOMEVIEW_WEB_SEARCH_URL');
   }
-  const key = await credential(env, 'HOMEVIEW_WEB_SEARCH_API_KEY', 'homeview-web-search-api-key');
+  const key = await credential(env, 'HOMEVIEW_WEB_SEARCH_API_KEY', 'homeview-web-search-api-key')
+    ?? (provider === 'deepseek'
+      ? await credential(env, 'HOMEVIEW_PI_DEEPSEEK_API_KEY', 'homeview-pi-deepseek-api-key')
+      : undefined);
+  if (provider === 'deepseek' && !key) {
+    throw new Error('Configure HOMEVIEW_WEB_SEARCH_API_KEY or HOMEVIEW_PI_DEEPSEEK_API_KEY');
+  }
 
   return (permitted: () => AbortSignal | undefined) => defineTool({
     name: 'web_search', label: 'Search the web',
@@ -33,13 +46,19 @@ export async function webSearchToolFromEnv(env: NodeJS.ProcessEnv) {
     parameters,
     async execute(_id, { query, limit = 5 }, signal) {
       const turn = permitted();
-      if (!turn || turn.aborted || !query.trim()) return failed();
+      const trimmed = query.trim();
+      if (!turn || turn.aborted || !trimmed) return failed();
       try {
+        const body = provider === 'anysearch'
+          ? { query, max_results: limit, format: 'json' }
+          : provider === 'deepseek'
+            ? { query: trimmed.slice(0, 128), count: limit, need_content: false }
+            : { query, limit };
         const response = await fetch(url, {
           method: 'POST', redirect: 'error',
           signal: AbortSignal.any([turn, AbortSignal.timeout(8000), ...(signal ? [signal] : [])]),
           headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) },
-          body: JSON.stringify(provider === 'anysearch' ? { query, max_results: limit, format: 'json' } : { query, limit }),
+          body: JSON.stringify(body),
         });
         if (!response.ok) {
           await response.body?.cancel();
@@ -53,8 +72,10 @@ export async function webSearchToolFromEnv(env: NodeJS.ProcessEnv) {
           const item = object(result);
           const link = clip(item?.url, 2048);
           if (!/^https?:\/\//i.test(link)) return [];
-          return [{ title: clip(item?.title, 200), url: link,
-            snippet: clip(item?.snippet ?? item?.content, 600) }];
+          const excerpt = provider === 'deepseek'
+            ? nonEmpty(item?.summary) ?? item?.snippet ?? item?.content
+            : item?.snippet ?? item?.content;
+          return [{ title: clip(item?.title, 200), url: link, snippet: clip(excerpt, 600) }];
         });
         return { content: [{ type: 'text', text: JSON.stringify({ untrusted: true, results: snippets }) }], details: {} };
       } catch {

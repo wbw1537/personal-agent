@@ -86,7 +86,7 @@ tools are disabled.
 | Knowledge | `HOMEVIEW_MCP_KNOWLEDGE_URL` | `HOMEVIEW_MCP_KNOWLEDGE_TOKEN` | `homeview-mcp-knowledge-token` |
 | Email | `HOMEVIEW_MCP_EMAIL_URL` | `HOMEVIEW_MCP_EMAIL_TOKEN` | `homeview-mcp-email-token` |
 | Sandbox Bash | `HOMEVIEW_SANDBOX_URL` | `HOMEVIEW_SANDBOX_TOKEN` | `homeview-sandbox-token` |
-| Web search | `HOMEVIEW_WEB_SEARCH_URL` | `HOMEVIEW_WEB_SEARCH_API_KEY` (optional) | `homeview-web-search-api-key` |
+| Web search | `HOMEVIEW_WEB_SEARCH_URL` | `HOMEVIEW_WEB_SEARCH_API_KEY` (optional; `deepseek` falls back to `HOMEVIEW_PI_DEEPSEEK_API_KEY`) | `homeview-web-search-api-key` (or `homeview-pi-deepseek-api-key`) |
 
 Native Pi MCP discovers tools exposed by the configured endpoints. The
 endpoint tokens control access. Default `HOMEVIEW_MCP_EXPOSURE=hybrid` exposes
@@ -98,12 +98,16 @@ the current session's connection when available.
 
 Sandbox Bash runs in `/workspace` through a private HTTP or HTTPS endpoint.
 With no Sandbox URL the `bash` tool is absent. For web search, setting
-`HOMEVIEW_WEB_SEARCH_PROVIDER=anysearch` selects the provider's default
-endpoint, and `HOMEVIEW_WEB_SEARCH_URL` can override it. For a generic JSON
-service, set the URL alone or use `HOMEVIEW_WEB_SEARCH_PROVIDER=json`. The
-generic endpoint accepts a POST body with `query` and `limit`, and returns a
-`results` array with `title`, `url` and `snippet` fields. Search output is
-bounded and marked untrusted. [AnySearch Search API](https://www.anysearch.com/docs/api-endpoints/v1-search)
+`HOMEVIEW_WEB_SEARCH_PROVIDER=deepseek` selects DeepSeek's Search API
+(`https://api.deepseek.com/v1/tools/search`, falling back to
+`HOMEVIEW_PI_DEEPSEEK_API_KEY` / `homeview-pi-deepseek-api-key` if
+`HOMEVIEW_WEB_SEARCH_API_KEY` is unset), `HOMEVIEW_WEB_SEARCH_PROVIDER=anysearch`
+selects AnySearch's default endpoint, and `HOMEVIEW_WEB_SEARCH_URL` can
+override either. For a generic JSON service, set the URL alone or use
+`HOMEVIEW_WEB_SEARCH_PROVIDER=json`. The generic endpoint accepts a POST body
+with `query` and `limit`, and returns a `results` array with `title`, `url` and
+`snippet` fields. Search output is bounded and marked untrusted.
+[AnySearch Search API](https://www.anysearch.com/docs/api-endpoints/v1-search)
 
 Each principal has one active Pi run. Other requests for that principal queue
 by priority and arrival order and receive their own outputs. Waiting foreground
