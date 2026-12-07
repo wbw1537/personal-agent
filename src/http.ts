@@ -12,6 +12,7 @@ import { consoleStatic } from './console-static.js';
 import { PrincipalMailbox } from './mailbox.js';
 import { privateMemoryDirectory } from './private-storage.js';
 import { OrderedSpeechPipeline } from './speech-pipeline.js';
+import { defaultSubagentStallTimeoutMs, stallWatchdog } from './stall-watchdog.js';
 import { normalizeTrigger, startTriggers } from './triggers.js';
 import { abortError, AgentTurnError, ModelSelectionError, resolveReplyModes } from './turn.js';
 
@@ -43,7 +44,7 @@ async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: 
   const speechStop = new AbortController();
   const disconnect = () => controller.abort();
   res.once('close', disconnect);
-  const deadline = setTimeout(() => controller.abort(new DOMException('Turn timed out', 'TimeoutError')), timeoutMs);
+  const watchdog = stallWatchdog(controller, timeoutMs);
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store',
     Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
@@ -79,6 +80,8 @@ async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: 
         if (type === 'superseded') completeSuperseded({ ...event.output, superseded: true });
         return;
       }
+      watchdog.progress(type === 'activity' ? event.waitMs : 0);
+      if (type === 'activity') return;
       if (type === 'meta') {
         if (turnId) return;
         turnId = event.turnId;
@@ -108,7 +111,7 @@ async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: 
     send('error', { category, message: category === 'capacity' ? 'Agent busy' : 'Agent model unavailable' });
   } finally {
     clearInterval(keepalive);
-    clearTimeout(deadline);
+    watchdog.stop();
     res.off('close', disconnect);
     if (!res.destroyed) res.end();
   }
@@ -201,7 +204,7 @@ export function parseJsonTurnTimeoutMs(value: string | number = 120_000) {
   return timeoutMs;
 }
 
-export function parseSubagentTimeoutMs(value: string | number = 180_000) {
+export function parseSubagentTimeoutMs(value: string | number = defaultSubagentStallTimeoutMs) {
   const timeoutMs = Number(value);
   if ((typeof value === 'string' && !/^\d+$/.test(value)) || !Number.isInteger(timeoutMs) || timeoutMs < 10_000 || timeoutMs > 600_000) {
     throw new Error('Invalid HOMEVIEW_SUBAGENT_TIMEOUT_MS, expected integer milliseconds from 10000 to 600000');
@@ -224,7 +227,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
   }
   const sseTurnTimeoutMs = parseSseTurnTimeoutMs(options.sseTurnTimeoutMs);
   const jsonTurnTimeoutMs = parseJsonTurnTimeoutMs(options.jsonTurnTimeoutMs);
-  const subagentTimeoutMs = parseSubagentTimeoutMs(options.subagentTimeoutMs);
+  const subagentTimeoutMs = options.subagentTimeoutMs === undefined ? undefined : parseSubagentTimeoutMs(options.subagentTimeoutMs);
   const allowedOrigins = parseAllowedOrigins(options.allowedOrigins ?? process.env.HOMEVIEW_ALLOWED_ORIGINS);
   const consoleAuthMode = parseConsoleAuthMode(options.consoleAuthMode ?? process.env.HOMEVIEW_CONSOLE_AUTH_MODE, allowedOrigins);
   const httpsOrigin = [...allowedOrigins].some(origin => origin.startsWith('https:'));

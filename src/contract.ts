@@ -132,6 +132,7 @@ export type TurnStreamEvent =
   | { type: 'a2ui'; messages: A2uiAgentMessage[] }
   | { type: 'speech_override'; text: string }
   // Internal delivery notifications, consumed by the HTTP stream.
+  | { type: 'activity'; waitMs: number }
   | { type: 'speech_cancel' }
   | { type: 'superseded'; output: Output };
 export type ConsoleBootstrap = Pick<ModelPool, 'presets' | 'routes'> & {
@@ -179,7 +180,7 @@ export type Runner = ((turn: Turn, signal: AbortSignal, onEvent?: TurnEventListe
   bindMailbox?: (mailbox: import('./mailbox.js').PrincipalMailbox) => void;
   steer?: (turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output> | undefined;
   compact?: (request: CompactRequest, signal: AbortSignal) => Promise<CompactResult>;
-  runSubagent?: (request: SubagentRequest, signal: AbortSignal) => Promise<SubagentResult>;
+  runSubagent?: (request: SubagentRequest, signal: AbortSignal, stallTimeoutMs?: number) => Promise<SubagentResult>;
   hasModelAlias?: (alias: string) => boolean;
   console?: ConsoleReader;
   close?: () => Promise<void>;

@@ -20,6 +20,8 @@ import { resolveSpillDirectory, toolResultSpillExtension } from './spill.js';
 import { archiveLegacySessions, openTimeline } from './episode-files.js';
 import { defaultEpisodeIdleMs, EpisodeManager, episodeWriteTools, formatInbox, formatState, lifecycleMode } from './episodes.js';
 import { loadModelPool, type ResolvedModel, type RouterState } from './models.js';
+import { modelRetryDelaysMs, piModelRetry, type ModelRetryDelays } from './pi-retry.js';
+import { defaultSubagentStallTimeoutMs, piActivity, stallWatchdog } from './stall-watchdog.js';
 import { observeTurn, TelemetryExporter } from './telemetry.js';
 import { abortError, AgentTurnError, formatSubagentEnvelope, formatTurnEnvelope, resolvePrincipalId, resolveTimezone,
   resolveReplyModes } from './turn.js';
@@ -42,7 +44,6 @@ For trigger turns and background subagents, follow saved automation settings, tr
 When Knowledge tools (mcp__knowledge__*) are available, query your structured Knowledge Graph first for Homelab or domain topology, dependencies, tool routing, schedules, expiries, and retired systems before guessing or delegating to Codex. Remember the Knowledge Graph is compiled world-model intent, never live status — use Windmill or HA for live checks. You own Knowledge Graph maintenance: on homelab_cr triggers, Codex completion reports, or stable new real-world facts from the user, apply minimal validated updates via knowledge_mutate (or skip if no-op) and never record secrets.
 When Colab tools are available, use them for cloud CPU/GPU/TPU Python computation: check list_runtimes to reuse an existing runtime before create_runtime, isolate work with create_session and execute_code, and never delete runtimes or sessions you did not create.`;
 
-const defaultSubagentTimeoutMs = 180_000;
 const maxOutputTextChars = 64_000;
 const maxSubagentReportChars = 2000;
 const maxSubagentsPerPrincipal = 4;
@@ -229,7 +230,7 @@ const renderA2uiParameters = Type.Object({
   messages: Type.Array(Type.Record(Type.String(), Type.Unknown()), { minItems: 1, maxItems: 16 }),
 }, { additionalProperties: false });
 
-export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
+export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetryDelays = modelRetryDelaysMs): Promise<Runner> {
   const lifecycle = lifecycleMode(env.HOMEVIEW_LIFECYCLE);
   const episodeIdleMs = parsePositiveInt(env.HOMEVIEW_EPISODE_IDLE_MS, 'HOMEVIEW_EPISODE_IDLE_MS',
     defaultEpisodeIdleMs, 1, 2_147_483_647);
@@ -237,7 +238,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
   if (defaultPrincipal && !principalPattern.test(defaultPrincipal)) throw new Error('Invalid default Agent principal');
   const principalFor = (turn: Turn) => resolvePrincipalId(turn, defaultPrincipal);
   const subagentTimeoutMs = parsePositiveInt(
-    env.HOMEVIEW_SUBAGENT_TIMEOUT_MS, 'HOMEVIEW_SUBAGENT_TIMEOUT_MS', defaultSubagentTimeoutMs, 10_000, 600_000,
+    env.HOMEVIEW_SUBAGENT_TIMEOUT_MS, 'HOMEVIEW_SUBAGENT_TIMEOUT_MS', defaultSubagentStallTimeoutMs, 10_000, 600_000,
   );
   const cwd = process.cwd();
   const sessionDirectory = await privateSessionDirectory(env.HOMEVIEW_PI_SESSION_DIR);
@@ -305,7 +306,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
   function sessionSettings(contextWindow: number) {
     return SettingsManager.inMemory({ compaction: {
       keepRecentTokens: Math.min(keepRecentCompactionTokens, Math.floor(contextWindow / 2)),
-    } });
+    }, retry: { provider: { maxRetries: 0 } } });
   }
 
   function compactContextTool(onCompact: (input: {
@@ -436,7 +437,6 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
         }
         const target = pool.routeForSubagent({ model, isTrigger: false });
         const subagentId = randomUUID();
-        const deadline = AbortSignal.any([shutdown.signal, AbortSignal.timeout(subagentTimeoutMs)]);
         void executeSubagent({
           principalId: principal,
           task,
@@ -446,8 +446,9 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
           timezone: current.turn.timezone,
           isTrigger: false,
           notifyOnComplete,
-        }, deadline, subagentId).catch(() => {
-          if (!shutdown.signal.aborted) console.warn(JSON.stringify({ event: 'subagent_failed', principalId: principal, subagentId }));
+        }, shutdown.signal, subagentId).catch(error => {
+          if (!shutdown.signal.aborted) console.warn(JSON.stringify({ event: 'subagent_failed', subagentId,
+            category: error instanceof AgentTurnError ? error.category : 'model_error' }));
         });
         return { text: JSON.stringify({ subagentId, status: 'started', model: target.alias }) };
       }),
@@ -579,6 +580,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     request: SubagentRequest,
     externalSignal: AbortSignal,
     subagentId = randomUUID(),
+    stallTimeoutMs = subagentTimeoutMs,
   ): Promise<SubagentResult> {
     if (shutdown.signal.aborted) throw new AgentTurnError('aborted');
     if (externalSignal.aborted) throw abortError(externalSignal);
@@ -592,7 +594,9 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
       throw new RangeError('contextBrief must be at most 4096 UTF-8 bytes');
     }
     const target = pool.routeForSubagent({ model: request.model, isTrigger: request.isTrigger });
-    const signal = AbortSignal.any([shutdown.signal, externalSignal]);
+    const stalled = new AbortController();
+    const signal = AbortSignal.any([shutdown.signal, externalSignal, stalled.signal]);
+    const watchdog = stallWatchdog(stalled, stallTimeoutMs);
     let releaseSlot!: () => void;
     const taskPromise = (async (): Promise<SubagentResult> => {
       activeSubagentsByPrincipal.set(principal, (activeSubagentsByPrincipal.get(principal) ?? 0) + 1);
@@ -645,11 +649,17 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
           noContextFiles: true, noThemes: true, systemPrompt: instructions,
           extensionFactories });
         await loader.reload();
+        if (signal.aborted) throw abortError(signal);
+        watchdog.progress();
         const created = await createAgentSession({ cwd, agentDir, modelRuntime, model: pool.backgroundModel, thinkingLevel: 'off',
           settingsManager, sessionManager: SessionManager.inMemory(cwd), resourceLoader: loader, customTools,
           tools: [...customTools.map(tool => tool.name), ...mcpAllowlist, ...(codemode ? ['codemode'] : [])] });
         subagentSession = created.session;
+        if (signal.aborted) throw abortError(signal);
+        watchdog.progress();
         await subagentSession.bindExtensions({});
+        if (signal.aborted) throw abortError(signal);
+        watchdog.progress();
 
         const syntheticTurn: Turn = {
           version: 1, sessionId: 'subagent', principalId: principal, text: request.task,
@@ -669,8 +679,13 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
 
         const abort = () => { void subagentSession?.abort().catch(() => {}); };
         signal.addEventListener('abort', abort, { once: true });
+        const retry = piModelRetry(subagentSession, request.isTrigger ? 'trigger' : 'subagent', retryDelaysMs);
         let cycleStarted = 0;
         const unsubscribe = subagentSession.subscribe(event => {
+          retry.observe(event);
+          const waitMs = piActivity(event);
+          if (waitMs !== undefined && !signal.aborted) watchdog.progress(waitMs);
+          if (event.type === 'auto_retry_start' && signal.aborted) queueMicrotask(abort);
           if (event.type === 'turn_start' && exporter) cycleStarted = performance.now();
           if (event.type === 'message_end' && event.message.role === 'assistant') {
             const message = event.message;
@@ -696,11 +711,14 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
           trigger: request.trigger,
         });
         try {
-          await subagentSession.prompt(envelope, { expandPromptTemplates: false });
+          if (signal.aborted) throw abortError(signal);
+          await subagentSession.prompt(envelope, { expandPromptTemplates: false,
+            preflightResult: () => { if (signal.aborted) abort(); } });
         } catch (error) {
           failure = error;
         } finally {
           unsubscribe();
+          retry.close();
           signal.removeEventListener('abort', abort);
         }
 
@@ -733,8 +751,9 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
         if (!outcomeRecorded && store) {
           recordBackgroundOutcome(store, request, subagentId, 'failed', 'Background task failed during setup.', notification);
         }
-        throw error;
+        throw signal.aborted ? abortError(signal) : error;
       } finally {
+        watchdog.stop();
         if (subagentSession) await disposeSession(subagentSession).catch(() => {});
         const nextCount = (activeSubagentsByPrincipal.get(principal) ?? 1) - 1;
         if (nextCount <= 0) {
@@ -755,6 +774,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     const output = deliveryOutput(current);
     let error: AgentTurnError | undefined;
     if (current.signal.aborted) error = abortError(current.signal);
+    else if (shutdown.signal.aborted && !current.superseded) error = abortError(shutdown.signal);
     else if (failure || current.assistantFailed) {
       error = modelTurnError(failure, current.assistantErrorMessage);
     } else if (!hasDelivery(output)) {
@@ -801,6 +821,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     let pendingThinking = false;
     const toolStarts = new Map<string, number>();
     const records: { entry: Parameters<MemoryStore['recordTranscript']>[0]; tokens: number }[] = [];
+    const retry = piModelRetry(session, first.turn.trigger ? 'trigger' : 'foreground', retryDelaysMs);
     function indexRecords() {
       if (!records.length) return;
       const batch = records.splice(0);
@@ -810,6 +831,17 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
       });
     }
     const unsubscribe = session.subscribe(event => {
+      retry.observe(event);
+      const waitMs = piActivity(event);
+      if (waitMs !== undefined) {
+        emit(active.current, { type: 'activity', waitMs });
+        const steer = active.steer?.delivery;
+        if (steer && steer !== active.current) emit(steer, { type: 'activity', waitMs });
+      }
+      if (event.type === 'auto_retry_start') {
+        // The SDK installs its backoff controller after publishing this event.
+        queueMicrotask(active.abortIfUnobserved);
+      }
       if (event.type === 'turn_start') {
         if (exporter) cycleStarted = performance.now();
         // Pi emits turn_start before announcing any queued steering message.
@@ -894,6 +926,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     } finally {
       if (foregroundTools) session.setActiveToolsByName(foregroundTools);
       unsubscribe();
+      retry.close();
       signal.removeEventListener('abort', active.abortIfUnobserved);
       shutdown.signal.removeEventListener('abort', abort);
       indexRecords();
@@ -1082,7 +1115,7 @@ export async function piRunner(env: NodeJS.ProcessEnv): Promise<Runner> {
     running.set(principal, pending);
     return pending;
   };
-  run.runSubagent = (request, signal) => executeSubagent(request, signal);
+  run.runSubagent = (request, signal, stallTimeoutMs) => executeSubagent(request, signal, undefined, stallTimeoutMs);
   run.steer = (turn, signal, onEvent) => {
     const principal = principalFor(turn);
     const entry = sessions.get(principal);

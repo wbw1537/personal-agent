@@ -4,12 +4,12 @@ import { createServer, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as immediate, setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { AutomationStore, type TriggerJob } from '../src/automation.js';
-import type { ProactiveEvent, Runner } from '../src/contract.js';
+import type { ProactiveEvent, Runner, Turn } from '../src/contract.js';
 import { agentServer, parseJsonTurnTimeoutMs, parseSubagentTimeoutMs } from '../src/http.js';
 import { loadModelPool } from '../src/models.js';
 import { MemoryManager } from '../src/memory.js';
@@ -130,7 +130,8 @@ test('HTTP foreground routes shared voice and text aliases and skips cross-provi
     },
   }));
 
-  const run = await piRunner({ HOMEVIEW_PI_MODELS_FILE: modelsFile, HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_SESSION_DIR: modelsDir, K: 'fixture-key' });
+  const run = await piRunner({ HOMEVIEW_PI_MODELS_FILE: modelsFile, HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_SESSION_DIR: modelsDir,
+    K: 'fixture-key' }, [1, 2, 3]);
   t.after(() => run.close?.());
   const base = await listen(t, agentServer(run, token));
   const post = (body: object, headers = agentAuth) => fetch(base + '/v1/turn', {
@@ -471,96 +472,209 @@ test('custom triggers start isolated and only notified outcomes reach the foregr
   assert.deepEqual(stored.listUnseenInbox('wbw1537'), []);
 });
 
-test('Pi preserves sanitized provider error detail in both lanes and trigger dispatch retries only once', async t => {
+test('Pi preserves sanitized provider error detail and skips HTTP 400 retries in both lanes', async t => {
   const apiKey = 'fixture-bare-model-credential';
-  let recovered = false;
+  let requests = 0;
   const provider = createServer(async (req, res) => {
-    const body = await readJson(req);
-    const prompt = plain(body.messages.at(-1).content);
-    if (prompt.includes('recovery') && recovered) return sseReply(res, body.model, 'Recovered.');
-    if (prompt.includes('recovery')) recovered = true;
+    await readJson(req);
+    requests++;
     res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-      error: { message: `Fixture provider error\nBearer bearer-fixture api_key=labelled-fixture password="quoted fixture" rejected ${apiKey}` },
+      error: { message: `Fixture provider error says overloaded\nBearer bearer-fixture api_key=labelled-fixture password="quoted fixture" rejected ${apiKey}` },
     }));
   });
   const providerUrl = await listen(t, provider);
   const run = await piRunner({
     HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'failure-fixture',
     HOMEVIEW_PI_API_KEY: apiKey, HOMEVIEW_PI_BASE_URL: providerUrl + '/v1',
-  });
+  }, [1, 2, 3]);
   t.after(() => run.close!());
   const expectDetail = (detail: string | undefined) => {
     assert.match(detail!, /400.*Fixture provider error/);
     assert.doesNotMatch(detail!, /bearer-fixture|labelled-fixture|quoted fixture|fixture-bare-model-credential|\\n|[\r\n]/);
   };
-  await assert.rejects(run({ version: 1, sessionId: 'test-pi-detail', text: 'Foreground failure',
-    request: 'chat', replyModes: ['text'], state: {} }, AbortSignal.timeout(5000)), error => {
+  const checkError = (error: unknown) => {
     assert(error instanceof AgentTurnError);
     assert.equal(error.category, 'model_error');
     expectDetail(error.detail);
     return true;
-  });
-
-  const store = run.automation!;
-  const warn = t.mock.method(console, 'warn', () => {});
-  const jobs: { eventId?: string; signal: AbortSignal }[] = [];
-  let completed = false;
-  const scheduler = startTriggers(store, new PrincipalMailbox(run), 10_000, async (request, signal) => {
-    jobs.push({ eventId: request.trigger?.eventId, signal });
-    const outcome = await run.runSubagent!(request, signal);
-    if (outcome.summary === 'Recovered.') completed = true;
-    return outcome;
-  }, 5000, 5);
-  t.after(() => scheduler.stop());
-
-  scheduler.enqueue({ event: { principal: 'wbw1537', source: 'codex', kind: 'ticket.completed' },
-    eventId: 'failed-event', ruleId: 'codex.ticket_terminal', priority: 'normal', respectQuietHours: true });
-  const failures = () => warn.mock.calls.flatMap(call => {
-    const log = JSON.parse(String(call.arguments[0]));
-    return log.event === 'background_trigger_failed' ? [log] : [];
-  });
-  await waitFor(() => failures().length === 1);
-  assert.equal(jobs.length, 2);
-  assert.notEqual(jobs[0]?.signal, jobs[1]?.signal);
-  const [{ detail, ...log }] = failures();
-  expectDetail(detail);
-  assert.deepEqual(log, { event: 'background_trigger_failed', source: 'codex', kind: 'ticket.completed',
-    ruleId: 'codex.ticket_terminal', eventId: 'failed-event', category: 'model_error', attempts: 2 });
-
-  scheduler.enqueue({ event: { principal: 'wbw1537', source: 'custom', kind: 'test.recovery' },
-    eventId: 'recovered-event', priority: 'normal', respectQuietHours: true });
-  await waitFor(() => completed);
-  assert.deepEqual(jobs.map(job => job.eventId), ['failed-event', 'failed-event', 'recovered-event', 'recovered-event']);
-  assert.equal(failures().length, 1);
+  };
+  await assert.rejects(run({ version: 1, sessionId: 'test-pi-detail', text: 'Foreground failure',
+    request: 'chat', replyModes: ['text'], state: {} }, AbortSignal.timeout(5000)), checkError);
+  await assert.rejects(run.runSubagent!({ principalId: 'wbw1537', source: 'fixture', task: 'Subagent failure' },
+    AbortSignal.timeout(5000)), checkError);
+  assert.equal(requests, 2);
 });
 
-test('trigger dispatch skips non-model retries and cancels model backoff on shutdown', async t => {
+test('trigger dispatch handles aborted and capacity rejections without retrying', async t => {
   const store = new AutomationStore();
   t.after(() => store.close());
   const warn = t.mock.method(console, 'warn', () => {});
   const calls: string[] = [];
   const runSubagent: NonNullable<Runner['runSubagent']> = async request => {
     calls.push(request.trigger!.kind);
-    throw new AgentTurnError(request.trigger!.kind === 'capacity' ? 'capacity' : 'model_error');
+    throw new AgentTurnError(request.trigger!.kind === 'capacity' ? 'capacity' : 'aborted');
   };
   const mailbox = new PrincipalMailbox(async () => ({ version: 1, text: '' }));
-  const scheduler = startTriggers(store, mailbox, 10_000, runSubagent, 1000, 30);
+  const scheduler = startTriggers(store, mailbox, 10_000, runSubagent);
   t.after(() => scheduler.stop());
   const job = (kind: string): TriggerJob => ({ event: { principal: 'wbw1537', source: 'custom', kind },
     eventId: `${kind}-event`, priority: 'normal', respectQuietHours: true });
-  scheduler.enqueue(job('capacity'));
-  await waitFor(() => warn.mock.callCount() === 1);
-  assert.deepEqual(JSON.parse(String(warn.mock.calls[0]!.arguments[0])), {
-    event: 'background_trigger_failed', source: 'custom', kind: 'capacity', ruleId: null,
-    eventId: 'capacity-event', category: 'capacity', attempts: 1,
+  for (const category of ['capacity', 'aborted']) scheduler.enqueue(job(category));
+  await waitFor(() => warn.mock.callCount() === 2);
+  assert.deepEqual(calls, ['capacity', 'aborted']);
+  assert.deepEqual(warn.mock.calls.map(call => JSON.parse(String(call.arguments[0]))),
+    ['capacity', 'aborted'].map(category => ({ event: 'background_trigger_failed', eventId: `${category}-event`, category })));
+});
+
+const retryScopes = ['foreground', 'subagent', 'trigger'] as const;
+type RetryScope = typeof retryScopes[number];
+const retryTurn: Turn = { version: 1, sessionId: 'test-retry', text: 'Retry fixture',
+  request: 'chat', replyModes: ['text'], state: {} };
+
+async function retryFixture(t: TestContext, scope: RetryScope) {
+  const backoff = [5_000, 10_000, 30_000];
+  const attempted: number[] = [];
+  const retries: number[] = [];
+  const backgroundFailure = Promise.withResolvers<unknown>();
+  t.mock.method(console, 'warn', (message: string) => {
+    const log = JSON.parse(message);
+    if (log.event === 'model_retry') {
+      assert.deepEqual(log, { event: 'model_retry', scope, category: 'model_error', retry: retries.length + 1,
+        delayMs: backoff[retries.length] });
+      retries.push(log.delayMs);
+    } else if (log.event === 'subagent_failed' || log.event === 'background_trigger_failed') {
+      backgroundFailure.resolve(log.category);
+    }
   });
-  scheduler.enqueue(job('model'));
-  // Let the first rejection enter the abortable retry delay.
-  await Promise.resolve();
-  scheduler.stop();
-  await delay(50);
-  assert.deepEqual(calls, ['capacity', 'model']);
-  assert.equal(warn.mock.callCount(), 1);
+  const provider = createServer(async (req, res) => {
+    const body = await readJson(req) as RecordedRequest;
+    const user = body.messages.findLast(message => message.role === 'user');
+    if (scope === 'subagent' && !plain(user?.content).includes('<subagent_task>')) {
+      return body.messages.at(-1)?.role === 'tool' ? sseReply(res, body.model, 'Dispatched')
+        : sseReply(res, body.model, undefined, [{ name: 'spawn_subagent', args: { task: 'Retry in background' } }]);
+    }
+    attempted.push(body.messages.filter(message => message.role === 'user' && plain(message.content) === plain(user?.content)).length);
+    res.writeHead(503, { 'Content-Type': 'application/json' }).end('{"error":{"message":"Service overloaded"}}');
+  });
+  const providerUrl = await listen(t, provider);
+  const run = await piRunner({
+    HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'retry-fixture',
+    HOMEVIEW_PI_API_KEY: 'fixture-key', HOMEVIEW_PI_BASE_URL: providerUrl + '/v1', HOMEVIEW_SUBAGENT_TIMEOUT_MS: '10000',
+  });
+  t.after(() => run.close!());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const waitForRetry = async (count: number) => {
+    const deadline = AbortSignal.timeout(5000);
+    while (retries.length < count) await immediate(undefined, { signal: deadline });
+    assert.equal(attempted.length, count);
+  };
+  return { run, backoff, attempted, retries, backgroundFailure: backgroundFailure.promise, waitForRetry };
+}
+
+for (const scope of retryScopes) {
+  test(`${scope} retries a transient model failure exactly three times with the configured backoff`, { timeout: 8000 }, async t => {
+    const { run, backoff, attempted, retries, backgroundFailure, waitForRetry } = await retryFixture(t, scope);
+    let failure = backgroundFailure;
+    if (scope === 'foreground') {
+      const base = await listen(t, agentServer(run, token, undefined, { sseTurnTimeoutMs: 10_000 }));
+      const response = await fetch(base + '/v1/turn', {
+        method: 'POST', headers: { ...agentAuth, Accept: 'text/event-stream' }, body: JSON.stringify(retryTurn),
+      });
+      failure = response.text().then(text => {
+        const error = /event: error\ndata: (.+)\n/.exec(text);
+        assert(error);
+        return JSON.parse(error[1]!).category;
+      });
+    } else if (scope === 'subagent') {
+      assert.equal((await run(retryTurn, new AbortController().signal)).text, 'Dispatched');
+    } else {
+      const scheduler = startTriggers(run.automation!, new PrincipalMailbox(run), 10_000, run.runSubagent, 10_000);
+      t.after(() => scheduler.stop());
+      scheduler.enqueue({ event: { principal: 'wbw1537', source: 'custom', kind: 'test.retry' },
+        eventId: 'retry-event', priority: 'normal', respectQuietHours: true });
+    }
+
+    for (const [index, waitMs] of backoff.entries()) {
+      await waitForRetry(index + 1);
+      t.mock.timers.tick(waitMs - 1);
+      await immediate();
+      assert.equal(attempted.length, index + 1);
+      t.mock.timers.tick(1);
+    }
+    assert.equal(await failure, 'model_error');
+    assert.deepEqual(retries, backoff);
+    assert.deepEqual(attempted, [1, 1, 1, 1]);
+  });
+}
+
+for (const scope of retryScopes) {
+  test(`${scope} stops immediately on cancellation during model backoff`, { timeout: 8000 }, async t => {
+    const { run, attempted, retries, waitForRetry } = await retryFixture(t, scope);
+    const controller = new AbortController();
+    let cancel = () => controller.abort();
+    let settled: Promise<unknown>;
+    if (scope === 'foreground') {
+      settled = assert.rejects(run(retryTurn, controller.signal), { category: 'aborted' });
+    } else if (scope === 'subagent') {
+      assert.equal((await run(retryTurn, controller.signal)).text, 'Dispatched');
+      const close = Promise.withResolvers<void>();
+      cancel = () => { close.resolve(run.close!()); };
+      settled = close.promise;
+    } else {
+      const pending = Promise.withResolvers<void>();
+      const scheduler = startTriggers(run.automation!, new PrincipalMailbox(run), 10_000, (request, signal, stallTimeoutMs) => {
+        const task = run.runSubagent!(request, signal, stallTimeoutMs);
+        pending.resolve(assert.rejects(task, { category: 'aborted' }));
+        return task;
+      });
+      cancel = scheduler.stop;
+      t.after(cancel);
+      settled = pending.promise;
+      scheduler.enqueue({ event: { principal: 'wbw1537', source: 'custom', kind: 'test.cancel' },
+        eventId: 'cancel-event', priority: 'normal', respectQuietHours: true });
+    }
+    await waitForRetry(1);
+    cancel();
+    await settled;
+    t.mock.timers.tick(45_000);
+    assert.deepEqual(retries, [5_000]);
+    assert.deepEqual(attempted, [1]);
+  });
+}
+
+test('a subagent completes multiple tool cycles past 180s and a stalled subagent times out', { timeout: 8000 }, async t => {
+  type Reply = { model: string; response: ServerResponse };
+  const replies = Array.from({ length: 4 }, () => Promise.withResolvers<Reply>());
+  let requests = 0;
+  const provider = createServer(async (req, response) => {
+    const body = await readJson(req) as RecordedRequest;
+    replies[requests++]!.resolve({ model: body.model, response });
+  });
+  const providerUrl = await listen(t, provider);
+  const run = await piRunner({
+    HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'stall-fixture',
+    HOMEVIEW_PI_API_KEY: 'fixture-key', HOMEVIEW_PI_BASE_URL: providerUrl + '/v1',
+  });
+  t.after(() => run.close!());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const task = { principalId: 'wbw1537', source: 'fixture', task: 'Check tools', notifyOnComplete: false };
+  const signal = AbortSignal.timeout(5000);
+  const active = run.runSubagent!(task, signal);
+  for (const [index, name] of ['get_surface_state', 'history_search'].entries()) {
+    const { model, response } = await replies[index]!.promise;
+    t.mock.timers.tick(100_000);
+    sseReply(response, model, undefined, [{ name, args: name === 'history_search' ? { query: 'fixture' } : {} }]);
+  }
+  const { model, response } = await replies[2]!.promise;
+  t.mock.timers.tick(100_000);
+  sseReply(response, model, 'Finished after two tools');
+  assert.equal((await active).summary, 'Finished after two tools');
+
+  const stalled = assert.rejects(run.runSubagent!(task, signal), { category: 'timeout' });
+  await replies[3]!.promise;
+  t.mock.timers.tick(180_000);
+  await stalled;
+  assert.equal(requests, 4);
 });
 
 test('timeout parsers, fallback references and heavy route guards validate configuration strictly', async () => {

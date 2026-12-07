@@ -1,0 +1,41 @@
+import type { AgentSession, AgentSessionEvent } from '@earendil-works/pi-coding-agent';
+
+export const modelRetryDelaysMs = [5_000, 10_000, 30_000] as const;
+export type ModelRetryDelays = readonly [number, number, number];
+
+export function piModelRetry(session: AgentSession, scope: 'foreground' | 'subagent' | 'trigger',
+  delaysMs: ModelRetryDelays) {
+  const settings = session.settingsManager;
+  const getRetrySettings = settings.getRetrySettings;
+  let retries = 0;
+  let nonTransient = false;
+  let compacting = false;
+  // Pi 1.6 applies its exponential calculation and then clamps it to maxAgentDelayMs.
+  // Give it the next delay as both values and let Pi own the continuation and abortable sleep.
+  settings.getRetrySettings = () => {
+    const defaults = getRetrySettings.call(settings);
+    if (compacting) return defaults;
+    const delayMs = delaysMs[retries];
+    return { ...defaults, enabled: delayMs !== undefined && !nonTransient, maxRetries: delaysMs.length,
+      ...(delayMs !== undefined && { baseDelayMs: delayMs, maxAgentDelayMs: delayMs }) };
+  };
+
+  function observe(event: AgentSessionEvent) {
+    if (event.type === 'message_end' && event.message.role === 'assistant') {
+      // Pi's provider errors are flattened to text. A 4xx response can include wording
+      // that matches Pi's transient error classifier, even when its status is terminal.
+      const message = event.message.stopReason === 'error' ? event.message.errorMessage : undefined;
+      const status = message?.match(/^(?:(?:HTTP(?: status)?|status(?: code)?)\s*[:=]?\s*)?(4\d\d)\b/i)?.[1]
+        ?? message?.match(/^[^\r\n(]+ \((4\d\d)\):/)?.[1];
+      nonTransient = !!status && status !== '408' && status !== '429';
+    } else if (event.type === 'compaction_start' || event.type === 'compaction_end') {
+      compacting = event.type === 'compaction_start';
+    } else if (event.type === 'auto_retry_start') {
+      retries++;
+      console.warn(JSON.stringify({ event: 'model_retry', scope, category: 'model_error', retry: retries,
+        delayMs: event.delayMs }));
+    }
+  }
+
+  return { observe, close: () => { settings.getRetrySettings = getRetrySettings; } };
+}

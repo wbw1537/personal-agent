@@ -113,11 +113,29 @@ Each principal has one active Pi run. Other requests for that principal queue
 by priority and arrival order and receive their own outputs. Waiting foreground
 turns take precedence over scheduled and webhook turns. The service runs up to four
 principals concurrently and admits up to eight queued requests per principal
-and 32 waiting principals. The deadline includes queue time. Source defaults
-are 120 seconds for JSON and 90 seconds for SSE. Override them with
-`HOMEVIEW_JSON_TURN_TIMEOUT_MS` and `HOMEVIEW_SSE_TURN_TIMEOUT_MS`.
+and 32 waiting principals. The JSON turn deadline includes queue time and
+defaults to 120 seconds (`HOMEVIEW_JSON_TURN_TIMEOUT_MS`). SSE turns use an
+inactivity watchdog controlled by `HOMEVIEW_SSE_TURN_TIMEOUT_MS` (90 seconds
+by default, 180 seconds in the Debian Colab Compose configuration, valid range
+10,000–300,000 ms). It starts when the stream opens, including queue time.
+Turn output, status changes, and internal Pi model and tool activity reset it.
+An idle interval that reaches the threshold ends the SSE turn with a `timeout`
+error. SSE keepalive comments leave the watchdog running.
 Disconnecting removes a queued request. A full mailbox returns HTTP 429 for
 JSON and a `capacity` error event for SSE.
+
+Spawned subagents and trigger subagents use their own inactivity watchdog.
+Set `HOMEVIEW_SUBAGENT_TIMEOUT_MS` to change the threshold (180 seconds by
+default, valid range 10,000–600,000 ms). Pi model and tool activity reset it,
+so an active run can span multiple intervals. Individual tools retain their
+own timeouts.
+
+Foreground Pi turns, spawned subagents, and trigger subagents allow up to
+three retries for transient model errors, with delays of 5s / 10s / 30s. Pi
+resumes at the failed model response and can use a configured fallback model.
+Retry waits extend the inactivity watchdog by the planned delay. Cancellation
+or shutdown ends the wait immediately. Capacity, invalid model selections, and
+HTTP 400 provider responses are terminal.
 
 With `interrupt: true`, an active Pi run can accept one steering request.
 When Pi delivers the steering message, later tool calls use that request's
@@ -151,8 +169,8 @@ and a JSON `data` field. `meta` carries the turn ID, principal, session and
 resolved reply modes. `status` reports queueing, thinking and tool activity.
 `tool_preamble` carries a short progress message before selected foreground
 tools run. Clients can display this separately from the answer. The text uses
-predefined descriptions and excludes tool arguments. Tool execution is bounded
-by the request deadline and cancellation. Foreground and background turns have
+predefined descriptions and excludes tool arguments. Tool execution is subject
+to the turn watchdog and cancellation. Foreground and background turns have
 no limit based on the number of tool calls.
 `text_delta`, `a2ui` and `speech_override` deliver model and tool output as
 it arrives. The stream ends with `done`, which includes the final turn output,
@@ -221,10 +239,9 @@ and TLS fixtures.
   colon-separated segment. The fallback is `HOMEVIEW_DEFAULT_PRINCIPAL` or
   `wbw1537`. Use credential-free event payloads. The response reports the
   admission decision and audit ID. `accepted: true` means `queued_auto`.
-  The background turn can finish after the response. A background subagent
-  retries a model error once after 30 seconds. A final failure logs the
-  source, kind, rule and event IDs, error category, attempt count, and any
-  sanitized model detail.
+  The background turn can finish after the response. Retry logs include the
+  run type, retry number, and delay. A final trigger failure logs the audit ID
+  and error category.
 - **Agent-managed automation.** Ask the Personal Agent to create or edit
   schedules, pause them, inspect trigger history, or tune rules and attention
   settings. Schedules start empty. The initial Codex and HA rules are ordinary

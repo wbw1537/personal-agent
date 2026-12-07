@@ -1,8 +1,8 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import type { z } from 'zod';
 import { quietHoursActive, type AutomationStore, type TriggerJob } from './automation.js';
 import { principalPattern, type Runner, type triggerInput, type Turn } from './contract.js';
 import type { PrincipalMailbox } from './mailbox.js';
+import { defaultSubagentStallTimeoutMs, stallWatchdog } from './stall-watchdog.js';
 import { AgentTurnError } from './turn.js';
 
 export function normalizeTrigger(input: z.infer<typeof triggerInput>, defaultPrincipal: string) {
@@ -18,31 +18,16 @@ export function startTriggers(
   mailbox: PrincipalMailbox,
   tickMs: number,
   runSubagent?: Runner['runSubagent'],
-  subagentTimeoutMs = 180_000,
-  retryDelayMs = 30_000,
+  subagentTimeoutMs?: number,
 ) {
   const shutdown = new AbortController();
   const signal = AbortSignal.any([shutdown.signal, store.signal]);
 
-  async function dispatch(run: (deadline: AbortSignal) => Promise<unknown>, job: TriggerJob, retry: boolean) {
-    for (let attempts = 1; !signal.aborted; attempts++) {
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(subagentTimeoutMs)]);
-      try {
-        await run(deadline);
-        return;
-      } catch (error) {
-        if (signal.aborted) return;
-        const turnError = error instanceof AgentTurnError ? error : undefined;
-        if (retry && attempts === 1 && turnError?.category === 'model_error') {
-          await delay(retryDelayMs, undefined, { signal, ref: false }).catch(() => {});
-          continue;
-        }
-        const { event: { source, kind }, eventId, ruleId } = job;
-        const { category = 'model_error', detail } = turnError ?? {};
-        console.warn(JSON.stringify({ event: 'background_trigger_failed', source, kind, ruleId: ruleId ?? null, eventId,
-          category, ...(detail && { detail }), attempts }));
-        return;
-      }
+  async function dispatch(run: () => Promise<unknown>, eventId: string) {
+    try { await run(); }
+    catch (error) {
+      if (!signal.aborted) console.warn(JSON.stringify({ event: 'background_trigger_failed', eventId,
+        category: error instanceof AgentTurnError ? error.category : 'model_error' }));
     }
   }
 
@@ -64,7 +49,7 @@ export function startTriggers(
       ...(model !== undefined && { model }),
     };
     if (runSubagent) {
-      void dispatch(deadline => runSubagent({
+      void dispatch(() => runSubagent({
         principalId: event.principal,
         task: text,
         source: `trigger:${event.source}:${event.kind}`,
@@ -74,7 +59,7 @@ export function startTriggers(
         isTrigger: true,
         notifyOnComplete: true,
         trigger: triggerMeta,
-      }, deadline), job, true);
+      }, signal, subagentTimeoutMs), eventId);
       return;
     }
     const turn: Turn = {
@@ -84,7 +69,11 @@ export function startTriggers(
       trigger: triggerMeta,
       text,
     };
-    void dispatch(deadline => mailbox.submit(turn, deadline, 'background'), job, false);
+    const stalled = new AbortController();
+    const watchdog = stallWatchdog(stalled, subagentTimeoutMs ?? defaultSubagentStallTimeoutMs);
+    void dispatch(() => mailbox.submit(turn, AbortSignal.any([signal, stalled.signal]), 'background', event => {
+      watchdog.progress(event.type === 'activity' ? event.waitMs : 0);
+    }), eventId).finally(watchdog.stop);
   }
 
   function tick() {

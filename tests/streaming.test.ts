@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { A2UI_BASIC_CATALOG_ID, type A2uiAgentMessage } from '../src/a2ui.js';
 import { audioFromEnv } from '../src/audio.js';
-import type { Runner } from '../src/contract.js';
+import type { Runner, TurnEventListener } from '../src/contract.js';
 import { agentServer, parseSseTurnTimeoutMs } from '../src/http.js';
 import { piRunner } from '../src/pi.js';
 import { OrderedSpeechPipeline, SentenceSplitter } from '../src/speech-pipeline.js';
@@ -324,8 +324,33 @@ test('HOMEVIEW_SSE_TURN_TIMEOUT_MS accepts integer milliseconds within its range
   }
 });
 
-test('a custom SSE turn deadline aborts the runner and emits a timeout error', { timeout: 8000 }, async t => {
+test('SSE completes after more than one stall interval when the turn makes progress', { timeout: 8000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
+  const release = gate();
+  const started = Promise.withResolvers<{ signal: AbortSignal; emit: TurnEventListener }>();
+  const run: Runner = async (_turn, signal, emit) => {
+    started.resolve({ signal, emit: emit! });
+    await release.promise;
+    return { version: 1, text: 'Finished' };
+  };
+  t.after(() => release.resolve());
+  const origin = await listen(t, agentServer(run, token, undefined, { sseTurnTimeoutMs: 10_000 }));
+  const response = await postTurn(origin);
+  const { emit, signal } = await started.promise;
+  t.mock.timers.tick(9_000);
+  emit({ type: 'status', phase: 'thinking' });
+  t.mock.timers.tick(9_000);
+  emit({ type: 'activity', waitMs: 0 });
+  t.mock.timers.tick(9_000);
+  emit({ type: 'text_delta', delta: 'Finished' });
+  assert.equal(signal.aborted, false);
+  release.resolve();
+  assert.deepEqual((await collect(response)).map(frame => frame.name), ['meta', 'status', 'text_delta', 'done']);
+});
+
+test('a stalled SSE turn aborts the runner and emits a timeout error with status 504 in the log', { timeout: 8000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const log = t.mock.method(console, 'error', () => {});
   const sseTurnTimeoutMs = parseSseTurnTimeoutMs('180000');
   const started = Promise.withResolvers<AbortSignal>();
   const run: Runner = async (_turn, signal) => {
@@ -343,6 +368,7 @@ test('a custom SSE turn deadline aborts the runner and emits a timeout error', {
   assert.deepEqual(await collect(response), [
     { name: 'error', data: { category: 'timeout', message: 'Agent model unavailable' } },
   ]);
+  assert.equal(JSON.parse(String(log.mock.calls[0]!.arguments[0])).status, 504);
 });
 
 test('queued SSE turns report their status before executing', { timeout: 8000 }, async t => {
