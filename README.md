@@ -1,13 +1,34 @@
 # Personal Agent
 
-For the current system design, component ownership and development entry points,
-start with the [Personal Agent architecture](https://github.com/wbw1537/personal-agent/blob/codex/homeview-agent/ARCHITECTURE.md). The guides on
-this branch describe the public release snapshot.
+> **Active development & production branch:** [`codex/homeview-agent`](https://github.com/wbw1537/personal-agent/tree/codex/homeview-agent).
+> This `main` branch holds an earlier public release snapshot. For the current
+> implementation (bundled React Web Console SPA, `@homeview/a2ui-kit` / A2UI v1.0,
+> physical model catalog & routing, 25m episode lifecycle & four-quadrant memory,
+> synchronous parallel subagents, DeepSeek Search, hybrid MCP for HA/Windmill/Worker
+> Orchestrator/Colab/Knowledge/Email, and `agent-browser` CDP attachment), start
+> with the [current README](https://github.com/wbw1537/personal-agent/blob/codex/homeview-agent/README.md)
+> and [system architecture](https://github.com/wbw1537/personal-agent/blob/codex/homeview-agent/ARCHITECTURE.md).
+
+## Related repositories
+
+| Repository | Active branch | Role |
+| --- | --- | --- |
+| [wbw1537/personal-agent](https://github.com/wbw1537/personal-agent) | [`codex/homeview-agent`](https://github.com/wbw1537/personal-agent/tree/codex/homeview-agent) | This repository: Pi SDK agent, Web Console SPA, `@homeview/a2ui-kit`, `agent-sandbox` and `egress-proxy` |
+| [wbw1537/homeview](https://github.com/wbw1537/homeview) | [`codex/homeview-p1`](https://github.com/wbw1537/homeview/tree/codex/homeview-p1) | Vue kiosk, local Surface Runtime, pinned Live XML scenes, A2UI v1.0 overlays and audio playback |
+| [wbw1537/voice-gateway](https://github.com/wbw1537/voice-gateway) | [`main`](https://github.com/wbw1537/voice-gateway) | Stateless STT/TTS gateway (OpenRouter Qwen cloud speech with SenseVoice/Kokoro local fallback) |
+| [wbw1537/knowledge-service](https://github.com/wbw1537/knowledge-service) | [`main`](https://github.com/wbw1537/knowledge-service) | Self-hosted multi-domain SQLite+FTS5 semantic knowledge graph MCP server |
+| [wbw1537/worker-orchestrator-mcp](https://github.com/wbw1537/worker-orchestrator-mcp) | [`main`](https://github.com/wbw1537/worker-orchestrator-mcp) | Multi-backend coding worker MCP (`codex`, `agy`, `pi`) with SQLite task store and webhooks |
+| [wbw1537/astrbot_plugin_personal_agent_bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | [`main`](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | AstrBot plugin bridging selected personas to Personal Agent turns and L3 proactive notifications |
+| [wbw1537/My_Server](https://github.com/wbw1537/My_Server) *(private)* | [`main`](https://github.com/wbw1537/My_Server) | Homelab deployment overlays, Nginx ingress, `homeview-wake`, `agent-browser`, `colab-mcp-proxy`, `email-mcp`, `agy-acp-bridge`, `pi-worker`, Windmill/HA triggers and operations runbooks |
+
+---
+
+## Snapshot guide (`main`)
 
 An independent, Pi SDK-backed personal interaction service. It accepts a
 versioned chat or HomeView turn and returns text, optional short speech and
 optional Live XML. HomeView owns device state, XML validation, display and
-Scene persistence. See [architecture and acceptance](ARCHITECTURE.md).
+Scene persistence. See [snapshot architecture](ARCHITECTURE.md).
 
 ## Run
 
