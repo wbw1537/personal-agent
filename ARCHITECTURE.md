@@ -8,15 +8,15 @@ and accepted release identities in the [private homelab operations index](https:
 
 ## Repositories and dependencies
 
-| Repository | Owns | Connects to |
-| --- | --- | --- |
-| [Personal Agent](https://github.com/wbw1537/personal-agent/tree/codex/homeview-agent) | Pi SDK loop, model selection, principal routing, episodes, automation and Web Console | Its client channels, configured speech gateway, model providers, and tools |
-| [HomeView](https://github.com/wbw1537/homeview) | Vue kiosk, local Surface Runtime, Live XML validation, scene storage, device state and playback | Personal Agent for turns, speech and proactive events. Optional local bindings for Home Assistant and Navidrome |
-| [Voice Gateway](https://github.com/wbw1537/voice-gateway) | Stateless speech transcription and synthesis, provider selection and fallback | Personal Agent's audio proxy and configured local or cloud speech engines |
-| [Knowledge Service](https://github.com/wbw1537/knowledge-service) | Durable domain graph, search, validation and mutation history | Personal Agent via MCP |
-| [Worker Orchestrator](https://github.com/wbw1537/worker-orchestrator-mcp) | Durable job execution, status and worker backends | Personal Agent via MCP and an optional completion or approval webhook |
-| [AstrBot Personal Agent Bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | Channel and persona selection, conversation forwarding, proactive notification delivery | Personal Agent via authenticated HTTP and SSE |
-| [My_Server](https://github.com/wbw1537/My_Server) | Homelab deployment configuration, accepted releases and change history | NodeDeck and Debian installations. Also holds the current [HomeView wake service source](https://github.com/wbw1537/My_Server/tree/main/services/nodedeck/wake) and site-specific MCP integrations |
+| Repository | Active branch | Owns | Connects to |
+| --- | --- | --- | --- |
+| [wbw1537/personal-agent](https://github.com/wbw1537/personal-agent) | [`codex/homeview-agent`](https://github.com/wbw1537/personal-agent/tree/codex/homeview-agent) | Pi SDK loop, multi-model routing, principal mailbox, episodes/memory, automation, Web Console SPA, `@homeview/a2ui-kit`, `agent-sandbox` and `egress-proxy` | Its client channels, Voice Gateway, model/search providers, MCP servers and sandbox/browser |
+| [wbw1537/homeview](https://github.com/wbw1537/homeview) | [`codex/homeview-p1`](https://github.com/wbw1537/homeview/tree/codex/homeview-p1) | Vue kiosk, local Surface Runtime, pinned Live XML scenes, A2UI v1.0 overlays, device state and audio playback | Personal Agent for turns, speech and proactive events (`audioRef`); optional local bindings for Home Assistant and Navidrome |
+| [wbw1537/voice-gateway](https://github.com/wbw1537/voice-gateway) | [`main`](https://github.com/wbw1537/voice-gateway) | Stateless speech transcription and synthesis, cloud/local provider selection (OpenRouter Qwen + SenseVoice/Kokoro fallback) and bounded queues | Personal Agent's audio proxy and configured cloud or local speech engines |
+| [wbw1537/knowledge-service](https://github.com/wbw1537/knowledge-service) | [`main`](https://github.com/wbw1537/knowledge-service) | Durable multi-domain SQLite+FTS5 graph, schema/secret validation and append-only `mutations.jsonl` rollback history | Personal Agent via MCP (sole runtime writer) |
+| [wbw1537/worker-orchestrator-mcp](https://github.com/wbw1537/worker-orchestrator-mcp) | [`main`](https://github.com/wbw1537/worker-orchestrator-mcp) | Durable multi-backend job execution (`codex`, `agy`, `pi`), SQLite task store and completion/approval webhooks | Personal Agent via MCP and `/internal/v1/triggers`, plus remote Codex/AGY/Pi worker endpoints |
+| [wbw1537/astrbot_plugin_personal_agent_bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | [`main`](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | Persona-scoped channel routing, SSE streaming turn forwarding, voice transcription and `?channel=astrbot` L3 proactive delivery | Personal Agent via authenticated HTTPS and SSE |
+| [wbw1537/My_Server](https://github.com/wbw1537/My_Server) *(private)* | [`main`](https://github.com/wbw1537/My_Server) | Homelab deployment overlays, Nginx TLS ingress, [`homeview-wake`](https://github.com/wbw1537/My_Server/tree/main/services/nodedeck/wake), [`agent-browser`](https://github.com/wbw1537/My_Server/tree/main/services/agent-browser), [`colab-mcp-proxy`](https://github.com/wbw1537/My_Server/tree/main/services/colab-mcp-proxy), [`email-mcp`](https://github.com/wbw1537/My_Server/tree/main/services/email-mcp), [`agy-acp-bridge`](https://github.com/wbw1537/My_Server/tree/main/services/agy-acp-bridge), [`pi-worker`](https://github.com/wbw1537/My_Server/tree/main/services/pi-worker), Windmill/HA triggers, `homelab-cc-agent` and change history | NodeDeck, `debian-notification` and `fedora-dev` installations |
 
 For an Agent change, start on `codex/homeview-agent`. Use the operations index
 to resolve the exact source revision for a deployed service. Public default
@@ -37,11 +37,20 @@ Agent, Voice Gateway and Worker Orchestrator may appear as `homeview-agent`,
 The Web Console is a React build in this repository. It shares the Agent's
 `/v1/turn` service with HomeView and AstrBot. The Console consumes A2UI v1.0
 surfaces inline, including interactive actions and replay from episode history.
-A2UI v1.0 is the Agent’s only dynamic UI protocol. The shared kit provides
-transcript and temporary overlay rendering. Milestone B will connect
-HomeView to the A2UI overlay. HomeView continues to own local scenes and state.
+A2UI v1.0 is the Agent’s only dynamic UI protocol. The shared kit (`@homeview/a2ui-kit`)
+provides transcript (`console` theme) and temporary overlay (`homeview` theme)
+rendering; both the Web Console and HomeView (`codex/homeview-p1`) consume it.
+HomeView continues to own local pinned scenes and state.
 Surface IDs identify delivery targets. Agent principals identify conversation
 and memory ownership.
+
+When deployed with the sandbox and browser overlays, `agent-sandbox` executes
+`bash` commands behind the SSRF-filtering `egress-proxy` and can attach via
+Playwright CLI to the isolated Chrome CDP relay (`agent-browser`). Built-in
+`web_search` uses DeepSeek Search (or configured AnySearch/JSON providers).
+Foreground turns, `spawn_subagent` (async or synchronous parallel `wait: true`),
+and trigger subagents use activity watchdogs with 5s/10s/30s transient
+model-error retries and no tool-call count ceiling.
 
 Audio clients use the Agent's authenticated `/v1/audio/transcriptions` and
 `/v1/audio/speech` routes. Those requests proxy to the Voice Gateway outside

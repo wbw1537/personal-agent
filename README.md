@@ -1,8 +1,30 @@
 # Personal Agent
 
-A Pi SDK-backed personal interaction service for HomeView, the bundled
-Web Console, and channel adapters. Start with the [system architecture and
-contract map](ARCHITECTURE.md) for dependencies and cross-repository changes.
+A Pi SDK-backed personal interaction service for [HomeView](https://github.com/wbw1537/homeview), the bundled
+Web Console SPA, and channel adapters such as [AstrBot Personal Agent Bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge).
+Start with the [system architecture and contract map](ARCHITECTURE.md) for
+component ownership, trust boundaries and cross-repository contracts.
+
+## Current capabilities
+
+- **Multi-channel turns & streaming:** `POST /v1/turn` (JSON & SSE) with per-principal `PrincipalMailbox` serialization, `interrupt: true` steering, activity watchdogs, and 5s/10s/30s transient model-error retries.
+- **Bundled Web Console & A2UI v1.0:** Pure-white React SPA (`web/`) with `token` or opt-in `trusted-lan` same-origin auth, plus the shared `@homeview/a2ui-kit` Light DOM renderer (`packages/a2ui-kit`) used by both the Web Console and HomeView.
+- **Multi-model routing & parallel subagents:** Physical model catalog (`catalog`), named presets (`voice`/`text`/`default`/`heavy`), automatic fallback, manual/auto compaction (`POST /v1/compact` & `compact_context`), and isolated `spawn_subagent` (async or in-turn parallel `wait: true`).
+- **Four-quadrant memory & episodes:** 25-minute idle `EpisodeManager` with preemptible reflection, bounded `MEMORY.md` & `WORKING.md`, SQLite trigram FTS5 `history_search`, 16 KiB tool-result spill protection, and external [Knowledge Service](https://github.com/wbw1537/knowledge-service) integration.
+- **Hybrid MCP, sandbox & speech:** Direct Home Assistant Assist MCP + frozen `codemode` for Windmill, [Worker Orchestrator](https://github.com/wbw1537/worker-orchestrator-mcp) (`codex`/`agy`/`pi`), Colab, Knowledge and Email; built-in DeepSeek `web_search`; hardened `agent-sandbox` + SSRF-blocking `egress-proxy` (with optional CDP browser attachment); stateless audio proxy to [Voice Gateway](https://github.com/wbw1537/voice-gateway).
+- **Proactive automation:** Self-managed `automation.sqlite3` schedules (`once`/`interval`/`cron`), L1 trigger ingress (`POST /internal/v1/triggers`), attention/quiet-hours policy, and L3 channel-filtered SSE outbox (`GET /v1/events/stream`, `GET /v1/events/:id/audio`).
+
+## Related repositories
+
+| Repository | Active branch | Role |
+| --- | --- | --- |
+| [wbw1537/personal-agent](https://github.com/wbw1537/personal-agent) | [`codex/homeview-agent`](https://github.com/wbw1537/personal-agent/tree/codex/homeview-agent) | This repository: Pi SDK agent, Web Console SPA, `@homeview/a2ui-kit`, `agent-sandbox` and `egress-proxy` |
+| [wbw1537/homeview](https://github.com/wbw1537/homeview) | [`codex/homeview-p1`](https://github.com/wbw1537/homeview/tree/codex/homeview-p1) | Vue kiosk, local Surface Runtime, pinned Live XML scenes, A2UI v1.0 overlays and audio playback |
+| [wbw1537/voice-gateway](https://github.com/wbw1537/voice-gateway) | [`main`](https://github.com/wbw1537/voice-gateway) | Stateless STT/TTS gateway (OpenRouter Qwen cloud speech with SenseVoice/Kokoro local fallback) |
+| [wbw1537/knowledge-service](https://github.com/wbw1537/knowledge-service) | [`main`](https://github.com/wbw1537/knowledge-service) | Self-hosted multi-domain SQLite+FTS5 semantic knowledge graph MCP server |
+| [wbw1537/worker-orchestrator-mcp](https://github.com/wbw1537/worker-orchestrator-mcp) | [`main`](https://github.com/wbw1537/worker-orchestrator-mcp) | Multi-backend coding worker MCP (`codex`, `agy`, `pi`) with SQLite task store and webhooks |
+| [wbw1537/astrbot_plugin_personal_agent_bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | [`main`](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | AstrBot plugin bridging selected personas to Personal Agent turns and L3 proactive notifications |
+| [wbw1537/My_Server](https://github.com/wbw1537/My_Server) *(private)* | [`main`](https://github.com/wbw1537/My_Server) | Homelab deployment overlays, Nginx ingress, `homeview-wake`, `agent-browser`, `colab-mcp-proxy`, `email-mcp`, `agy-acp-bridge`, `pi-worker`, Windmill/HA triggers and operations runbooks |
 
 ## Run
 
@@ -76,10 +98,10 @@ and pass the same secret to the Surface Runtime. The Agent serves
 
 Each turn supplies its delivery settings in a `<turn_meta>` header inside
 the user message. In chat, `get_surface_state` returns an empty object.
-`speak` works only for turns that
-permit speech. Pi allows up to 12 tool calls per turn, including nested
-codemode calls. Project extensions, skills and local Pi shell and filesystem
-tools are disabled.
+`speak` works only for turns that permit speech. Foreground and background
+turns have no limit based on the number of tool calls; execution is bounded by
+per-tool timeouts, inactivity watchdogs and cancellation. Project extensions,
+skills and local Pi shell and filesystem tools are disabled.
 
 ## Tools and MCP
 
@@ -215,8 +237,9 @@ call `A2uiStore.sync` with chronological assistant messages or
 `applyOverlay` with the cumulative message log for a temporary visual.
 Pass the store’s action callback back to the turn endpoint and call
 `dispose()` when the store is no longer used. In Vue, keep the store and its
-models outside deep reactivity using `shallowRef` or `markRaw`. Milestone B
-will wire the HomeView app to this kit.
+models outside deep reactivity using `shallowRef` or `markRaw`. Both the Web
+Console and [HomeView (`codex/homeview-p1`)](https://github.com/wbw1537/homeview/tree/codex/homeview-p1)
+consume this shared kit.
 
 With speech enabled and a Voice Gateway configured, the Agent synthesizes
 cleaned text in sentences with two requests in flight. Each `audio_chunk`
@@ -357,10 +380,15 @@ directory. Match it to the agent's `homeview-sandbox-token`. The sandbox
 uses the internal network and the egress proxy for public HTTP and HTTPS.
 [Phase 2 overlay](deploy/debian-phase2.compose.yml)
 
-When Codex orchestration is deployed, add the Codex overlay to join its
-existing internal network and set the MCP URL. `HOMEVIEW_CODEX_NETWORK`
-defaults to `homeview-codex-backend`. [Codex overlay](deploy/debian-codex.compose.yml)
+When [Worker Orchestrator MCP](https://github.com/wbw1537/worker-orchestrator-mcp)
+is deployed, add the Codex/worker overlay to join its internal network and set
+the MCP URL. `HOMEVIEW_CODEX_NETWORK` defaults to `homeview-codex-backend`.
+[Worker overlay template](deploy/debian-codex.compose.yml)
 
+The production homelab deployment stacks the base template with site-managed
+overlays (`voice`, `phase2`, `codex`, `colab`, `models`, `knowledge`, `email`,
+and `browser-cdp` for isolated Chrome CDP access from `agent-sandbox`) tracked
+in [My_Server `services/homeview-agent/deploy/`](https://github.com/wbw1537/My_Server/tree/main/services/homeview-agent/deploy).
 For the installed topology, active Compose overlay order, release identities
 and rollback instructions, use the [homelab operations index](https://github.com/wbw1537/My_Server/blob/main/OPERATIONS.md#debian-personal-agent). Individual rollout and acceptance records are linked there.
 
