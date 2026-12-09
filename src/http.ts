@@ -435,13 +435,15 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     }
     const started = performance.now();
     const controller = new AbortController();
-    const timed = AbortSignal.timeout(jsonTurnTimeoutMs);
-    const signal = AbortSignal.any([controller.signal, timed]);
+    const { signal } = controller;
     const disconnect = () => controller.abort();
     res.once('close', disconnect);
     if (res.destroyed) disconnect();
+    const watchdog = stallWatchdog(controller, jsonTurnTimeoutMs);
     try {
-      const { usage: _usage, superseded: _superseded, ...output } = await mailbox.submit(turn, signal);
+      const { usage: _usage, superseded: _superseded, ...output } = await mailbox.submit(turn, signal, 'interactive', event => {
+        watchdog.progress(event.type === 'activity' ? event.waitMs : 0);
+      });
       if (!res.destroyed) json(res, 200, output);
     } catch (error) {
       const category = error instanceof AgentTurnError ? error.category : signal.aborted ? abortError(signal).category : 'model_error';
@@ -450,6 +452,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
         principalId: mailbox.principalId(turn) }));
       if (!res.destroyed) json(res, status, { error: category === 'capacity' ? 'Agent busy' : 'Agent model unavailable' });
     } finally {
+      watchdog.stop();
       res.off('close', disconnect);
     }
   });

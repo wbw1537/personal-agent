@@ -138,3 +138,16 @@ test('optional router fake-IP mode permits resolved public hostnames in 198.18.0
   assert.equal((await throughProxy(port, 'http://lan-alias.example/')).status, 403);
   assert.equal((await throughProxy(port, 'http://ha.lan/')).status, 403);
 });
+
+test('proxy enforces configurable upstream timeout and returns 504 on stalled upstream', async t => {
+  const slow = createServer((_req, _res) => { /* intentionally hang */ });
+  const slowPort = await listen(t, slow);
+  const proxy = createEgressProxy({
+    timeoutMs: 150,
+    lookup: async () => [{ address: '1.1.1.1', family: 4 }],
+    connect: () => createConnection({ host: '127.0.0.1', port: slowPort }),
+  });
+  const port = await listen(t, proxy);
+  const result = await throughProxy(port, 'http://slow.example/hang');
+  assert.equal(result.status, 504);
+});

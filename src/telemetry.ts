@@ -125,7 +125,7 @@ const knownArguments: Record<string, readonly string[]> = {
   get_surface_state: [], codemode: ['code'], bash: ['command', 'timeout'], web_search: ['query', 'limit'],
   speak: ['text'], render_a2ui: ['messages'],
   compact_context: ['instructions', 'keepRecentTokens'],
-  spawn_subagent: ['task', 'model', 'contextBrief', 'notifyOnComplete'],
+  spawn_subagent: ['task', 'model', 'contextBrief', 'notifyOnComplete', 'wait', 'waitTimeoutSeconds'],
   update_state: ['action', 'section', 'op', 'match', 'content'],
   history_search: ['query', 'episode_id', 'limit', 'after'],
 };

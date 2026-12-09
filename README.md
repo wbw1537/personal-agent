@@ -61,12 +61,18 @@ and pass the same secret to the Surface Runtime. The Agent serves
   schedules post-turn compaction on the active working model).
 - Background triggers (`POST /internal/v1/triggers`, accepting any validated
   source matching `^[a-z][a-z0-9_-]{0,31}$` except reserved `schedule`) and
-  `spawn_subagent` run asynchronously in isolated in-memory subagents without
-  blocking the foreground lane. A delegated task can carry an explicit
-  `contextBrief` of up to 4,096 UTF-8 bytes. The foreground receives an inbox
-  item for delegated outcomes and for background work that delivered a
-  notification through `notify_user`. Silent maintenance stays in the audit
-  trail and transcript history, with `[NOOP]` outcomes omitted.
+  `spawn_subagent` run in isolated in-memory subagents. By default
+  `spawn_subagent` runs asynchronously without blocking the foreground lane;
+  passing `wait: true` (with optional `waitTimeoutSeconds`, default 120s,
+  range 10–300s) runs one or more subagents in parallel within the current turn
+  and returns their summaries directly for synthesis (falling back to
+  background execution on wait expiry without cancelling the child). A
+  delegated task can carry an explicit `contextBrief` of up to 4,096 UTF-8
+  bytes. Background outcomes and notifications delivered through `notify_user`
+  enter the foreground inbox, while synchronously awaited completions return
+  directly to the parent turn without duplicating an inbox item. Silent
+  maintenance stays in the audit trail and transcript history, with `[NOOP]`
+  outcomes omitted.
 
 Each turn supplies its delivery settings in a `<turn_meta>` header inside
 the user message. In chat, `get_surface_state` returns an empty object.
@@ -90,7 +96,10 @@ tools are disabled.
 
 Native Pi MCP discovers tools exposed by the configured endpoints. The
 endpoint tokens control access. Default `HOMEVIEW_MCP_EXPOSURE=hybrid` exposes
-Home Assistant directly and the other MCP entries via `codemode`. Use
+Home Assistant directly and the other MCP entries via `codemode`. Each MCP
+server has a default tool timeout (`ha`, `knowledge`, `email`: 30s;
+`windmill`, `codex`: 60s; `colab`: 120s) overridable via
+`HOMEVIEW_MCP_<SERVER>_TIMEOUT_SECONDS` (5–300s). Use
 `direct` for `mcp__<server>__<tool>` declarations or `codemode` for a fixed
 declaration that discovers tools during script execution. Direct declarations
 freeze after discovery. Restart the Agent to refresh them. Known tools use
@@ -113,14 +122,16 @@ Each principal has one active Pi run. Other requests for that principal queue
 by priority and arrival order and receive their own outputs. Waiting foreground
 turns take precedence over scheduled and webhook turns. The service runs up to four
 principals concurrently and admits up to eight queued requests per principal
-and 32 waiting principals. The JSON turn deadline includes queue time and
-defaults to 120 seconds (`HOMEVIEW_JSON_TURN_TIMEOUT_MS`). SSE turns use an
-inactivity watchdog controlled by `HOMEVIEW_SSE_TURN_TIMEOUT_MS` (90 seconds
-by default, 180 seconds in the Debian Colab Compose configuration, valid range
-10,000–300,000 ms). It starts when the stream opens, including queue time.
+and 32 waiting principals. JSON turns (`HOMEVIEW_JSON_TURN_TIMEOUT_MS`, 120
+seconds by default, valid range 10,000–300,000 ms) and SSE turns
+(`HOMEVIEW_SSE_TURN_TIMEOUT_MS`, 90 seconds by default, 180 seconds in the
+Debian Colab Compose configuration, valid range 10,000–300,000 ms) both use an
+inactivity watchdog that starts when the request is accepted, including queue
+time (`POST /v1/compact` retains the `HOMEVIEW_JSON_TURN_TIMEOUT_MS` deadline).
 Turn output, status changes, and internal Pi model and tool activity reset it.
-An idle interval that reaches the threshold ends the SSE turn with a `timeout`
-error. SSE keepalive comments leave the watchdog running.
+An idle interval that reaches the threshold ends the turn with a `timeout`
+error (HTTP 504 for JSON or a `timeout` error event for SSE). SSE keepalive
+comments leave the watchdog running.
 Disconnecting removes a queued request. A full mailbox returns HTTP 429 for
 JSON and a `capacity` error event for SSE.
 

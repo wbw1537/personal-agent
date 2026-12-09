@@ -15,6 +15,7 @@ const nonEmpty = (value: unknown) => typeof value === 'string' && value.trim() ?
 const failed = () => ({
   content: [{ type: 'text' as const, text: 'Web search is unavailable.' }], details: {}, isError: true,
 });
+const searchTimeoutMs = 20_000;
 const defaultEndpoints: Record<string, string> = {
   anysearch: 'https://api.anysearch.com/v1/search',
   deepseek: 'https://api.deepseek.com/v1/tools/search',
@@ -56,7 +57,7 @@ export async function webSearchToolFromEnv(env: NodeJS.ProcessEnv) {
             : { query, limit };
         const response = await fetch(url, {
           method: 'POST', redirect: 'error',
-          signal: AbortSignal.any([turn, AbortSignal.timeout(8000), ...(signal ? [signal] : [])]),
+          signal: AbortSignal.any([turn, AbortSignal.timeout(searchTimeoutMs), ...(signal ? [signal] : [])]),
           headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) },
           body: JSON.stringify(body),
         });

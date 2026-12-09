@@ -4,14 +4,18 @@ import type { ExtensionFactory, LoadedMcpConfig, ToolDefinition, ToolLoadout, To
 import { credential } from './credentials.js';
 
 const servers: readonly {
-  name: string; url: string; token: string; file: string; timeoutEnv?: string; defaultTimeout?: number;
+  name: string; url: string; token: string; file: string; timeoutEnv: string; defaultTimeout: number;
 }[] = [
-  { name: 'ha', url: 'HOMEVIEW_MCP_HA_URL', token: 'HOMEVIEW_MCP_HA_TOKEN', file: 'homeview-mcp-ha-token' },
-  { name: 'windmill', url: 'HOMEVIEW_MCP_WINDMILL_URL', token: 'HOMEVIEW_MCP_WINDMILL_TOKEN', file: 'homeview-mcp-windmill-token' },
-  { name: 'codex', url: 'HOMEVIEW_MCP_CODEX_URL', token: 'HOMEVIEW_MCP_CODEX_TOKEN', file: 'homeview-mcp-codex-token' },
+  { name: 'ha', url: 'HOMEVIEW_MCP_HA_URL', token: 'HOMEVIEW_MCP_HA_TOKEN', file: 'homeview-mcp-ha-token',
+    timeoutEnv: 'HOMEVIEW_MCP_HA_TIMEOUT_SECONDS', defaultTimeout: 30 },
+  { name: 'windmill', url: 'HOMEVIEW_MCP_WINDMILL_URL', token: 'HOMEVIEW_MCP_WINDMILL_TOKEN', file: 'homeview-mcp-windmill-token',
+    timeoutEnv: 'HOMEVIEW_MCP_WINDMILL_TIMEOUT_SECONDS', defaultTimeout: 60 },
+  { name: 'codex', url: 'HOMEVIEW_MCP_CODEX_URL', token: 'HOMEVIEW_MCP_CODEX_TOKEN', file: 'homeview-mcp-codex-token',
+    timeoutEnv: 'HOMEVIEW_MCP_CODEX_TIMEOUT_SECONDS', defaultTimeout: 60 },
   { name: 'colab', url: 'HOMEVIEW_MCP_COLAB_URL', token: 'HOMEVIEW_MCP_COLAB_TOKEN', file: 'homeview-mcp-colab-token',
     timeoutEnv: 'HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS', defaultTimeout: 120 },
-  { name: 'knowledge', url: 'HOMEVIEW_MCP_KNOWLEDGE_URL', token: 'HOMEVIEW_MCP_KNOWLEDGE_TOKEN', file: 'homeview-mcp-knowledge-token' },
+  { name: 'knowledge', url: 'HOMEVIEW_MCP_KNOWLEDGE_URL', token: 'HOMEVIEW_MCP_KNOWLEDGE_TOKEN', file: 'homeview-mcp-knowledge-token',
+    timeoutEnv: 'HOMEVIEW_MCP_KNOWLEDGE_TIMEOUT_SECONDS', defaultTimeout: 30 },
   { name: 'email', url: 'HOMEVIEW_MCP_EMAIL_URL', token: 'HOMEVIEW_MCP_EMAIL_TOKEN', file: 'homeview-mcp-email-token',
     timeoutEnv: 'HOMEVIEW_MCP_EMAIL_TIMEOUT_SECONDS', defaultTimeout: 30 },
 ];
@@ -31,8 +35,8 @@ export async function loadMcpConfigFromEnv(env: NodeJS.ProcessEnv): Promise<{ co
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /[?#]/.test(url.href)) {
       throw new Error('Invalid ' + server.url);
     }
-    const timeoutValue = server.timeoutEnv === undefined ? undefined : env[server.timeoutEnv];
-    const timeout = timeoutValue === undefined ? server.defaultTimeout ?? 10 : Number(timeoutValue);
+    const timeoutValue = env[server.timeoutEnv];
+    const timeout = timeoutValue === undefined ? server.defaultTimeout : Number(timeoutValue);
     if (timeoutValue !== undefined && (!/^\d+$/.test(timeoutValue) || timeout < 5 || timeout > 300)) {
       throw new Error('Invalid ' + server.timeoutEnv + ', expected integer seconds from 5 to 300');
     }

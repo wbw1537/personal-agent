@@ -197,7 +197,7 @@ test('native MCP discovers HA, Windmill and Codex, executes allowed tools, and k
   assert.doesNotMatch(JSON.stringify(collector.spans), /fixture-private-mandate|fixture-kitchen|fixture-navidrome/);
 });
 
-test('Colab MCP loads bearer credentials and keeps server-specific timeout defaults', async t => {
+test('MCP servers load bearer credentials with server-specific timeout defaults and env overrides', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'homeview-mcp-colab-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   await writeFile(join(directory, 'homeview-mcp-colab-token'), 'fixture-file-token\n', { mode: 0o600 });
@@ -205,28 +205,41 @@ test('Colab MCP loads bearer credentials and keeps server-specific timeout defau
   const env = { CREDENTIALS_DIRECTORY: directory, HOMEVIEW_MCP_COLAB_URL: url,
     HOMEVIEW_MCP_HA_URL: 'https://ha.fixture.test/mcp', HOMEVIEW_MCP_HA_TOKEN: 'fixture-ha',
     HOMEVIEW_MCP_WINDMILL_URL: 'https://windmill.fixture.test/mcp', HOMEVIEW_MCP_WINDMILL_TOKEN: 'fixture-windmill',
-    HOMEVIEW_MCP_CODEX_URL: 'https://codex.fixture.test/mcp', HOMEVIEW_MCP_CODEX_TOKEN: 'fixture-codex' };
+    HOMEVIEW_MCP_CODEX_URL: 'https://codex.fixture.test/mcp', HOMEVIEW_MCP_CODEX_TOKEN: 'fixture-codex',
+    HOMEVIEW_MCP_KNOWLEDGE_URL: 'https://knowledge.fixture.test/mcp', HOMEVIEW_MCP_KNOWLEDGE_TOKEN: 'fixture-knowledge',
+    HOMEVIEW_MCP_EMAIL_URL: 'https://email.fixture.test/mcp', HOMEVIEW_MCP_EMAIL_TOKEN: 'fixture-email' };
   const { config } = await loadMcpConfigFromEnv(env);
   assert.deepEqual(config.servers.map(server => [server.name, server.config.timeout]),
-    [['ha', 10], ['windmill', 10], ['codex', 10], ['colab', 120]]);
-  assert.deepEqual(config.servers.map(server => server.config.exposure), ['direct', 'codemode', 'codemode', 'codemode']);
+    [['ha', 30], ['windmill', 60], ['codex', 60], ['colab', 120], ['knowledge', 30], ['email', 30]]);
+  assert.deepEqual(config.servers.map(server => server.config.exposure),
+    ['direct', 'codemode', 'codemode', 'codemode', 'codemode', 'codemode']);
   assert.deepEqual(config.servers.find(server => server.name === 'colab')?.config, {
     type: 'http', url, exposure: 'codemode', timeout: 120, headers: { Authorization: 'Bearer fixture-file-token' },
   });
   for (const seconds of [5, 180, 300]) {
     const { config: custom } = await loadMcpConfigFromEnv({ ...env, HOMEVIEW_MCP_EXPOSURE: 'hybrid', HOMEVIEW_MCP_COLAB_TOKEN: 'fixture-env-token',
+      HOMEVIEW_MCP_HA_TIMEOUT_SECONDS: '45',
+      HOMEVIEW_MCP_WINDMILL_TIMEOUT_SECONDS: '90',
+      HOMEVIEW_MCP_CODEX_TIMEOUT_SECONDS: '75',
+      HOMEVIEW_MCP_KNOWLEDGE_TIMEOUT_SECONDS: '25',
+      HOMEVIEW_MCP_EMAIL_TIMEOUT_SECONDS: '40',
       HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS: String(seconds) });
+    assert.deepEqual(custom.servers.map(server => [server.name, server.config.timeout]),
+      [['ha', 45], ['windmill', 90], ['codex', 75], ['colab', seconds], ['knowledge', 25], ['email', 40]]);
     assert.deepEqual(custom.servers.find(server => server.name === 'colab')?.config, {
       type: 'http', url, exposure: 'codemode', timeout: seconds, headers: { Authorization: 'Bearer fixture-env-token' },
     });
   }
 });
 
-test('Colab MCP rejects invalid timeouts', async () => {
+test('MCP servers reject invalid timeouts', async () => {
   for (const value of ['', '-1', '0', '4', '301', '5.5', '1e2', '0x10', 'invalid']) {
     await assert.rejects(loadMcpConfigFromEnv({ HOMEVIEW_MCP_COLAB_URL: 'http://colab-mcp-proxy:4184/mcp',
       HOMEVIEW_MCP_COLAB_TOKEN: 'fixture-env-token', HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS: value }),
     /Invalid HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS, expected integer seconds from 5 to 300/);
+    await assert.rejects(loadMcpConfigFromEnv({ HOMEVIEW_MCP_WINDMILL_URL: 'https://windmill.fixture.test/mcp',
+      HOMEVIEW_MCP_WINDMILL_TOKEN: 'fixture-env-token', HOMEVIEW_MCP_WINDMILL_TIMEOUT_SECONDS: value }),
+    /Invalid HOMEVIEW_MCP_WINDMILL_TIMEOUT_SECONDS, expected integer seconds from 5 to 300/);
   }
 });
 

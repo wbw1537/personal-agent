@@ -25,10 +25,10 @@ async function readInput(req) {
     if (size > maxBodyBytes) throw new Error('Request too large');
     chunks.push(chunk);
   }
-  const { command, cwd, timeoutSeconds = 15 } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  const { command, cwd, timeoutSeconds = 30 } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   if (typeof command !== 'string' || !command.length || command.length > 16_384 || command.includes('\0')
     || (cwd !== undefined && (typeof cwd !== 'string' || !cwd.length || cwd.length > 4096 || cwd.includes('\0')))
-    || !Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 60) {
+    || !Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 180) {
     throw new Error('Invalid exec request');
   }
   return { command, cwd, timeoutSeconds };

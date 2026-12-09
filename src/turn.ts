@@ -100,6 +100,7 @@ export function formatSubagentEnvelope(options: {
   modelAlias: string;
   contextBrief?: string;
   notifyOnComplete: boolean;
+  synchronous?: boolean;
   timezone?: string;
   defaultTimezone?: string;
   trigger?: Turn['trigger'];
@@ -137,9 +138,11 @@ export function formatSubagentEnvelope(options: {
   } else {
     lines.push(
       '<subagent_task>',
-      options.notifyOnComplete
-        ? 'You are running asynchronously as a subagent. Complete the task using available tools. When finished, call notify_user directly to deliver the result to the user, then output a concise final summary for the main conversation log.'
-        : 'You are running asynchronously as a subagent. Complete the task using available tools and output a concise final summary for the main conversation log without calling notify_user.',
+      options.synchronous && !options.notifyOnComplete
+        ? 'You are running as a subagent awaited by the parent turn. Complete the task using available tools and output a concise, self-contained final summary directly for the parent to synthesize, without calling notify_user.'
+        : options.notifyOnComplete
+          ? 'You are running asynchronously as a subagent. Complete the task using available tools. When finished, call notify_user directly to deliver the result to the user, then output a concise final summary for the main conversation log.'
+          : 'You are running asynchronously as a subagent. Complete the task using available tools and output a concise final summary for the main conversation log without calling notify_user.',
       'Task: ' + options.task,
       '</subagent_task>',
     );

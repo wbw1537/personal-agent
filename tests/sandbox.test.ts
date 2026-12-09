@@ -47,9 +47,10 @@ test('Sandbox authenticates exec, validates real cwd and passes a minimal child 
     assert.equal((await exec({ command: 'pwd', cwd })).status, 400);
   }
   for (const body of [{ command: '' }, { command: 'x'.repeat(16_385) }, { command: 'x\0y' },
-    { command: 'true', timeoutSeconds: 0 }, { command: 'true', timeoutSeconds: 61 }]) {
+    { command: 'true', timeoutSeconds: 0 }, { command: 'true', timeoutSeconds: 181 }]) {
     assert.equal((await exec(body)).status, 400);
   }
+  assert.equal((await exec({ command: 'true', timeoutSeconds: 180 })).status, 200);
   const response = await exec({ cwd: 'nested', command: [
     'pwd', 'printf "%s\\n" "$HOME" "$TMPDIR" "$HTTP_PROXY" "$http_proxy" "$HTTPS_PROXY" "$NO_PROXY"',
     'test -z "${SANDBOX_EXEC_TOKEN+x}${CREDENTIALS_DIRECTORY+x}${HOMEVIEW_WEB_SEARCH_API_KEY+x}"',

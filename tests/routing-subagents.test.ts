@@ -954,3 +954,244 @@ test('auto-compaction uses the currently working model rather than a separate co
 
   assert.deepEqual(compactionModels, ['flash-fixture']);
 });
+
+test('wait: true spawns parallel subagents in one turn, synthesizes directly, and skips duplicate inbox entries', { timeout: 8000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'homeview-parallel-subagent-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const workerAStarted = Promise.withResolvers<void>();
+  const workerBStarted = Promise.withResolvers<void>();
+  const releaseWorkers = Promise.withResolvers<void>();
+  t.after(() => releaseWorkers.resolve());
+
+  let activeWorkers = 0;
+  let peakWorkers = 0;
+  let sawInboxOnFollowup = false;
+
+  const server = createServer(async (req, res) => {
+    const body = await readJson(req);
+    const messages = body.messages as { role: string; content: string | { type: string; text: string }[] }[];
+    const last = messages.at(-1)!;
+    const text = plain(last.content);
+
+    if (last.role === 'user' && text.includes('<subagent_task>')) {
+      assert.match(text, /awaited by the parent turn[\s\S]*without calling notify_user/);
+      activeWorkers++;
+      peakWorkers = Math.max(peakWorkers, activeWorkers);
+      if (text.includes('TASK_ALPHA')) workerAStarted.resolve();
+      if (text.includes('TASK_BETA')) workerBStarted.resolve();
+      await releaseWorkers.promise;
+      activeWorkers--;
+      return sseReply(res, body.model, text.includes('TASK_ALPHA') ? 'FINDING_ALPHA' : 'FINDING_BETA');
+    }
+    if (last.role === 'user' && text.includes('fan out both')) {
+      return sseReply(res, body.model, undefined, [
+        { name: 'spawn_subagent', args: { task: 'Inspect TASK_ALPHA', wait: true } },
+        { name: 'spawn_subagent', args: { task: 'Inspect TASK_BETA', wait: true } },
+      ]);
+    }
+    if (last.role === 'tool') {
+      const toolTexts = messages.filter(m => m.role === 'tool').map(m => plain(m.content));
+      const parsed = toolTexts.map(item => JSON.parse(item));
+      assert.equal(parsed.length, 2);
+      assert.deepEqual(parsed.map(item => item.status), ['completed', 'completed']);
+      const summaries = parsed.map(item => item.summary).sort();
+      assert.deepEqual(summaries, ['FINDING_ALPHA', 'FINDING_BETA']);
+      return sseReply(res, body.model, 'Synthesized: ' + summaries.join(' + '));
+    }
+    if (last.role === 'user' && text.includes('follow-up turn')) {
+      const all = messages.map(m => plain(m.content)).join('\n');
+      sawInboxOnFollowup = all.includes('<unseen_inbox>');
+      return sseReply(res, body.model, 'follow-up ok');
+    }
+    sseReply(res, body.model, 'ok');
+  });
+
+  const url = await listen(t, server);
+  const run = await piRunner({
+    HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_SESSION_DIR: dir,
+    HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'fixture-model',
+    HOMEVIEW_PI_API_KEY: 'fixture-key', HOMEVIEW_PI_BASE_URL: url + '/v1',
+    HOMEVIEW_DEFAULT_PRINCIPAL: 'wbw1537',
+  });
+  t.after(() => run.close?.());
+
+  const turnPromise = run({
+    version: 1, sessionId: 'test-fanout', request: 'chat', inputMode: 'text', replyModes: ['text'],
+    text: 'fan out both', state: {},
+  }, AbortSignal.timeout(5000));
+
+  // Both subagents must start concurrently before either is released.
+  await Promise.all([workerAStarted.promise, workerBStarted.promise]);
+  assert.equal(peakWorkers, 2);
+  releaseWorkers.resolve();
+
+  const output = await turnPromise;
+  assert.equal(output.text, 'Synthesized: FINDING_ALPHA + FINDING_BETA');
+
+  // Synchronous subagent results were already returned directly and should not re-enter unseen_inbox.
+  const followup = await run({
+    version: 1, sessionId: 'test-fanout', request: 'chat', inputMode: 'text', replyModes: ['text'],
+    text: 'follow-up turn', state: {},
+  }, AbortSignal.timeout(5000));
+  assert.equal(followup.text, 'follow-up ok');
+  assert.equal(sawInboxOnFollowup, false);
+});
+
+test('wait: true falls back to background on waitTimeoutSeconds expiry and records inbox when finished', { timeout: 8000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'homeview-wait-fallback-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const childStarted = Promise.withResolvers<void>();
+  const releaseChild = Promise.withResolvers<void>();
+  let childFinished = false;
+  let childAborted = false;
+  let sawInboxLater = false;
+  t.after(() => releaseChild.resolve());
+
+  const server = createServer(async (req, res) => {
+    const body = await readJson(req);
+    const messages = body.messages as { role: string; content: string | { type: string; text: string }[] }[];
+    const last = messages.at(-1)!;
+    const text = plain(last.content);
+
+    if (last.role === 'user' && text.includes('<subagent_task>')) {
+      res.once('close', () => { if (!res.writableEnded) childAborted = true; });
+      childStarted.resolve();
+      await releaseChild.promise;
+      childFinished = true;
+      return sseReply(res, body.model, 'DELAYED_BACKGROUND_RESULT');
+    }
+    if (last.role === 'user' && text.includes('wait with short budget')) {
+      return sseReply(res, body.model, undefined, [
+        { name: 'spawn_subagent', args: { task: 'Slow research', wait: true, waitTimeoutSeconds: 10 } },
+      ]);
+    }
+    if (last.role === 'tool') {
+      const payload = JSON.parse(text);
+      assert.equal(payload.status, 'running');
+      assert.equal(payload.timedOutWaiting, true);
+      return sseReply(res, body.model, 'Continuing in background: ' + payload.subagentId);
+    }
+    if (last.role === 'user' && text.includes('check inbox later')) {
+      const all = messages.map(m => plain(m.content)).join('\n');
+      sawInboxLater = all.includes('<unseen_inbox>') && all.includes('DELAYED_BACKGROUND_RESULT');
+      return sseReply(res, body.model, sawInboxLater ? 'got delayed report' : 'missing delayed report');
+    }
+    sseReply(res, body.model, 'ok');
+  });
+
+  const url = await listen(t, server);
+  const run = await piRunner({
+    HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_SESSION_DIR: dir,
+    HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'fixture-model',
+    HOMEVIEW_PI_API_KEY: 'fixture-key', HOMEVIEW_PI_BASE_URL: url + '/v1',
+    HOMEVIEW_DEFAULT_PRINCIPAL: 'wbw1537',
+  });
+  t.after(() => run.close?.());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const firstPromise = run({
+    version: 1, sessionId: 'test-fallback', request: 'chat', inputMode: 'text', replyModes: ['text'],
+    text: 'wait with short budget', state: {},
+  }, AbortSignal.timeout(5000));
+
+  await childStarted.promise;
+  t.mock.timers.tick(10_000);
+  const first = await firstPromise;
+  assert.match(first.text, /Continuing in background:/);
+  assert.equal(childAborted, false);
+  assert.equal(childFinished, false);
+
+  // Release the background child; it must complete and populate unseen_inbox.
+  releaseChild.resolve();
+  for (let i = 0; i < 100 && !childFinished; i++) await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  const second = await run({
+    version: 1, sessionId: 'test-fallback', request: 'chat', inputMode: 'text', replyModes: ['text'],
+    text: 'check inbox later', state: {},
+  }, AbortSignal.timeout(5000));
+  assert.equal(second.text, 'got delayed report');
+  assert.equal(sawInboxLater, true);
+});
+
+test('synchronous subagent heartbeats keep parent SSE watchdog alive and parent abort cancels child', { timeout: 8000 }, async t => {
+  const childTurn1 = Promise.withResolvers<{ model: string; res: ServerResponse }>();
+  const childTurn2 = Promise.withResolvers<{ model: string; res: ServerResponse }>();
+  const cancelChildStarted = Promise.withResolvers<void>();
+  const cancelChildAborted = Promise.withResolvers<void>();
+  let childCalls = 0;
+
+  const server = createServer(async (req, res) => {
+    const body = await readJson(req);
+    const messages = body.messages as { role: string; content: string | { type: string; text: string }[] }[];
+    const last = messages.at(-1)!;
+    const text = plain(last.content);
+    const isSubagent = messages.some(m => m.role === 'user' && plain(m.content).includes('<subagent_task>'));
+
+    if (isSubagent) {
+      if (messages.some(m => plain(m.content).includes('CANCEL_ME'))) {
+        res.once('close', () => cancelChildAborted.resolve());
+        cancelChildStarted.resolve();
+        return;
+      }
+      if (++childCalls === 1) { childTurn1.resolve({ model: body.model, res }); return; }
+      childTurn2.resolve({ model: body.model, res });
+      return;
+    }
+    if (last.role === 'user' && text.includes('long sync subagent')) {
+      return sseReply(res, body.model, undefined, [
+        { name: 'spawn_subagent', args: { task: 'Multi-step heartbeat check', wait: true, waitTimeoutSeconds: 60 } },
+      ]);
+    }
+    if (last.role === 'user' && text.includes('abort sync subagent')) {
+      return sseReply(res, body.model, undefined, [
+        { name: 'spawn_subagent', args: { task: 'CANCEL_ME', wait: true, waitTimeoutSeconds: 60 } },
+      ]);
+    }
+    if (last.role === 'tool') {
+      const payload = JSON.parse(text);
+      return sseReply(res, body.model, 'Heartbeat summary: ' + payload.summary);
+    }
+    sseReply(res, body.model, 'ok');
+  });
+
+  const url = await listen(t, server);
+  const run = await piRunner({
+    HOMEVIEW_LIFECYCLE: 'timeline',
+    HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'fixture-model',
+    HOMEVIEW_PI_API_KEY: 'fixture-key', HOMEVIEW_PI_BASE_URL: url + '/v1',
+    HOMEVIEW_DEFAULT_PRINCIPAL: 'wbw1537',
+  });
+  t.after(() => run.close?.());
+  const base = await listen(t, agentServer(run, token, undefined, { sseTurnTimeoutMs: 10_000 }));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const ssePromise = fetch(base + '/v1/turn', {
+    method: 'POST', headers: { ...agentAuth, Accept: 'text/event-stream' },
+    body: JSON.stringify({ version: 1, sessionId: 'test-hb', request: 'chat', replyModes: ['text'], text: 'long sync subagent' }),
+  });
+
+  // Subagent takes 8s -> tool call -> another 8s (16s total > parent 10s SSE stall timeout).
+  const first = await childTurn1.promise;
+  t.mock.timers.tick(8_000);
+  sseReply(first.res, first.model, undefined, [{ name: 'get_surface_state', args: {} }]);
+  const second = await childTurn2.promise;
+  t.mock.timers.tick(8_000);
+  sseReply(second.res, second.model, 'HEARTBEAT_OK');
+
+  const sseRes = await ssePromise;
+  assert.equal(sseRes.status, 200);
+  assert.match(await sseRes.text(), /Heartbeat summary: HEARTBEAT_OK/);
+
+  // Now verify parent abort propagates immediately to an awaited child.
+  const parentAbort = new AbortController();
+  const abortedTurn = assert.rejects(run({
+    version: 1, sessionId: 'test-hb', request: 'chat', inputMode: 'text', replyModes: ['text'],
+    text: 'abort sync subagent', state: {},
+  }, parentAbort.signal), { category: 'aborted' });
+  await cancelChildStarted.promise;
+  parentAbort.abort();
+  await cancelChildAborted.promise;
+  await abortedTurn;
+});

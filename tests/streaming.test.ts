@@ -371,6 +371,49 @@ test('a stalled SSE turn aborts the runner and emits a timeout error with status
   assert.equal(JSON.parse(String(log.mock.calls[0]!.arguments[0])).status, 504);
 });
 
+test('JSON turn completes after more than one stall interval on progress and returns 504 when stalled', { timeout: 8000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const log = t.mock.method(console, 'error', () => {});
+  const release = gate();
+  const firstStarted = Promise.withResolvers<{ signal: AbortSignal; emit: TurnEventListener }>();
+  const secondStarted = Promise.withResolvers<AbortSignal>();
+  let calls = 0;
+  const run: Runner = async (_turn, signal, emit) => {
+    if (++calls === 1) {
+      firstStarted.resolve({ signal, emit: emit! });
+      await release.promise;
+      return { version: 1, text: 'JSON finished' };
+    }
+    secondStarted.resolve(signal);
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    return { version: 1, text: 'After stall' };
+  };
+  t.after(() => release.resolve());
+  const origin = await listen(t, agentServer(run, token, undefined, { jsonTurnTimeoutMs: 10_000 }));
+
+  const firstPending = postTurn(origin, { text: 'multi-step json' }, 'application/json');
+  const { emit, signal } = await firstStarted.promise;
+  t.mock.timers.tick(9_000);
+  emit({ type: 'activity', waitMs: 0 });
+  t.mock.timers.tick(9_000);
+  emit({ type: 'status', phase: 'tool_end', tool: 'codemode' });
+  assert.equal(signal.aborted, false);
+  release.resolve();
+  const firstRes = await firstPending;
+  assert.equal(firstRes.status, 200);
+  assert.equal((await firstRes.json()).text, 'JSON finished');
+
+  const secondPending = postTurn(origin, { text: 'stalled json' }, 'application/json');
+  const secondSignal = await secondStarted.promise;
+  t.mock.timers.tick(9_999);
+  assert.equal(secondSignal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(secondSignal.aborted, true);
+  const secondRes = await secondPending;
+  assert.equal(secondRes.status, 504);
+  assert.equal(JSON.parse(String(log.mock.calls[0]!.arguments[0])).status, 504);
+});
+
 test('queued SSE turns report their status before executing', { timeout: 8000 }, async t => {
   const started = gate();
   const release = gate();
