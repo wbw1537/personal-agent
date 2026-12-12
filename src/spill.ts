@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { link, open, rm } from 'node:fs/promises';
+import { link, open, readdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ExtensionFactory, ToolResultEvent, ToolResultEventResult } from '@earendil-works/pi-coding-agent';
 import { privateMemoryDirectory } from './private-storage.js';
 
 export const toolTextLimit = 16_384;
+export const defaultSpillMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
 const headBytes = 6144;
 const tailBytes = 4096;
 
@@ -75,6 +76,38 @@ export async function spillToolResult(event: ToolResultEvent, root: string, epis
     }
   }
   return { content, details: { spillPath: path, originalBytes: buffer.length } };
+}
+
+export async function pruneExpiredSpills(root: string, maxAgeMs = defaultSpillMaxAgeMs, now = Date.now()) {
+  let removed = 0;
+  let dirs: string[];
+  try { dirs = await readdir(root); }
+  catch { return 0; }
+  const cutoff = now - maxAgeMs;
+  for (const name of dirs) {
+    const dir = join(root, name);
+    let entries: string[];
+    try { entries = await readdir(dir); }
+    catch { continue; }
+    let remaining = 0;
+    for (const file of entries) {
+      const full = join(dir, file);
+      try {
+        const info = await stat(full);
+        if (info.isFile() && info.mtimeMs < cutoff) {
+          await rm(full, { force: true });
+          removed++;
+        } else {
+          remaining++;
+        }
+      } catch { /* Ignore concurrent cleanup races. */ }
+    }
+    if (remaining === 0) {
+      try { await rm(dir, { recursive: true, force: true }); }
+      catch { /* Ignore if repopulated concurrently. */ }
+    }
+  }
+  return removed;
 }
 
 export function toolResultSpillExtension(root: string): ExtensionFactory {

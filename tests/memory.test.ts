@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { MemoryManager, MemoryStore } from '../src/memory.js';
-import { emptyMemory, memorySections } from '../src/state-documents.js';
+import { emptyMemory, memorySections, renderMemory } from '../src/state-documents.js';
 import { historySearchTool, updateStateTool } from '../src/state-tools.js';
 
 const principal = 'house_owner';
@@ -113,7 +113,7 @@ test('line patches, UTF-8 bounds, revision retention, and the consolidation shri
     store.documents.updateWorking('work-' + i);
   }
   const before = store.state();
-  assert.throws(() => store.documents.consolidateMemory(emptyMemory, now), /30% shrink/);
+  assert.throws(() => store.documents.consolidateMemory(emptyMemory, now), /65% shrink/);
   assert.deepEqual(store.state(), before);
   store.documents.consolidateMemory(before.memoryMd.replace('Long-lasting preference 0', 'Revised durable preference 0'), now);
   const db = new DatabaseSync(join(path, principal + '.sqlite3'), { readOnly: true });
@@ -126,6 +126,40 @@ test('line patches, UTF-8 bounds, revision retention, and the consolidation shri
     assert.equal(last?.bytes, Buffer.byteLength(before.memoryMd));
     assert.equal(last?.reason, 'consolidate_memory');
   } finally { db.close(); }
+});
+
+test('update_state supports consolidate_memory, normalized bullet matching, and duplicate add suppression', async t => {
+  const path = await directory(t);
+  const store = new MemoryStore(principal, path, now);
+  t.after(() => store.close());
+  const tool = updateStateTool(store, () => true);
+  const section = 'Behavioral Guardrails';
+  const call = (input: Record<string, unknown>) => tool.execute('mem', input as never);
+  const initial = renderMemory([[], [], [
+    '-[2026-12] 记忆维护自主：MEMORY.md 由助手自行整理，过期或碎片条目合并进 /workspace/memory/ 沙箱文档并在 MEMORY 留指针，不为此逐次征询用户；删改条目用关键子串匹配。',
+    '-[2026-12] ' + 'B'.repeat(400),
+    '-[2026-12] ' + 'C'.repeat(400),
+  ]]);
+  store.documents.consolidateMemory(initial, now);
+  // Near-duplicate shorter prefix bullet (like reflection re-adding an existing rule) is suppressed.
+  assert.equal((await call({
+    action: 'patch_memory', section, op: 'add',
+    content: '记忆维护自主：MEMORY.md 由助手自行整理，过期或碎片条目合并进 /workspace/memory/ 沙箱文档并在 MEMORY 留指针，不为此逐次征询用户。',
+  })).isError, undefined);
+  assert.equal(store.state().memoryMd.match(/记忆维护自主/g)?.length, 1);
+
+  // Consolidate via update_state shrinking ~55% (allowed under 65% shrink limit).
+  const lean = renderMemory([[], [], [
+    '-[2026-12] 记忆维护自主：MEMORY.md 由助手自行整理，过期或碎片条目合并进 /workspace/memory/ 沙箱文档。',
+    '-[2026-12] ' + 'D'.repeat(280),
+  ]]);
+  assert.equal((await call({ action: 'consolidate_memory', content: lean })).isError, undefined);
+  // Normalized bullet prefix match ("- [2026-12] ..." matches "-[2026-12] ...").
+  assert.equal((await call({
+    action: 'patch_memory', section, op: 'remove',
+    match: '- [2026-12] 记忆维护自主：MEMORY.md 由助手自行整理，过期或碎片条目合并进 /workspace/memory/ 沙箱文档。',
+  })).isError, undefined);
+  assert.doesNotMatch(store.state().memoryMd, /记忆维护自主/);
 });
 
 test('pending revisions replay after restart and memory-only principals remain isolated', async t => {

@@ -8,6 +8,7 @@ import type { Episode, InboxEvent, MemoryStore, Transcript } from './memory.js';
 import type { CompactionTarget } from './compaction.js';
 import { reflectEpisode } from './reflection.js';
 import { episodeBootstrapType, memoryBytes, type ReflectionState } from './state-documents.js';
+import { observeReflection, type TelemetryExporter } from './telemetry.js';
 import { splitTurnEnvelope } from './turn.js';
 
 export function lifecycleMode(raw?: string) {
@@ -17,6 +18,7 @@ export function lifecycleMode(raw?: string) {
 }
 
 export const defaultEpisodeIdleMs = 25 * 60 * 1000;
+export const defaultReflectionRetryDelaysMs = [5 * 60 * 1000, 15 * 60 * 1000, 30 * 60 * 1000] as const;
 export const episodeWriteTools = new Set([
   'update_state', 'spawn_subagent', 'schedule_create', 'schedule_upsert', 'schedule_delete',
   'trigger_rule_upsert', 'trigger_rule_delete',
@@ -95,10 +97,17 @@ type ManagerOptions = {
   directory?: string;
   archive?: string;
   idleMs: number;
+  reflectionRetryDelaysMs?: readonly number[];
   getStore: (principal: string) => MemoryStore;
   target: CompactionTarget;
+  exporter?: TelemetryExporter;
   onClose: (principal: string, episodeId: string) => void;
 };
+
+function sanitizeErrorReason(error: unknown) {
+  const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : 'unknown error';
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 240) || 'unknown error';
+}
 
 async function abortable<T>(signal: AbortSignal, execute: () => Promise<T>) {
   signal.throwIfAborted();
@@ -116,6 +125,7 @@ export class EpisodeManager {
   private readonly live = new Map<string, LiveJob>();
   private readonly detached = new Map<string, Promise<void>>();
   private readonly attemptedCatchup = new Set<string>();
+  private readonly reflectionAttempts = new Map<string, number>();
   private readonly ephemeral = new Map<string, SessionManager>();
   private readonly shutdown = new AbortController();
 
@@ -189,17 +199,18 @@ export class EpisodeManager {
   settled(principal: string, session: SessionManager) {
     if (this.shutdown.signal.aborted) return;
     const id = session.getSessionId();
+    this.reflectionAttempts.delete(id);
     this.options.getStore(principal).updateEpisodeActivity(id, { settledAt: Date.now() });
     this.arm(principal, id, session);
   }
 
-  private arm(principal: string, id: string, session: SessionManager) {
+  private arm(principal: string, id: string, session: SessionManager, delayMs = this.options.idleMs) {
     this.cancelTimer(principal);
     if (this.shutdown.signal.aborted) return;
     const timer = setTimeout(() => {
       this.timers.delete(principal);
       this.startIdleClose(principal, id, session);
-    }, this.options.idleMs);
+    }, delayMs);
     timer.unref();
     this.timers.set(principal, timer);
   }
@@ -207,14 +218,26 @@ export class EpisodeManager {
   private startIdleClose(principal: string, id: string, session: SessionManager) {
     const controller = new AbortController();
     const signal = AbortSignal.any([this.shutdown.signal, controller.signal]);
-    const execute = () => this.closeIdle(principal, id, session, signal);
+    const retryDelays = this.options.reflectionRetryDelaysMs ?? defaultReflectionRetryDelaysMs;
+    const maxAttempts = retryDelays.length;
+    const attempt = (this.reflectionAttempts.get(id) ?? 0) + 1;
+    const execute = () => this.closeIdle(principal, id, session, signal, attempt);
     const task = this.mailbox
       ? this.mailbox.runExclusive(principal, signal, execute, 'background', () => controller.abort())
       : execute();
-    const promise = task.catch(() => {
+    const promise = task.catch(error => {
       if (!signal.aborted) {
-        console.warn(JSON.stringify({ event: 'episode_reflection_failed', principalId: principal, episodeId: id }));
-        this.arm(principal, id, session);
+        const reason = sanitizeErrorReason(error);
+        this.reflectionAttempts.set(id, attempt);
+        console.warn(JSON.stringify({
+          event: 'episode_reflection_failed', principalId: principal, episodeId: id,
+          attempt, maxAttempts, reason,
+        }));
+        if (attempt < maxAttempts) {
+          this.arm(principal, id, session, retryDelays[attempt - 1] ?? this.options.idleMs);
+        } else {
+          this.fallbackClose(principal, id, session, attempt);
+        }
       }
     }).finally(() => {
       if (this.live.get(principal)?.controller === controller) this.live.delete(principal);
@@ -222,7 +245,28 @@ export class EpisodeManager {
     this.live.set(principal, { controller, promise });
   }
 
-  private async closeIdle(principal: string, id: string, session: SessionManager, signal: AbortSignal) {
+  private fallbackClose(principal: string, id: string, session: SessionManager, attempts: number) {
+    try {
+      const store = this.options.getStore(principal);
+      const episode = store.episode(id);
+      if (episode?.status !== 'open') return;
+      const tail = tailFromEntries(session.getBranch()) || recentTail(store.recentEpisodeTranscripts(id, 24));
+      const fallbackSummary = episode.summary || tail.slice(0, 400);
+      if (store.commitEpisode(id, fallbackSummary, tail, 'open')) {
+        this.closed(principal, id);
+        console.warn(JSON.stringify({
+          event: 'episode_reflection_exhausted', principalId: principal, episodeId: id, attempts,
+        }));
+      }
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'episode_reflection_fallback_failed', principalId: principal, episodeId: id,
+        reason: sanitizeErrorReason(error),
+      }));
+    }
+  }
+
+  private async closeIdle(principal: string, id: string, session: SessionManager, signal: AbortSignal, attempt = 1) {
     signal.throwIfAborted();
     const store = this.options.getStore(principal);
     const episode = store.episode(id);
@@ -236,11 +280,21 @@ export class EpisodeManager {
     const state = store.documents.reflectionSnapshot();
     const messages = store.recentEpisodeTranscripts(id, 200);
     store.setEpisodeStatus(id, 'reflecting');
+    const trace = this.options.exporter && observeReflection(this.options.exporter, {
+      principal, episodeId: id, model: this.options.target.model.id, kind: 'idle', attempt,
+    });
     let closed = false;
     try {
       const changes = await abortable(signal, () => reflectEpisode(this.options.target, episode, state, messages, signal));
       signal.throwIfAborted();
+      trace?.finish({
+        ok: true, usage: changes.usage, summaryChars: changes.episodeSummary.length,
+        memoryOps: changes.memoryOps?.length ?? 0, consolidated: changes.consolidatedMemoryMd !== undefined,
+      });
       closed = this.options.getStore(principal).commitEpisode(id, changes.episodeSummary, tail, 'reflecting', { state, changes });
+    } catch (error) {
+      trace?.finish({ ok: false, error: sanitizeErrorReason(error) });
+      throw error;
     } finally {
       const current = this.options.getStore(principal);
       const status = current.episode(id)?.status;
@@ -250,6 +304,7 @@ export class EpisodeManager {
   }
 
   private closed(principal: string, id: string) {
+    this.reflectionAttempts.delete(id);
     if (this.ephemeral.get(principal)?.getSessionId() === id) this.ephemeral.delete(principal);
     this.options.onClose(principal, id);
   }
@@ -272,8 +327,10 @@ export class EpisodeManager {
     const signal = this.shutdown.signal;
     const task = nextTick().then(() => this.finishCatchup(principal, id, signal, expected))
       .then(() => { this.attemptedCatchup.delete(id); })
-      .catch(() => {
-        if (!signal.aborted) console.warn(JSON.stringify({ event: 'episode_catchup_failed', principalId: principal, episodeId: id }));
+      .catch(error => {
+        if (!signal.aborted) console.warn(JSON.stringify({
+          event: 'episode_catchup_failed', principalId: principal, episodeId: id, reason: sanitizeErrorReason(error),
+        }));
       }).finally(() => this.detached.delete(id));
     this.detached.set(id, task);
   }
@@ -289,11 +346,23 @@ export class EpisodeManager {
     }
     const state = expected ?? store.documents.reflectionSnapshot();
     const messages = store.recentEpisodeTranscripts(id, 200);
-    const changes = await abortable(signal, () => reflectEpisode(this.options.target, episode, state, messages, signal));
-    signal.throwIfAborted();
-    // A previously detached row has no trustworthy revision baseline after another restart.
-    this.options.getStore(principal).commitEpisode(id, changes.episodeSummary, episode.recent_tail, 'closing',
-      expected && { state, changes });
+    const trace = this.options.exporter && observeReflection(this.options.exporter, {
+      principal, episodeId: id, model: this.options.target.model.id, kind: 'catchup', attempt: 1,
+    });
+    try {
+      const changes = await abortable(signal, () => reflectEpisode(this.options.target, episode, state, messages, signal));
+      signal.throwIfAborted();
+      trace?.finish({
+        ok: true, usage: changes.usage, summaryChars: changes.episodeSummary.length,
+        memoryOps: changes.memoryOps?.length ?? 0, consolidated: changes.consolidatedMemoryMd !== undefined,
+      });
+      // A previously detached row has no trustworthy revision baseline after another restart.
+      this.options.getStore(principal).commitEpisode(id, changes.episodeSummary, episode.recent_tail, 'closing',
+        expected && { state, changes });
+    } catch (error) {
+      trace?.finish({ ok: false, error: sanitizeErrorReason(error) });
+      throw error;
+    }
   }
 
   async close() {

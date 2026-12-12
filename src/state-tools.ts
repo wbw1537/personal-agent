@@ -18,9 +18,13 @@ export function updateStateTool(store: MemoryStore, available: () => boolean) {
   return defineTool({
     name: 'update_state',
     label: 'Update personal state',
-    description: 'Patch one subjective MEMORY.md bullet, or replace WORKING.md with current non-scheduled focus and follow-ups.',
+    description: 'Foreground-only state tool (unavailable in background triggers/subagents). Use patch_memory for one MEMORY.md bullet, consolidate_memory to atomically rewrite/deduplicate/prune MEMORY.md with its three fixed headings, or update_working to replace WORKING.md.',
     parameters: Type.Object({
-      action: Type.Union([Type.Literal('patch_memory'), Type.Literal('update_working')]),
+      action: Type.Union([
+        Type.Literal('patch_memory'),
+        Type.Literal('consolidate_memory'),
+        Type.Literal('update_working'),
+      ]),
       section: Type.Optional(Type.Union(memorySections.map(name => Type.Literal(name)))),
       op: Type.Optional(Type.Union([Type.Literal('add'), Type.Literal('replace'), Type.Literal('remove')])),
       match: Type.Optional(Type.String({ minLength: 1, maxLength: memoryBytes })),
@@ -31,11 +35,14 @@ export function updateStateTool(store: MemoryStore, available: () => boolean) {
         if (action === 'update_working' && content !== undefined && !section && !op && match === undefined) {
           return store.documents.updateWorking(content);
         }
+        if (action === 'consolidate_memory' && content !== undefined && !section && !op && match === undefined) {
+          return { ...store.documents.consolidateMemory(content), limit: memoryBytes };
+        }
         if (action === 'patch_memory' && section && op && (op === 'add' ? match === undefined
           : op === 'remove' ? content === undefined : true)) {
           return store.documents.patchMemory({ section, op, match, content });
         }
-        throw new StateInputError('Provide content for update_working, or section and op for patch_memory.');
+        throw new StateInputError('Provide content for update_working/consolidate_memory, or section and op for patch_memory.');
       });
     },
   });

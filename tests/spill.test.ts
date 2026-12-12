@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import type { ToolResultEvent } from '@earendil-works/pi-coding-agent';
-import { resolveSpillDirectory, spillToolResult, toolTextLimit } from '../src/spill.js';
+import { pruneExpiredSpills, resolveSpillDirectory, spillToolResult, toolTextLimit } from '../src/spill.js';
 
 const event = (text: string): ToolResultEvent => ({
   type: 'tool_result',
@@ -66,4 +66,22 @@ test('the guard still bounds the result when the configured spill path is unavai
   assert.match(block.text, /Spill storage unavailable/);
   assert.ok(Buffer.byteLength(block.text) < toolTextLimit);
   assert.equal(warning.mock.callCount(), 1);
+});
+
+test('pruneExpiredSpills deletes expired spill files and empty dirs while retaining recent ones', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'homeview-spill-prune-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const raw = 'z'.repeat(toolTextLimit + 100);
+  await spillToolResult(event(raw), root, 'ep-old');
+  await spillToolResult(event(raw), root, 'ep-new');
+  const oldFile = join(root, 'ep-old', 'call-1.txt');
+  const newFile = join(root, 'ep-new', 'call-1.txt');
+  const now = Date.now();
+  const tenDaysAgo = new Date(now - 10 * 24 * 60 * 60 * 1000);
+  await utimes(oldFile, tenDaysAgo, tenDaysAgo);
+  const removed = await pruneExpiredSpills(root, 7 * 24 * 60 * 60 * 1000, now);
+  assert.equal(removed, 1);
+  await assert.rejects(stat(oldFile));
+  await assert.rejects(stat(join(root, 'ep-old')));
+  assert.equal((await stat(newFile)).isFile(), true);
 });

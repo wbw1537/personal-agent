@@ -163,7 +163,7 @@ test('substantive idle reflection runs once per close and safely applies documen
       reflections++;
       assert.match(text(body.messages[0]!.content), /80% watermark/);
       assert.equal(body.max_completion_tokens ?? body.max_tokens, 4000);
-      assert.equal(body.reasoning_effort, 'high');
+      assert.equal(body.reasoning_effort, undefined);
       assert.equal(body.tools, undefined);
       const consolidatedMemoryMd = reflections === 1 ? emptyMemory :
         emptyMemory.replace('## Identity & Profile\n', '## Identity & Profile\n- ' + 'C'.repeat(4020) + '\n');
@@ -374,4 +374,45 @@ test('a single long turn is substantive and escaped recent dialogue stays within
   assert.ok(tail && tail.includes('User: Q&lt;') && tail.includes('Assistant: A&amp;'));
   assert.ok(tail.length <= 6000);
   await run.close?.();
+});
+
+test('reflection logs error reasons, caps retries, and falls back to closing without infinite loops', async t => {
+  const warnings: string[] = [];
+  t.mock.method(console, 'warn', (msg: unknown) => { warnings.push(String(msg)); });
+  let attempts = 0;
+  const f = await fixture(t, (body, res) => {
+    if (isReflection(body)) {
+      attempts++;
+      return reply(res, 'not valid json at all');
+    }
+    return reply(res, 'A'.repeat(6000));
+  }, 80);
+  const { EpisodeManager } = await import('../src/episodes.js');
+  const { loadModelPool } = await import('../src/models.js');
+  const { InMemoryCredentialStore } = await import('@earendil-works/pi-ai');
+  const { ModelRuntime } = await import('@earendil-works/pi-coding-agent');
+  const modelRuntime = await ModelRuntime.create({
+    credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false,
+  });
+  const pool = await loadModelPool(f.env, modelRuntime);
+  const manager = new EpisodeManager({
+    cwd: f.dir,
+    directory: join(f.dir, 'sessions'),
+    idleMs: 40,
+    reflectionRetryDelaysMs: [30, 30, 30],
+    getStore: () => f.store,
+    target: pool.resolveAlias(pool.routes.text),
+    onClose: () => {},
+  });
+  t.after(() => manager.close());
+  const session = await manager.open(principal);
+  const id = session.getSessionId();
+  f.store.recordTranscript({ entry_id: 'u1', episode_id: id, timestamp: Date.now(), role: 'user', text: 'Substantive question ' + 'x'.repeat(6000) });
+  f.store.recordTranscript({ entry_id: 'a1', episode_id: id, timestamp: Date.now() + 1, role: 'assistant', text: 'Substantive answer ' + 'y'.repeat(6000) });
+  manager.settled(principal, session);
+  const archive = await waitFor(() => closed(f.store, id), 5000);
+  assert.equal(attempts, 3);
+  assert.equal(archive.status, 'closed');
+  assert.ok(warnings.some(w => w.includes('episode_reflection_failed') && w.includes('"reason"')));
+  assert.ok(warnings.some(w => w.includes('episode_reflection_exhausted') && w.includes('"attempts":3')));
 });

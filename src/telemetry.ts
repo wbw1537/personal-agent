@@ -128,7 +128,63 @@ const knownArguments: Record<string, readonly string[]> = {
   spawn_subagent: ['task', 'model', 'contextBrief', 'notifyOnComplete', 'wait', 'waitTimeoutSeconds'],
   update_state: ['action', 'section', 'op', 'match', 'content'],
   history_search: ['query', 'episode_id', 'limit', 'after'],
+  schedule_upsert: ['id', 'name', 'kind', 'runAt', 'delaySeconds', 'cronExpr', 'intervalSeconds', 'timezone', 'prompt', 'priority', 'enabled', 'model', 'inheritContext'],
+  schedule_list: ['includeDisabled'],
+  schedule_delete: ['id'],
+  trigger_rule_upsert: ['id', 'source', 'eventMatch', 'mode', 'cooldownSeconds', 'dedupeWindowSeconds', 'priority', 'respectQuietHours', 'instruction', 'model', 'inheritContext'],
+  trigger_rule_list: [],
+  trigger_rule_delete: ['id'],
+  trigger_history_list: ['source', 'decision', 'limit'],
+  attention_policy_get: [],
+  attention_policy_set: ['quietStart', 'quietEnd', 'timezone', 'allowCriticalInQuiet', 'maxNotificationsPerHour', 'defaultSpeak', 'reset'],
+  notify_user: ['urgency', 'title', 'text', 'speakText', 'channels', 'dedupeKey', 'dedupeWindowSeconds'],
 };
+
+export function observeReflection(exporter: TelemetryExporter, info: {
+  principal: string;
+  episodeId: string;
+  model: string;
+  kind: 'idle' | 'catchup';
+  attempt: number;
+}) {
+  const input = JSON.stringify({ episodeId: info.episodeId, kind: info.kind, attempt: info.attempt });
+  const root = exporter.start('episode-reflection', {
+    'user.id': info.principal, 'session.id': info.principal, 'langfuse.user.id': info.principal, 'langfuse.session.id': info.principal,
+    'langfuse.trace.name': 'homeview-reflection',
+    'langfuse.trace.tags': ['homeview', 'reflection', info.kind],
+    'langfuse.observation.type': 'generation',
+    'gen_ai.request.model': info.model,
+    'langfuse.trace.input': input,
+    'langfuse.observation.input': input,
+  });
+  return {
+    finish(outcome: {
+      ok: boolean;
+      error?: string;
+      usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number };
+      summaryChars?: number;
+      memoryOps?: number;
+      consolidated?: boolean;
+    }) {
+      root.end({
+        ...(outcome.usage && {
+          'gen_ai.usage.input_tokens': outcome.usage.input,
+          'gen_ai.usage.output_tokens': outcome.usage.output,
+          'gen_ai.usage.cache_read.input_tokens': outcome.usage.cacheRead,
+          'gen_ai.usage.cache_creation.input_tokens': outcome.usage.cacheWrite,
+          'gen_ai.usage.total_tokens': outcome.usage.totalTokens,
+        }),
+        'langfuse.observation.output': JSON.stringify({
+          ok: outcome.ok,
+          ...(outcome.summaryChars !== undefined && { summaryChars: outcome.summaryChars }),
+          ...(outcome.memoryOps !== undefined && { memoryOps: outcome.memoryOps }),
+          ...(outcome.consolidated !== undefined && { consolidated: outcome.consolidated }),
+          ...(outcome.error && { error: outcome.error }),
+        }),
+      }, !outcome.ok);
+    },
+  };
+}
 
 function redactedToolArguments(keys: readonly string[], args: unknown) {
   return JSON.stringify(Object.fromEntries(keys

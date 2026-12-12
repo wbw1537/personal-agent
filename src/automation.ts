@@ -319,6 +319,7 @@ export class AutomationStore {
           `);
         });
       }
+      this.pruneExpiredAudio();
     } catch (error) {
       this.db.close();
       throw error;
@@ -643,6 +644,9 @@ export class AutomationStore {
           SELECT seq FROM outbox_events WHERE principal = ? ORDER BY seq DESC LIMIT 1 OFFSET 200
         )
       `).run(principal, principal);
+      this.db.prepare(
+        'UPDATE outbox_events SET audio_mime = NULL, audio_data = NULL WHERE audio_data IS NOT NULL AND created_at_ms < ?',
+      ).run(now - 24 * hourMs);
       return { event: outboxView(row) };
     });
     if (result.duplicate) return result.duplicate;
@@ -651,6 +655,14 @@ export class AutomationStore {
       try { listener(event); } catch { /* Subscribers cannot undo committed delivery. */ }
     }
     return { seq: event.seq, id: event.id, quietDowngraded: event.quietDowngraded, audio: event.audio !== undefined };
+  }
+
+  pruneExpiredAudio(maxAgeMs = 24 * hourMs) {
+    const cutoff = this.now() - maxAgeMs;
+    const result = this.db.prepare(
+      'UPDATE outbox_events SET audio_mime = NULL, audio_data = NULL WHERE audio_data IS NOT NULL AND created_at_ms < ?',
+    ).run(cutoff);
+    return Number(result.changes ?? 0);
   }
 
   latestOutboxSeq(principal: string) {

@@ -804,3 +804,24 @@ test('the server starts its scheduler and runner close stops the scheduler and s
   await nextTick();
   assert.equal(calls.length, 1);
 });
+
+test('pruneExpiredAudio clears old audio blobs while retaining text, and Cloudflare 522 is classified retryable', async t => {
+  const { store, advance } = automation(t, '2026-11-24T02:00:00Z');
+  const synthesize = t.mock.fn(async (text: string) => ({ mime: 'audio/mpeg', data: Buffer.from(text) }));
+  store.setSynthesizer(synthesize);
+  const first = await store.notify(principal, { urgency: 'normal', text: 'Spoken notice', channels: ['surface'] }, signal());
+  assert.equal(first.audio, true);
+  assert.ok(store.outboxAudio(principal, first.id));
+  advance(25 * 60 * 60 * 1000);
+  const cleared = store.pruneExpiredAudio();
+  assert.equal(cleared, 1);
+  assert.equal(store.outboxAudio(principal, first.id), undefined);
+  assert.equal(store.nextOutboxEvent(principal, 0)?.text, 'Spoken notice');
+
+  const { isCloudflareTransientError } = await import('../src/pi-retry.js');
+  assert.equal(isCloudflareTransientError({ stopReason: 'error', errorMessage: '522 status code (no body)' }), true);
+  assert.equal(isCloudflareTransientError({ stopReason: 'error', errorMessage: 'HTTP 520 origin error' }), true);
+  assert.equal(isCloudflareTransientError({ stopReason: 'error', errorMessage: '524 timeout' }), true);
+  assert.equal(isCloudflareTransientError({ stopReason: 'error', errorMessage: '400 Bad Request' }), false);
+  assert.equal(isCloudflareTransientError({ stopReason: 'error', errorMessage: '522 insufficient_quota' }), false);
+});

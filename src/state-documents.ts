@@ -6,6 +6,7 @@ export const memorySections = ['Identity & Profile', 'Communication Preferences'
 export type MemorySection = typeof memorySections[number];
 export const memoryBytes = 6144;
 export const workingBytes = 4096;
+export const consolidationMinRetention = 0.35;
 export const stateMessageType = 'homeview_state';
 export const episodeBootstrapType = 'episode_bootstrap';
 
@@ -176,11 +177,37 @@ export class StateDocuments {
   }
 }
 
+function stripBulletPrefix(line: string) {
+  return line.trim().replace(/^-\s*(?:\[\d{4}-(?:0[1-9]|1[0-2])\]\s*)?/, '').trim();
+}
+
+function normalizeForDedupe(line: string) {
+  return stripBulletPrefix(line).replace(/\s+/g, ' ').replace(/[。；;.,!！?？]+$/, '').trim().toLowerCase();
+}
+
+function isDuplicateBullet(existing: readonly string[], candidate: string) {
+  const norm = normalizeForDedupe(candidate);
+  if (!norm) return true;
+  return existing.some(line => {
+    const cur = normalizeForDedupe(line);
+    if (cur === norm) return true;
+    const shorter = cur.length <= norm.length ? cur : norm;
+    const longer = cur.length <= norm.length ? norm : cur;
+    if (shorter.length < 32 || shorter.length / longer.length < 0.8) return false;
+    if (!longer.startsWith(shorter)) return false;
+    const nextChar = longer[shorter.length] ?? '';
+    return /[\s，,；;。.:：、\-—(（]/.test(nextChar);
+  });
+}
+
 function validateConsolidation(content: string, old: string, month: string) {
   const normalized = renderMemory(parseMemory(content, month));
   const bytes = Buffer.byteLength(normalized);
   if (bytes > memoryBytes) throw new StateInputError('MEMORY.md exceeds 6144 UTF-8 bytes.');
-  if (bytes < Buffer.byteLength(old) * 0.7) throw new StateInputError('Memory consolidation exceeds the 30% shrink limit.');
+  const oldBytes = Buffer.byteLength(old);
+  if (oldBytes > Buffer.byteLength(emptyMemory) && bytes < oldBytes * consolidationMinRetention) {
+    throw new StateInputError('Memory consolidation exceeds the 65% shrink limit.');
+  }
   return normalized;
 }
 
@@ -189,11 +216,20 @@ function applyMemoryPatch(old: string, patch: MemoryPatch, month: string) {
   const lines = sections[memorySections.indexOf(patch.section)];
   if (!lines) throw new StateInputError('Invalid memory section.');
   if (patch.op === 'add') {
-    lines.push(memoryBullet(patch.content ?? '', month));
+    const bullet = memoryBullet(patch.content ?? '', month);
+    const allBullets = sections.flat();
+    if (isDuplicateBullet(allBullets, bullet)) return renderMemory(sections);
+    lines.push(bullet);
   } else {
-    const match = patch.match?.trim();
-    if (!match) throw new StateInputError('A match is required to replace or remove a memory bullet.');
-    const matching = lines.flatMap((line, index) => line.includes(match) ? [index] : []);
+    const rawMatch = patch.match?.trim();
+    if (!rawMatch) throw new StateInputError('A match is required to replace or remove a memory bullet.');
+    let matching = lines.flatMap((line, index) => line.includes(rawMatch) ? [index] : []);
+    if (matching.length === 0) {
+      const stripped = stripBulletPrefix(rawMatch);
+      if (stripped) {
+        matching = lines.flatMap((line, index) => stripBulletPrefix(line).includes(stripped) ? [index] : []);
+      }
+    }
     if (matching.length !== 1) throw new StateInputError('The match must identify exactly one bullet in that section.');
     const index = matching[0]!;
     if (patch.op === 'remove') lines.splice(index, 1);

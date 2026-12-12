@@ -3,13 +3,31 @@ import type { AgentSession, AgentSessionEvent } from '@earendil-works/pi-coding-
 export const modelRetryDelaysMs = [5_000, 10_000, 30_000] as const;
 export type ModelRetryDelays = readonly [number, number, number];
 
+const cloudflareTransientPattern = /(?<![a-z0-9])(?:520|522|524)(?![a-z0-9])/;
+const nonRetryableLimitPattern = /insufficient_quota|available balance|out of budget|quota exceeded|billing/i;
+
+export function isCloudflareTransientError(message: { stopReason?: unknown; errorMessage?: unknown } | undefined) {
+  if (!message || message.stopReason !== 'error' || typeof message.errorMessage !== 'string') return false;
+  return !nonRetryableLimitPattern.test(message.errorMessage) && cloudflareTransientPattern.test(message.errorMessage);
+}
+
+type RetryableSession = {
+  _isRetryableError?: (message: { stopReason?: unknown; errorMessage?: unknown }) => boolean;
+};
+
 export function piModelRetry(session: AgentSession, scope: 'foreground' | 'subagent' | 'trigger',
   delaysMs: ModelRetryDelays) {
   const settings = session.settingsManager;
   const getRetrySettings = settings.getRetrySettings;
+  const retryableSession = session as unknown as RetryableSession;
+  const originalIsRetryable = retryableSession._isRetryableError;
   let retries = 0;
   let nonTransient = false;
   let compacting = false;
+  if (typeof originalIsRetryable === 'function') {
+    retryableSession._isRetryableError = (message: { stopReason?: unknown; errorMessage?: unknown }) =>
+      originalIsRetryable.call(session, message) || isCloudflareTransientError(message);
+  }
   // Pi 1.6 applies its exponential calculation and then clamps it to maxAgentDelayMs.
   // Give it the next delay as both values and let Pi own the continuation and abortable sleep.
   settings.getRetrySettings = () => {
@@ -37,5 +55,11 @@ export function piModelRetry(session: AgentSession, scope: 'foreground' | 'subag
     }
   }
 
-  return { observe, close: () => { settings.getRetrySettings = getRetrySettings; } };
+  return {
+    observe,
+    close: () => {
+      settings.getRetrySettings = getRetrySettings;
+      if (originalIsRetryable) retryableSession._isRetryableError = originalIsRetryable;
+    },
+  };
 }
