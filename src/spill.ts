@@ -52,6 +52,9 @@ async function writeSpill(directory: string, call: string, buffer: Buffer) {
 }
 
 export async function spillToolResult(event: ToolResultEvent, root: string, episodeId: string): Promise<ToolResultEventResult | undefined> {
+  // Nested tool calls (for example MCP calls inside a codemode script) must return
+  // untruncated payloads to their caller; the outer tool's own result is still bounded here.
+  if (event.parentToolCallId) return;
   // The model needs the full validation diagnostic to repair an A2UI batch in the same turn.
   if (event.toolName === 'render_a2ui' && event.isError) return;
   const text = event.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('');

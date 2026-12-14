@@ -85,3 +85,15 @@ test('pruneExpiredSpills deletes expired spill files and empty dirs while retain
   await assert.rejects(stat(join(root, 'ep-old')));
   assert.equal((await stat(newFile)).isFile(), true);
 });
+
+test('nested tool calls with parentToolCallId bypass spill truncation so codemode scripts receive full JSON', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'homeview-spill-nested-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const nested: ToolResultEvent = {
+    ...event(JSON.stringify({ id: 'task-1', finalText: 'x'.repeat(toolTextLimit + 1024) })),
+    toolName: 'mcp__codex__worker_task',
+    parentToolCallId: 'call-codemode-1',
+  };
+  assert.equal(await spillToolResult(nested, root, 'ep-nested'), undefined);
+  await assert.rejects(stat(join(root, 'ep-nested')));
+});
