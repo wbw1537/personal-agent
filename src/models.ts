@@ -3,6 +3,8 @@ import { getSupportedThinkingLevels, type Api, type Model, type ModelThinkingLev
 import type { ModelRouteRequest, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { z } from 'zod';
 import { modelAliasPattern, thinkingLevelInput, thinkingLevels, type Turn } from './contract.js';
+import { subscriptionCatalog } from './chatgpt-models.js';
+import type { ChatGPT } from './chatgpt.js';
 import { credential } from './credentials.js';
 import { ModelSelectionError, resolveReplyModes, splitTurnEnvelope } from './turn.js';
 
@@ -53,7 +55,7 @@ export type CatalogModel = {
   thinkingLevels: ModelThinkingLevel[]; contextWindow: number; maxTokens: number;
 };
 export type ModelPreset = { alias: string; modelId: string; thinkingLevel: ModelThinkingLevel; fallback?: string };
-type PhysicalModel = { catalog: CatalogModel; model: Model<Api>; apiKey: string };
+export type PhysicalModel = { catalog: CatalogModel; model: Model<Api>; apiKey: string };
 export type ResolvedModel = {
   alias: string;
   provider: string;
@@ -68,6 +70,7 @@ export type ResolvedModel = {
 export type RouterState = { alias: string; thinkingLevel?: ModelThinkingLevel; tried?: string[] };
 
 export interface ModelPool {
+  subscriptionModels?: (force?: boolean) => Promise<CatalogModel[]>;
   readonly virtualModel: Model<Api>;
   readonly backgroundModel: Model<Api>;
   readonly aliases: readonly string[];
@@ -144,7 +147,7 @@ function defaultThinkingLevel(levels: readonly ModelThinkingLevel[], preferred: 
 
 const physicalId = (spec: PhysicalSpec) => `${spec.provider}/${spec.model}`;
 
-export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelRuntime): Promise<ModelPool> {
+export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelRuntime, chatgpt?: ChatGPT): Promise<ModelPool> {
   let rawSpecs: Record<string, ModelSpec>;
   let rawCatalog: PhysicalSpec[] = [];
   let rawRoutes: z.infer<typeof routesSchema> = {};
@@ -199,6 +202,9 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     groups.set(id, group);
   }
 
+  if (chatgpt && [...groups.keys()].some(key => key.startsWith('openai/'))) {
+    throw Error('ChatGPT requires a separate provider from static OpenAI models');
+  }
   const endpoints = new Map<string, string>();
   for (const spec of [...rawCatalog, ...Object.values(rawSpecs)]) {
     if (!spec.baseUrl) continue;
@@ -434,6 +440,7 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
   }
 
   return {
+    subscriptionModels: chatgpt && subscriptionCatalog(chatgpt, modelRuntime, globalWindow ?? minContextWindow, physical),
     virtualModel: registerRouter('auto', true), backgroundModel: registerRouter('background', false),
     aliases, presets, catalog: [...physical.values()].map(target => target.catalog), routes, minContextWindow,
     hasAlias: alias => entries.has(alias),

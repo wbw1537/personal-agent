@@ -103,6 +103,51 @@ turns have no limit based on the number of tool calls; execution is bounded by
 per-tool timeouts, inactivity watchdogs and cancellation. Project extensions,
 skills and local Pi shell and filesystem tools are disabled.
 
+## ChatGPT plan on the private Debian deployment
+
+Set `HOMEVIEW_CHATGPT_DIR` to a private, persistent directory owned by the
+Agent (0700) outside the workspace. This feature reserves the `openai`
+provider. Keep static providers and every automatic preset unchanged. The
+Debian container must have a private Linux network namespace for its abstract
+admin socket. Keep the directory out of source control, exports and logs.
+
+Use `node scripts/chatgpt.mjs login` from Fedora with an existing verified SSH
+route to Debian. For a headless Fedora host forward TCP 14753 to its loopback
+over SSH and run `node scripts/chatgpt.mjs login --headless` on that host.
+Enter `http://127.0.0.1:14753` in the forwarded browser within ten minutes.
+Check the app and workspace, consent to using your plan and click the button
+on the callback page within two minutes to bind that browser. The browser must
+trust the private console certificate and reach the Debian LAN origin.
+
+The helper forwards the callback to the Agent over SSH. Debian validates
+PKCE flow state, the signed ID token, nonce and permission. It saves the
+issued registration, verified subject, host ID and rotating credentials in
+one atomic 0600 file. The Agent alone renews the grant. Reauthorization
+reuses this registration and requires the same account. The helper supports
+one owner and one bound browser. Keep using the existing Codex login separately.
+
+- `status` checks the account catalog. `test` also requests a synthetic OK from
+  GPT-6.3 Astra when listed and consumes a small amount of plan allowance.
+- `pair` (also supports `--headless`) binds another browser without a new
+  registration. It replaces the previous binding. Pair again after 30 days.
+- `logout` stops local plan access and attempts revocation. If remote revocation
+  is unconfirmed disconnect the app in ChatGPT settings. The host and registration
+  mapping remain for reauthorization. Never paste the callback URL or tokens.
+
+The HTTPS Console uses a separate HttpOnly browser cookie. Ordinary LAN
+sessions, API bearer holders, schedules and subagents cannot select this
+plan. Only explicit foreground selections send conversation history, memory
+and tool context to OpenAI. The Agent still shares its normal personal
+timeline across channels. Select Auto to return to standard routing.
+Compaction after subscription turns uses the existing text preset.
+
+The model picker refreshes its five-minute cache from the account-specific
+[models endpoint](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+on demand. Invisible models stay hidden. Server additions without known Pi
+metadata get basic text support. Astra 6.3 uses the Responses transport and
+low through max reasoning with the deployment's context cap.
+[Manage usage](https://chatgpt.com/settings/usage) for subscription limits.
+
 ## Tools and MCP
 
 | Capability | URL variable | Token variable | Mounted credential |

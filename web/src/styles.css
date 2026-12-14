@@ -238,6 +238,10 @@ details[open] > summary .chevron { transform: rotate(90deg); }
 .notification-label strong { font-weight: 600; }
 .notification p { margin: 4px 0 0; font-size: 14px; line-height: 1.6; }
 
+.plan-usage { max-width: var(--column); margin: 0 auto 7px; font-size: 12px; color: var(--secondary); }
+.plan-usage a, .plan-refresh { color: #166652; }
+.plan-refresh { font-size: 13px; border: 0; background: transparent; cursor: pointer; }
+.plan-refresh:disabled { opacity: .55; cursor: default; }
 .composer-area {
   min-width: 0;
   padding: 3px var(--right) max(20px, env(safe-area-inset-bottom)) var(--left);

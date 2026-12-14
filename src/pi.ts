@@ -19,11 +19,13 @@ import { historySearchTool, updateStateTool } from './state-tools.js';
 import { pruneExpiredSpills, resolveSpillDirectory, toolResultSpillExtension } from './spill.js';
 import { archiveLegacySessions, openTimeline } from './episode-files.js';
 import { defaultEpisodeIdleMs, EpisodeManager, episodeWriteTools, formatInbox, formatState, lifecycleMode } from './episodes.js';
+import { ChatGPT } from './chatgpt.js';
+import { withSubscription } from './chatgpt-models.js';
 import { loadModelPool, type ResolvedModel, type RouterState } from './models.js';
 import { modelRetryDelaysMs, piModelRetry, type ModelRetryDelays } from './pi-retry.js';
 import { defaultSubagentStallTimeoutMs, piActivity, stallWatchdog } from './stall-watchdog.js';
 import { observeTurn, TelemetryExporter } from './telemetry.js';
-import { abortError, AgentTurnError, formatSubagentEnvelope, formatTurnEnvelope, resolvePrincipalId, resolveTimezone,
+import { abortError, AgentTurnError, ModelSelectionError, formatSubagentEnvelope, formatTurnEnvelope, resolvePrincipalId, resolveTimezone,
   resolveReplyModes } from './turn.js';
 import { toolSummary } from './tool-summary.js';
 import { homeviewMcpExtension, loadMcpConfigFromEnv } from './mcp.js';
@@ -249,7 +251,8 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
   const modelRuntime = await ModelRuntime.create({
     credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false,
   });
-  const pool = await loadModelPool(env, modelRuntime);
+  const chatgpt = env.HOMEVIEW_CHATGPT_DIR ? await ChatGPT.open(env.HOMEVIEW_CHATGPT_DIR) : undefined;
+  const pool = await loadModelPool(env, modelRuntime, chatgpt);
   const modelKeys = [...new Set([
     ...pool.aliases.map(alias => pool.resolveAlias(alias).apiKey),
     ...pool.catalog.map(model => pool.select(model.id).apiKey),
@@ -302,13 +305,15 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
   function resolveSessionCompactionModel(session: AgentSession, turnModel?: ResolvedModel, foreground = true) {
     const branch = session.sessionManager.getBranch();
     const router = foreground ? pool.virtualModel : pool.backgroundModel;
-    return pool.resolveWorkingModel({
+    const working = pool.resolveWorkingModel({
       state: latestRoutedState(branch, router.provider, router.id),
       model: session.routedModel?.model ?? latestAssistantPhysicalModel(branch),
       messages: convertToLlm(branch.flatMap(entry =>
         entry.type === 'message' && entry.message.role === 'user' ? [entry.message] : [])),
       turnModel,
     });
+    // Compaction can run without the user present or after another client joins.
+    return chatgpt && working.provider === 'openai' ? pool.resolveAlias(pool.routes.text) : working;
   }
 
   function sessionSettings(contextWindow: number) {
@@ -902,7 +907,10 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     if (current.signal.aborted) error = abortError(current.signal);
     else if (shutdown.signal.aborted && !current.superseded) error = abortError(shutdown.signal);
     else if (failure || current.assistantFailed) {
-      error = modelTurnError(failure, current.assistantErrorMessage);
+      error = current.turn.subscriptionApproved
+        ? new AgentTurnError('model_error', /subscription_sharing_.*usage_limit_exceeded/.test(current.assistantErrorMessage ?? '')
+          ? 'chatgpt_limit' : 'chatgpt_unavailable')
+        : modelTurnError(failure, current.assistantErrorMessage);
     } else if (!hasDelivery(output)) {
       error = new AgentTurnError('empty_turn');
     }
@@ -1210,9 +1218,21 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     if (signal.aborted) throw abortError(signal);
     const principal = principalFor(turn);
     if (running.has(principal)) throw new AgentTurnError('capacity');
-    const pending = execute(delivery(turn, signal, principal, onEvent), principal).finally(() => running.delete(principal));
+    const task = () => execute(delivery(turn, signal, principal, onEvent), principal);
+    const pending = (chatgpt && turn.subscriptionApproved && turn.model?.startsWith('openai/') && !turn.trigger
+      ? withSubscription(turn.model, task) : task()).finally(() => running.delete(principal));
     running.set(principal, pending);
     return pending;
+  };
+  if (chatgpt && pool.subscriptionModels) run.subscription = {
+    account: chatgpt, models: pool.subscriptionModels,
+    async probe() {
+      const target = pool.select('openai/gpt-6.3-astra', 'low');
+      const result = await withSubscription(target.alias, () => modelRuntime.completeSimple(target.model, {
+        messages: [{ role: 'user', content: 'Reply with the single word OK.', timestamp: Date.now() }],
+      }, { reasoning: 'low', signal: AbortSignal.timeout(60_000) }));
+      return result.stopReason === 'stop' && result.content.some(item => item.type === 'text' && item.text.trim() === 'OK');
+    },
   };
   run.principalId = principalFor;
   if (episodes) run.bindMailbox = mailbox => episodes.bindMailbox(mailbox);
@@ -1230,6 +1250,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     if (shutdown.signal.aborted) return Promise.reject(new AgentTurnError('aborted'));
     if (signal.aborted) return Promise.reject(abortError(signal));
     const principal = request.principalId;
+    if (chatgpt && request.model?.startsWith('openai/')) throw new ModelSelectionError('Unknown model');
     const selected = request.model ? pool.select(request.model, request.thinkingLevel) : undefined;
     if (running.has(principal)) return Promise.reject(new AgentTurnError('capacity'));
     const pending = (async () => {
@@ -1246,6 +1267,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     const principal = principalFor(turn);
     const entry = sessions.get(principal);
     const active = entry?.active;
+    if (turn.subscriptionApproved || active?.first.turn.subscriptionApproved) return;
     if (!entry?.session.isStreaming || !active?.canSteer || active.first.turn.trigger
       || active.steer || active.first.signal.aborted || signal.aborted) return;
     let next: Delivery;

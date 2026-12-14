@@ -108,7 +108,8 @@ async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: 
     const status = category === 'capacity' ? 429 : category === 'timeout' ? 504 : category === 'aborted' ? 499 : 502;
     console.error(JSON.stringify({ event: 'turn_error', category, status, durationMs: Math.round(performance.now() - started),
       principalId: mailbox.principalId(turn), stream: true }));
-    send('error', { category, message: category === 'capacity' ? 'Agent busy' : 'Agent model unavailable' });
+    const limited = turn.subscriptionApproved && error instanceof AgentTurnError && error.detail === 'chatgpt_limit';
+    send('error', { category, message: limited ? 'chatgpt_limit' : category === 'capacity' ? 'Agent busy' : 'Agent model unavailable' });
   } finally {
     clearInterval(keepalive);
     watchdog.stop();
@@ -271,10 +272,11 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     const isCompact = req.method === 'POST' && path === '/v1/compact';
     const isTurn = req.method === 'POST' && req.url === '/v1/turn';
     const isConsoleAuth = path === '/v1/console/auth';
+    const isPair = req.method === 'POST' && path === '/v1/console/chatgpt/pair';
     const isBootstrap = req.method === 'GET' && path === '/v1/console/bootstrap';
     const isEpisodes = req.method === 'GET' && path === '/v1/console/episodes';
     const audioPath = isAudioPath(req.url) ? req.url : undefined;
-    if (!isOutbox && !outboxAudioId && !isCompact && !isTurn && !isConsoleAuth && !isBootstrap && !isEpisodes
+    if (!isOutbox && !outboxAudioId && !isCompact && !isTurn && !isConsoleAuth && !isPair && !isBootstrap && !isEpisodes
       && !(audioPath && req.method === 'POST')) {
       try {
         if (await serveConsole(req, res, path)) return;
@@ -338,11 +340,33 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       return json(res, 401, { error: 'Unauthorized' });
     }
     if (browserAuth && cookieForbidden) return json(res, 403, { error: 'Forbidden' });
+    // The general API bearer and trusted LAN mode do not grant plan access.
+    const plan = run.subscription;
+    const secureBrowser = browserAuth && !crossSite && req.headers['x-forwarded-proto'] === 'https'
+      && (origin === undefined || origin.startsWith('https://'));
+    if (isPair) {
+      if (!plan || !secureBrowser || !origin || !cookieSession) return json(res, 403, { error: 'Forbidden' });
+      try {
+        const proof = (await body(req) as { proof?: unknown }).proof;
+        const value = typeof proof === 'string' && proof.length === 43 && plan.account.claim(proof);
+        if (!value) return json(res, 403, { error: 'Forbidden' });
+        res.setHeader('Set-Cookie', '__Host-pa_plan=' + value + '; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=2592000');
+        return json(res, 200, { paired: true });
+      } catch { return json(res, 400, { error: 'Pairing failed' }); }
+    }
+    const planCookie = req.headers.cookie?.match(/(?:^|;\s*)__Host-pa_plan=([\w-]{43})(?:;|$)/)?.[1];
+    const owner = secureBrowser && plan?.account.owns(planCookie);
     if (isBootstrap) {
       if (!run.console) return json(res, 503, { error: 'Console unavailable' });
       const { timezone, lifecycle, models, presets, routes, a2ui } = run.console.bootstrap;
       const bootstrap: ConsoleBootstrap = { principalId: defaultPrincipal, timezone, lifecycle,
         audioEnabled: Boolean(audio), models, presets, routes, a2ui };
+      if (owner && plan) {
+        try {
+          const extras = await plan.models(new URLSearchParams(query).get('refresh') === '1');
+          return json(res, 200, { ...bootstrap, models: [...models, ...extras], chatgpt: 'connected' });
+        } catch { return json(res, 200, { ...bootstrap, chatgpt: 'unavailable' }); }
+      }
       return json(res, 200, bootstrap);
     }
     if (isEpisodes) {
@@ -424,6 +448,13 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     if (browserAuth) {
       if (turn.principalId && turn.principalId !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
       turn.principalId = defaultPrincipal;
+    }
+    if (plan && turn.model?.startsWith('openai/')) {
+      if (!owner || !origin || !cookieSession) return json(res, 403, { error: 'Forbidden' });
+      try {
+        if (!(await plan.models()).some(item => item.id === turn.model)) return json(res, 400, { error: 'Unknown model' });
+      } catch { return json(res, 503, { error: 'ChatGPT unavailable' }); }
+      (turn as Turn).subscriptionApproved = true;
     }
     try { run.validateTurn?.(turn); }
     catch (error) {

@@ -91,6 +91,7 @@ export type ProactiveEvent = {
 
 export type Turn = z.infer<typeof turnInput> & {
   // Internal-only metadata. The strict HTTP turn schema never accepts this field.
+  subscriptionApproved?: boolean;
   trigger?: {
     source: TriggerSource; kind: string; ruleId?: string; quietHours: boolean;
     model?: string; eventId?: string;
@@ -175,6 +176,11 @@ export type CompactResult =
 
 export type TurnEventListener = (event: TurnStreamEvent) => void;
 export type Runner = ((turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output>) & {
+  subscription?: {
+    probe(): Promise<boolean>;
+    account: import('./chatgpt.js').ChatGPT;
+    models: NonNullable<ModelPool['subscriptionModels']>;
+  };
   principalId?: (turn: Turn) => string;
   validateTurn?: (turn: Turn) => void;
   bindMailbox?: (mailbox: import('./mailbox.js').PrincipalMailbox) => void;

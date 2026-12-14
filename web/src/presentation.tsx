@@ -152,6 +152,9 @@ export function Composer({
   const micLabel = recording === 'recording' ? '停止录音'
     : recording === 'uploading' ? '正在转写' : recording === 'opening' ? '正在开启麦克风' : '录音';
   return <div className="composer-area">
+    {bootstrap.chatgpt && model.startsWith('openai/') && <p className="plan-usage">
+      使用 ChatGPT 订阅 · 对话上下文将发送至 OpenAI　<a href="https://chatgpt.com/settings/usage"
+        target="_blank" rel="noreferrer">管理用量 ↗</a></p>}
     {feedback && <p className="feedback" role="status">{feedback}</p>}
     <form className="composer" onSubmit={event => { event.preventDefault(); submit(); }}>
       <div className="input-size" data-draft={draft}>
@@ -176,7 +179,9 @@ export function Composer({
               })}
             </optgroup>
             <optgroup label="全部模型">
-              {bootstrap.models.map(model => <option key={model.id} value={model.id}>{model.id}</option>)}
+              {bootstrap.models.map(model => <option key={model.id} value={model.id}>
+                {bootstrap.chatgpt && model.id.startsWith('openai/') ? 'ChatGPT · ' + (model.label || model.model) : model.id}
+              </option>)}
             </optgroup>
           </select>
           <select aria-label="思考级别" value={thinking}

@@ -7,6 +7,7 @@ export type Catalog = {
 };
 
 export type Bootstrap = Catalog & {
+  chatgpt?: 'connected' | 'unavailable';
   timezone: string;
   audioEnabled: boolean;
   a2ui?: { version: '1.0'; catalogId: string };

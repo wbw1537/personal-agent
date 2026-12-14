@@ -93,6 +93,41 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
   const anchor = useRef<{ element: Element; top: number } | null>(null);
   const clock = useMemo(() => clockFor(bootstrap?.timezone), [bootstrap?.timezone]);
 
+  const [refreshing, setRefreshing] = useState(false);
+  async function refreshModels() {
+    setRefreshing(true);
+    try {
+      const config = await json<Bootstrap>('/v1/console/bootstrap?refresh=1');
+      setBootstrap(config);
+      if (model.startsWith('openai/') && !config.models.some(item => item.id === model)) {
+        setModel('');
+        setThinking('');
+        setFeedback('订阅模型暂不可用，请重新选择模型。');
+      }
+    } catch { setFeedback('模型列表刷新失败'); }
+    finally { setRefreshing(false); }
+  }
+
+  // A one-time pairing proof travels from the SSH helper's local callback
+  // window. OAuth credentials never enter the console.
+  useEffect(() => {
+    if (!window.opener) return;
+    let pending = false;
+    const pair = async (event: MessageEvent) => {
+      if (pending || event.source !== window.opener || !/^http:\/\/127\.0\.0\.1:\d+$/.test(event.origin)
+        || event.data?.type !== 'pa-pair' || !/^[\w-]{43}$/.test(event.data.proof)) return;
+      pending = true;
+      try {
+        await json('/v1/console/chatgpt/pair', jsonPost({ proof: event.data.proof }));
+        window.opener.postMessage('pa-paired', event.origin);
+        window.opener = null;
+        location.reload();
+      } catch { setFeedback('浏览器绑定失败，请重新运行 pair。'); }
+    };
+    window.addEventListener('message', pair);
+    return () => window.removeEventListener('message', pair);
+  }, []);
+
   const reportError = useCallback((error: unknown, message: string) => {
     if (error instanceof HttpError && error.status === 401) locked();
     else setFeedback(message);
@@ -279,7 +314,8 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
             return;
           case 'error':
             update(id, message => ({ ...finishTools(message), pending: false,
-              notice: event.category === 'capacity' ? '助手正忙，请稍后重试'
+              notice: event.message === 'chatgpt_limit' ? 'ChatGPT 额度受限，请查看用量或选择其他模型'
+                : event.category === 'capacity' ? '助手正忙，请稍后重试'
                 : event.category === 'timeout' ? '回复超时' : '回复失败' }));
             return;
         }
@@ -291,10 +327,11 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
         locked();
         return;
       }
-      const invalid = error instanceof HttpError && error.status === 400;
+      const unavailable = model.startsWith('openai/') && error instanceof HttpError && [403, 503].includes(error.status);
+      const invalid = error instanceof HttpError && (error.status === 400 || unavailable);
       if (invalid && !a2uiAction && sequence === nextMessage.current) setDraft(current => current || text);
       update(id, message => ({ ...finishTools(message), pending: false,
-        notice: signal.aborted ? '已停止' : invalid ? (a2uiAction ? '无法执行此操作' : '请检查模型和思考级别') : '回复失败' }));
+        notice: signal.aborted ? '已停止' : unavailable ? '请检查 ChatGPT 授权并刷新模型' : invalid ? (a2uiAction ? '无法执行此操作' : '请检查模型和思考级别') : '回复失败' }));
     } finally {
       streams.current.delete(id);
       if (!lifetime.current?.signal.aborted) setActive(streams.current.size > 0);
@@ -329,6 +366,9 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
   return <div className="console">
     <header className="topbar">
       <Brand />
+      {bootstrap?.chatgpt && <button type="button" className="plan-refresh" disabled={refreshing || active}
+        onClick={refreshModels}>{refreshing ? '正在刷新…' : bootstrap.chatgpt === 'connected'
+          ? '刷新 ChatGPT 模型' : 'ChatGPT 不可用 · 重试'}</button>}
       {showLogout && <button type="button" className="icon-button logout" aria-label="退出" title="退出"
         onClick={logout} disabled={loggingOut}><Icon name="logout" /></button>}
     </header>
