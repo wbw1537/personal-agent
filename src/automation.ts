@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import type { AudioProxy } from './audio.js';
-import { principalPattern, type ProactiveEvent, type TriggerDecision, type TriggerResponse,
-  type TriggerSource, type Urgency } from './contract.js';
+import { modelAliasPattern, principalPattern, triggerSourcePattern, type ProactiveChannel, type ProactiveEvent, type TriggerDecision,
+  type TriggerResponse, type TriggerSource, type Urgency } from './contract.js';
 import { defaultTimezone, localTimeFormatter, localTimeParts, nextCronOccurrence } from './cron.js';
 import { initializeFile } from './private-storage.js';
 
@@ -33,13 +33,13 @@ type ScheduleKind = typeof scheduleKinds[number];
 export type ScheduleInput = {
   id?: string; name: string; kind: ScheduleKind; runAt?: string; delaySeconds?: number;
   cronExpr?: string; intervalSeconds?: number; timezone?: string; prompt: string;
-  priority?: Urgency; enabled?: boolean;
+  priority?: Urgency; enabled?: boolean; model?: string; inheritContext?: boolean;
 };
 type ScheduleRow = {
   id: string; principal: string; name: string; kind: ScheduleKind; run_at_ms: number;
   cron_expr: string | null; interval_seconds: number | null; timezone: string; prompt: string;
   priority: Urgency; enabled: number; last_fired_at_ms: number | null; fire_count: number;
-  created_at_ms: number; updated_at_ms: number;
+  created_at_ms: number; updated_at_ms: number; model: string | null; inherit_context: number | null;
 };
 
 function scheduleView(row: ScheduleRow) {
@@ -48,6 +48,8 @@ function scheduleView(row: ScheduleRow) {
     ...(row.cron_expr !== null && { cronExpr: row.cron_expr }),
     ...(row.interval_seconds !== null && { intervalSeconds: row.interval_seconds }),
     timezone: row.timezone, prompt: row.prompt, priority: row.priority, enabled: Boolean(row.enabled),
+    ...(row.model !== null && { model: row.model }),
+    ...(row.inherit_context !== null && { inheritContext: Boolean(row.inherit_context) }),
     ...(row.last_fired_at_ms !== null && { lastFiredAt: iso(row.last_fired_at_ms) }),
     fireCount: row.fire_count, createdAt: iso(row.created_at_ms), updatedAt: iso(row.updated_at_ms),
   };
@@ -57,17 +59,18 @@ export const ruleModes = ['off', 'observe', 'auto'] as const;
 export type TriggerRuleInput = {
   id: string; source: TriggerSource; eventMatch: string; mode: typeof ruleModes[number];
   cooldownSeconds?: number; dedupeWindowSeconds?: number; priority?: Urgency;
-  respectQuietHours?: boolean; instruction?: string;
+  respectQuietHours?: boolean; instruction?: string; model?: string; inheritContext?: boolean;
 };
 type RuleRow = {
   id: string; principal: string; source: TriggerSource; event_match: string; mode: TriggerRuleInput['mode'];
   cooldown_seconds: number; dedupe_window_seconds: number; priority: Urgency; respect_quiet_hours: number;
   instruction: string; last_fired_at_ms: number | null; created_at_ms: number; updated_at_ms: number;
+  model: string | null; inherit_context: number | null;
 };
 const bootstrapRules: TriggerRuleInput[] = [
   { id: 'codex.ticket_terminal', source: 'codex', eventMatch: 'ticket.*', mode: 'auto',
     cooldownSeconds: 10, dedupeWindowSeconds: 300, priority: 'normal',
-    instruction: 'Summarize Codex task completion, failure, or approval request concisely and call notify_user so the user sees the outcome or can approve.' },
+    instruction: 'Summarize Codex task completion, failure, or approval request concisely and call notify_user so the user sees the outcome or can approve. Pass a deterministic dedupeKey such as codex:<taskId> for the same outcome across callbacks, polls, and follow-ups.' },
   { id: 'ha.default', source: 'ha', eventMatch: '*', mode: 'observe',
     cooldownSeconds: 1800, dedupeWindowSeconds: 120, priority: 'normal',
     instruction: 'Observe Home Assistant events until the user or assistant promotes specific rules to auto.' },
@@ -78,6 +81,8 @@ function ruleView(row: RuleRow) {
     id: externalId(row.id), source: row.source, eventMatch: row.event_match, mode: row.mode,
     cooldownSeconds: row.cooldown_seconds, dedupeWindowSeconds: row.dedupe_window_seconds,
     priority: row.priority, respectQuietHours: Boolean(row.respect_quiet_hours), instruction: row.instruction,
+    ...(row.model !== null && { model: row.model }),
+    ...(row.inherit_context !== null && { inheritContext: Boolean(row.inherit_context) }),
     ...(row.last_fired_at_ms !== null && { lastFiredAt: iso(row.last_fired_at_ms) }),
     createdAt: iso(row.created_at_ms), updatedAt: iso(row.updated_at_ms),
   };
@@ -93,7 +98,7 @@ type EventRow = {
 };
 export type TriggerJob = {
   event: EventInput; eventId: string; ruleId?: string; instruction?: string; schedulePrompt?: string; timezone?: string;
-  priority: Urgency; respectQuietHours: boolean;
+  priority: Urgency; respectQuietHours: boolean; model?: string;
 };
 type Admission = { response: TriggerResponse; job?: TriggerJob };
 
@@ -123,13 +128,14 @@ function mustBeQuiet(urgency: Urgency, policy: AttentionPolicy, time: number) {
 }
 
 export type NotificationInput = {
-  urgency: Urgency; title?: string; text: string; speakText?: string; sceneXml?: string;
-  ttlSeconds?: number; channels?: string[];
+  urgency: Urgency; title?: string; text: string; speakText?: string; channels?: ProactiveChannel[];
+  dedupeKey?: string; dedupeWindowSeconds?: number;
 };
+type NotificationReceipt = { seq: number; id: string; quietDowngraded: boolean; audio: boolean; deduped?: true };
 type OutboxRow = {
   seq: number; id: string; principal: string; urgency: Urgency; title: string | null; text: string;
   speech_text: string | null; audio_mime: string | null; audio_data: string | null;
-  scene_xml: string | null; ttl_seconds: number | null; channels_json: string;
+  channels_json: string;
   quiet_downgraded: number; created_at_ms: number;
 };
 
@@ -139,7 +145,6 @@ function outboxView(row: OutboxRow): ProactiveEvent {
     ...(row.title !== null && { title: row.title }), text: row.text,
     ...(row.speech_text !== null && { speechText: row.speech_text }),
     ...(row.audio_mime !== null && row.audio_data !== null && { audio: { mime: row.audio_mime, data: row.audio_data } }),
-    ...(row.scene_xml !== null && { scene: { xml: row.scene_xml, ...(row.ttl_seconds !== null && { ttlSeconds: row.ttl_seconds }) } }),
     channels: JSON.parse(row.channels_json), quietDowngraded: Boolean(row.quiet_downgraded), createdAt: iso(row.created_at_ms),
   };
 }
@@ -227,14 +232,15 @@ export class AutomationStore {
         CREATE INDEX IF NOT EXISTS schedule_due ON schedules(run_at_ms) WHERE enabled = 1;
         CREATE TABLE IF NOT EXISTS trigger_rules (
           id TEXT PRIMARY KEY, principal TEXT NOT NULL,
-          source TEXT NOT NULL CHECK(source IN ('ha','codex','windmill','schedule','custom')), event_match TEXT NOT NULL,
+          source TEXT NOT NULL CHECK(length(source) BETWEEN 1 AND 32), event_match TEXT NOT NULL,
           mode TEXT NOT NULL CHECK(mode IN ('off','observe','auto')),
           cooldown_seconds INTEGER NOT NULL DEFAULT 300 CHECK(cooldown_seconds BETWEEN 5 AND 86400),
           dedupe_window_seconds INTEGER NOT NULL DEFAULT 60 CHECK(dedupe_window_seconds BETWEEN 0 AND 86400),
           priority TEXT NOT NULL CHECK(priority IN ('low','normal','critical')),
           respect_quiet_hours INTEGER NOT NULL DEFAULT 1 CHECK(respect_quiet_hours IN (0,1)),
           instruction TEXT NOT NULL CHECK(length(instruction) <= 1000), last_fired_at_ms INTEGER,
-          created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+          created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+          model TEXT, inherit_context INTEGER CHECK(inherit_context IN (0,1))
         ) STRICT;
         CREATE INDEX IF NOT EXISTS rule_principal_source ON trigger_rules(principal, source);
         CREATE TABLE IF NOT EXISTS trigger_events (
@@ -253,7 +259,7 @@ export class AutomationStore {
         CREATE TABLE IF NOT EXISTS outbox_events (
           seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, principal TEXT NOT NULL,
           urgency TEXT NOT NULL CHECK(urgency IN ('low','normal','critical')), title TEXT, text TEXT NOT NULL,
-          speech_text TEXT, audio_mime TEXT, audio_data TEXT, scene_xml TEXT, ttl_seconds INTEGER,
+          speech_text TEXT, audio_mime TEXT, audio_data TEXT, dedupe_key TEXT,
           channels_json TEXT NOT NULL, quiet_downgraded INTEGER NOT NULL CHECK(quiet_downgraded IN (0,1)), created_at_ms INTEGER NOT NULL
         ) STRICT;
         CREATE INDEX IF NOT EXISTS outbox_principal ON outbox_events(principal, seq);
@@ -263,6 +269,57 @@ export class AutomationStore {
         ) STRICT;
         CREATE INDEX IF NOT EXISTS budget_principal_time ON notification_budget(principal, created_at_ms);
       `);
+      const columns = (table: string) => new Set(
+        (this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(col => col.name),
+      );
+      this.transaction(() => {
+        if (!columns('outbox_events').has('dedupe_key')) this.db.exec('ALTER TABLE outbox_events ADD COLUMN dedupe_key TEXT');
+        this.db.exec('CREATE INDEX IF NOT EXISTS outbox_dedupe ON outbox_events(principal, dedupe_key, created_at_ms)');
+      });
+      const scheduleCols = columns('schedules');
+      if (!scheduleCols.has('model')) this.db.exec('ALTER TABLE schedules ADD COLUMN model TEXT');
+      if (!scheduleCols.has('inherit_context')) {
+        this.db.exec('ALTER TABLE schedules ADD COLUMN inherit_context INTEGER CHECK(inherit_context IN (0,1))');
+      }
+      const ruleCols = columns('trigger_rules');
+      if (!ruleCols.has('model')) this.db.exec('ALTER TABLE trigger_rules ADD COLUMN model TEXT');
+      if (!ruleCols.has('inherit_context')) {
+        this.db.exec('ALTER TABLE trigger_rules ADD COLUMN inherit_context INTEGER CHECK(inherit_context IN (0,1))');
+      }
+      const ruleTableSql = (this.db.prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'trigger_rules'",
+      ).get() as { sql?: string } | undefined)?.sql ?? '';
+      if (ruleTableSql.includes('CHECK(source IN (')) {
+        this.transaction(() => {
+          this.db.exec(`
+            CREATE TABLE trigger_rules_migrated (
+              id TEXT PRIMARY KEY, principal TEXT NOT NULL,
+              source TEXT NOT NULL CHECK(length(source) BETWEEN 1 AND 32), event_match TEXT NOT NULL,
+              mode TEXT NOT NULL CHECK(mode IN ('off','observe','auto')),
+              cooldown_seconds INTEGER NOT NULL DEFAULT 300 CHECK(cooldown_seconds BETWEEN 5 AND 86400),
+              dedupe_window_seconds INTEGER NOT NULL DEFAULT 60 CHECK(dedupe_window_seconds BETWEEN 0 AND 86400),
+              priority TEXT NOT NULL CHECK(priority IN ('low','normal','critical')),
+              respect_quiet_hours INTEGER NOT NULL DEFAULT 1 CHECK(respect_quiet_hours IN (0,1)),
+              instruction TEXT NOT NULL CHECK(length(instruction) <= 1000), last_fired_at_ms INTEGER,
+              created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+              model TEXT, inherit_context INTEGER CHECK(inherit_context IN (0,1))
+            ) STRICT;
+            INSERT INTO trigger_rules_migrated (
+              id, principal, source, event_match, mode, cooldown_seconds, dedupe_window_seconds,
+              priority, respect_quiet_hours, instruction, last_fired_at_ms, created_at_ms, updated_at_ms,
+              model, inherit_context
+            ) SELECT
+              id, principal, source, event_match, mode, cooldown_seconds, dedupe_window_seconds,
+              priority, respect_quiet_hours, instruction, last_fired_at_ms, created_at_ms, updated_at_ms,
+              model, inherit_context
+            FROM trigger_rules;
+            DROP TABLE trigger_rules;
+            ALTER TABLE trigger_rules_migrated RENAME TO trigger_rules;
+            CREATE INDEX IF NOT EXISTS rule_principal_source ON trigger_rules(principal, source);
+          `);
+        });
+      }
+      this.pruneExpiredAudio();
     } catch (error) {
       this.db.close();
       throw error;
@@ -318,14 +375,19 @@ export class AutomationStore {
       const runAt = scheduleTime(input, old, now, timezone, cronExpr, intervalSeconds);
       check(Number.isSafeInteger(runAt) && Math.abs(runAt) <= 8.64e15 &&
         (intervalSeconds === null || intervalSeconds * 1000 <= 8.64e15 - Math.max(now, runAt)), 'Schedule time is out of range.');
+      check(input.model === undefined || modelAliasPattern.test(input.model), 'Invalid model alias.');
+      const model = input.model ?? old?.model ?? null;
+      const inheritContext = input.inheritContext !== undefined ? Number(input.inheritContext) : (old?.inherit_context ?? null);
       const row = this.db.prepare(`
         INSERT INTO schedules (id, principal, name, kind, run_at_ms, cron_expr, interval_seconds, timezone, prompt, priority,
-          enabled, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          enabled, created_at_ms, updated_at_ms, model, inherit_context) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, run_at_ms=excluded.run_at_ms, cron_expr=excluded.cron_expr,
           interval_seconds=excluded.interval_seconds, timezone=excluded.timezone, prompt=excluded.prompt,
-          priority=excluded.priority, enabled=excluded.enabled, updated_at_ms=excluded.updated_at_ms RETURNING *
+          priority=excluded.priority, enabled=excluded.enabled, updated_at_ms=excluded.updated_at_ms,
+          model=excluded.model, inherit_context=excluded.inherit_context RETURNING *
       `).get(id, principal, input.name, input.kind, runAt, cronExpr, intervalSeconds, timezone, input.prompt,
-        input.priority ?? old?.priority ?? 'normal', Number(input.enabled ?? (old ? Boolean(old.enabled) : true)), now, now) as ScheduleRow;
+        input.priority ?? old?.priority ?? 'normal', Number(input.enabled ?? (old ? Boolean(old.enabled) : true)),
+        now, now, model, inheritContext) as ScheduleRow;
       return scheduleView(row);
     });
   }
@@ -361,7 +423,7 @@ export class AutomationStore {
       return this.recordAdmission({
         principal: schedule.principal, source: 'schedule', kind: 'schedule.fired', priority: schedule.priority,
         summary: schedule.name, payload: { scheduleId: externalId(id), name: schedule.name, runAt: iso(schedule.run_at_ms) },
-      }, now, schedule.prompt, schedule.timezone);
+      }, now, schedule.prompt, schedule.timezone, schedule.model ?? undefined);
     });
   }
 
@@ -381,21 +443,27 @@ export class AutomationStore {
     const dedupe = input.dedupeWindowSeconds ?? old?.dedupe_window_seconds ?? 60;
     check(Number.isInteger(cooldown) && cooldown >= 5 && cooldown <= 86400, 'Cooldown must be 5 to 86400 seconds.');
     check(Number.isInteger(dedupe) && dedupe >= 0 && dedupe <= 86400, 'Dedupe window must be 0 to 86400 seconds.');
+    check(input.model === undefined || modelAliasPattern.test(input.model), 'Invalid model alias.');
+    const model = input.model ?? old?.model ?? null;
+    const inheritContext = input.inheritContext !== undefined ? Number(input.inheritContext) : (old?.inherit_context ?? null);
     const row = this.db.prepare(`
       INSERT INTO trigger_rules (id, principal, source, event_match, mode, cooldown_seconds, dedupe_window_seconds,
-        priority, respect_quiet_hours, instruction, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        priority, respect_quiet_hours, instruction, created_at_ms, updated_at_ms, model, inherit_context)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET source=excluded.source, event_match=excluded.event_match, mode=excluded.mode,
         cooldown_seconds=excluded.cooldown_seconds, dedupe_window_seconds=excluded.dedupe_window_seconds, priority=excluded.priority,
-        respect_quiet_hours=excluded.respect_quiet_hours, instruction=excluded.instruction, updated_at_ms=excluded.updated_at_ms
+        respect_quiet_hours=excluded.respect_quiet_hours, instruction=excluded.instruction, updated_at_ms=excluded.updated_at_ms,
+        model=excluded.model, inherit_context=excluded.inherit_context
       RETURNING *
     `).get(id, principal, input.source, input.eventMatch, input.mode, cooldown, dedupe, input.priority ?? old?.priority ?? 'normal',
       Number(input.respectQuietHours ?? (old ? Boolean(old.respect_quiet_hours) : true)),
-      input.instruction ?? old?.instruction ?? '', now, now) as RuleRow;
+      input.instruction ?? old?.instruction ?? '', now, now, model, inheritContext) as RuleRow;
     return ruleView(row);
   }
 
   upsertRule(principal: string, input: TriggerRuleInput) {
     check(idPattern.test(input.id), 'Invalid trigger rule ID.');
+    check(triggerSourcePattern.test(input.source), 'Invalid trigger source.');
     const eventMatch = input.eventMatch.trim();
     check(eventMatch.length <= 256 && /^(?:\*|[^*]+(?:\.\*)?)$/.test(eventMatch),
       'eventMatch must be an exact match, a prefix such as ticket.*, or *.');
@@ -426,7 +494,8 @@ export class AutomationStore {
     return this.transaction(() => this.recordAdmission(event, this.now()));
   }
 
-  private recordAdmission(event: EventInput, now: number, schedulePrompt?: string, timezone?: string): Admission {
+  private recordAdmission(event: EventInput, now: number, schedulePrompt?: string, timezone?: string,
+    scheduleModel?: string): Admission {
     this.seed(event.principal, now);
     const rules = this.db.prepare('SELECT * FROM trigger_rules WHERE principal = ? AND source = ? ORDER BY id')
       .all(event.principal, event.source) as RuleRow[];
@@ -463,10 +532,12 @@ export class AutomationStore {
     `).run(event.principal, event.principal);
     const ruleId = rule && externalId(rule.id);
     const accepted = decision === 'queued_auto';
+    const model = scheduleModel ?? rule?.model ?? undefined;
     return {
       response: { accepted, decision, ruleId, eventId },
       ...(accepted && { job: { event, eventId, ruleId, schedulePrompt, timezone, instruction: rule?.instruction,
-        priority: event.priority ?? rule?.priority ?? 'normal', respectQuietHours: !rule || Boolean(rule.respect_quiet_hours) } }),
+        priority: event.priority ?? rule?.priority ?? 'normal', respectQuietHours: !rule || Boolean(rule.respect_quiet_hours),
+        ...(model !== undefined && { model }) } }),
     };
   }
 
@@ -523,30 +594,47 @@ export class AutomationStore {
     check(used.count < policy.maxNotificationsPerHour, 'Notification budget exceeded; wait or skip.');
   }
 
-  async notify(principal: string, input: NotificationInput, parent: AbortSignal) {
+  private duplicateNotification(principal: string, key: string | undefined, windowSeconds: number, now: number): NotificationReceipt | undefined {
+    if (key === undefined || windowSeconds === 0) return;
+    const row = this.db.prepare(`
+      SELECT seq, id, quiet_downgraded, audio_data IS NOT NULL AS has_audio FROM outbox_events
+      WHERE principal = ? AND dedupe_key = ? AND created_at_ms > ?
+      ORDER BY created_at_ms DESC, seq DESC LIMIT 1
+    `).get(principal, key, now - windowSeconds * 1000) as
+      (Pick<OutboxRow, 'seq' | 'id' | 'quiet_downgraded'> & { has_audio: number }) | undefined;
+    if (row) return { seq: row.seq, id: row.id, quietDowngraded: Boolean(row.quiet_downgraded),
+      audio: Boolean(row.has_audio), deduped: true };
+  }
+
+  async notify(principal: string, input: NotificationInput, parent: AbortSignal): Promise<NotificationReceipt> {
     const signal = AbortSignal.any([parent, this.signal]);
     signal.throwIfAborted();
-    const { urgency, title, text, sceneXml, ttlSeconds } = input;
+    const { urgency, title, text, dedupeKey, dedupeWindowSeconds = 21_600 } = input;
+    const channels = [...new Set(input.channels ?? ['astrbot'])];
     const now = this.now();
+    const duplicate = this.duplicateNotification(principal, dedupeKey, dedupeWindowSeconds, now);
+    if (duplicate) return duplicate;
     const policy = this.getPolicy(principal);
     this.checkBudget(principal, urgency, policy, now);
     const startedQuiet = mustBeQuiet(urgency, policy, now);
     const requestedSpeech = input.speakText ?? (policy.defaultSpeak ? [...text].slice(0, 500).join('') : '');
-    const speechText = startedQuiet ? null : requestedSpeech || null;
+    const speechText = !startedQuiet && channels.includes('surface') ? requestedSpeech || null : null;
     const audio = speechText && this.synthesize ? await synthesizeSpeech(this.synthesize, speechText, signal) : undefined;
     signal.throwIfAborted();
-    const event = this.transaction(() => {
+    const result = this.transaction(() => {
       const now = this.now();
+      const duplicate = this.duplicateNotification(principal, dedupeKey, dedupeWindowSeconds, now);
+      if (duplicate) return { duplicate };
       const policy = this.getPolicy(principal);
       this.checkBudget(principal, urgency, policy, now);
       const quiet = startedQuiet || mustBeQuiet(urgency, policy, now);
       const speech = !quiet && (input.speakText !== undefined || policy.defaultSpeak) ? speechText : null;
       const row = this.db.prepare(`
-        INSERT INTO outbox_events (id, principal, urgency, title, text, speech_text, audio_mime, audio_data, scene_xml,
-          ttl_seconds, channels_json, quiet_downgraded, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
+        INSERT INTO outbox_events (id, principal, urgency, title, text, speech_text, audio_mime, audio_data,
+          channels_json, quiet_downgraded, created_at_ms, dedupe_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
       `).get(uuid(), principal, urgency, title ?? null, text, speech, speech && audio ? audio.mime : null,
-        speech && audio ? audio.data : null, sceneXml ?? null, ttlSeconds ?? null,
-        JSON.stringify(input.channels ?? ['surface']), Number(quiet), now) as OutboxRow;
+        speech && audio ? audio.data : null,
+        JSON.stringify(channels), Number(quiet), now, dedupeKey ?? null) as OutboxRow;
       if (urgency !== 'critical') {
         this.db.prepare('DELETE FROM notification_budget WHERE principal = ? AND created_at_ms <= ?').run(principal, now - hourMs);
         this.db.prepare('INSERT INTO notification_budget VALUES (?, ?)').run(principal, now);
@@ -556,12 +644,25 @@ export class AutomationStore {
           SELECT seq FROM outbox_events WHERE principal = ? ORDER BY seq DESC LIMIT 1 OFFSET 200
         )
       `).run(principal, principal);
-      return outboxView(row);
+      this.db.prepare(
+        'UPDATE outbox_events SET audio_mime = NULL, audio_data = NULL WHERE audio_data IS NOT NULL AND created_at_ms < ?',
+      ).run(now - 24 * hourMs);
+      return { event: outboxView(row) };
     });
+    if (result.duplicate) return result.duplicate;
+    const { event } = result;
     for (const listener of this.outboxListeners) {
       try { listener(event); } catch { /* Subscribers cannot undo committed delivery. */ }
     }
     return { seq: event.seq, id: event.id, quietDowngraded: event.quietDowngraded, audio: event.audio !== undefined };
+  }
+
+  pruneExpiredAudio(maxAgeMs = 24 * hourMs) {
+    const cutoff = this.now() - maxAgeMs;
+    const result = this.db.prepare(
+      'UPDATE outbox_events SET audio_mime = NULL, audio_data = NULL WHERE audio_data IS NOT NULL AND created_at_ms < ?',
+    ).run(cutoff);
+    return Number(result.changes ?? 0);
   }
 
   latestOutboxSeq(principal: string) {
@@ -575,11 +676,25 @@ export class AutomationStore {
     return row && outboxView(row);
   }
 
+  outboxAudio(principal: string, id: string) {
+    const row = this.db.prepare('SELECT urgency, audio_mime, audio_data FROM outbox_events WHERE principal = ? AND id = ?')
+      .get(principal, id) as Pick<OutboxRow, 'urgency' | 'audio_mime' | 'audio_data'> | undefined;
+    if (!row || row.audio_mime === null || row.audio_data === null ||
+      mustBeQuiet(row.urgency, this.getPolicy(principal), this.now())) return;
+    return { mime: row.audio_mime, data: row.audio_data };
+  }
+
   forDelivery(event: ProactiveEvent) {
     // A reconnect or slow subscriber can reach a previously spoken event after quiet hours begin.
-    if ((event.speechText === undefined && event.audio === undefined) ||
-      !mustBeQuiet(event.urgency, this.getPolicy(event.principalId), this.now())) return event;
-    const { speechText: _speech, audio: _audio, ...visual } = event;
+    if (event.speechText === undefined && event.audio === undefined && event.audioRef === undefined) return event;
+    if (!event.quietDowngraded && !mustBeQuiet(event.urgency, this.getPolicy(event.principalId), this.now())) return event;
+    const { speechText: _speech, audio: _audio, audioRef: _audioRef, ...visual } = event;
     return { ...visual, quietDowngraded: true };
+  }
+
+  forStreamDelivery(event: ProactiveEvent) {
+    const { audio, ...payload } = this.forDelivery(event);
+    return audio ? { ...payload, audioRef: `/v1/events/${encodeURIComponent(event.id)}/audio?principal=${encodeURIComponent(event.principalId)}` }
+      : payload;
   }
 }

@@ -3,17 +3,24 @@ import { createServer } from 'node:http';
 import type { Server, ServerResponse } from 'node:http';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { A2UI_BASIC_CATALOG_ID, type A2uiAgentMessage } from '../src/a2ui.js';
 import { audioFromEnv } from '../src/audio.js';
-import type { Runner } from '../src/contract.js';
-import { agentServer } from '../src/http.js';
+import type { Runner, TurnEventListener } from '../src/contract.js';
+import { agentServer, parseSseTurnTimeoutMs } from '../src/http.js';
 import { piRunner } from '../src/pi.js';
 import { OrderedSpeechPipeline, SentenceSplitter } from '../src/speech-pipeline.js';
 import type { SpeechChunk, SpeechSynthesizer } from '../src/speech-pipeline.js';
+import { AgentTurnError } from '../src/turn.js';
 
 const token = 'streaming-fixture-agent-token';
 const gatewayToken = 'streaming-fixture-gateway-token';
 const auth = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
 const turn = { version: 1, sessionId: 'test-streaming', text: 'hello', request: 'temporary' };
+
+function visual(surfaceId: string): A2uiAgentMessage[] {
+  return [{ version: '1.0', createSurface: { surfaceId, catalogId: A2UI_BASIC_CATALOG_ID,
+    components: [{ id: 'root', component: 'Text', text: 'Fixture view' }] } }];
+}
 
 async function listen(t: TestContext, server: Server) {
   t.after(() => { server.closeAllConnections(); server.close(); });
@@ -226,19 +233,19 @@ test('turn SSE streams text and tool events, then ordered gateway audio and a us
       spokeSecond.resolve();
     }
   });
-  const scene = { xml: '<Scene id="stream-fixture"/>', ttlSeconds: 12 };
-  const legacy = { version: 1 as const, text: 'First answer. Second answer!', speech: 'An alternative.', scene };
+  const a2ui = visual('stream-fixture');
+  const legacy = { version: 1 as const, text: 'First answer. Second answer!', speech: 'An alternative.', a2ui };
   const usage = { input: 30, output: 9, cacheRead: 24 };
   const run: Runner = async (input, _signal, event) => {
     if (!event) return { ...legacy, usage };
     event({ type: 'meta', turnId: 'turn-fixture', principalId: 'owner', sessionId: input.sessionId,
-      replyModes: ['text', 'speech', 'scene'] });
+      replyModes: ['text', 'speech'] });
     event({ type: 'status', phase: 'thinking' });
     event({ type: 'text_delta', delta: 'First answer. ' });
     event({ type: 'text_delta', delta: 'Second answer! ' });
-    event({ type: 'status', phase: 'tool_start', tool: 'present_scene' });
-    event({ type: 'scene', ...scene });
-    event({ type: 'status', phase: 'tool_end', tool: 'present_scene', isError: false });
+    event({ type: 'status', phase: 'tool_start', tool: 'render_a2ui' });
+    event({ type: 'a2ui', messages: a2ui });
+    event({ type: 'status', phase: 'tool_end', tool: 'render_a2ui', isError: false });
     event({ type: 'speech_override', text: legacy.speech });
     await modelFinish.promise;
     return { ...legacy, usage };
@@ -256,13 +263,13 @@ test('turn SSE streams text and tool events, then ordered gateway audio and a us
   for (let i = 0; i < 8; i++) observed.push((await stream.next()).value as Frame);
   assert.deepEqual(observed, [
     { name: 'meta', data: { turnId: 'turn-fixture', principalId: 'owner', sessionId: turn.sessionId,
-      replyModes: ['text', 'speech', 'scene'] } },
+      replyModes: ['text', 'speech'] } },
     { name: 'status', data: { phase: 'thinking' } },
     { name: 'text_delta', data: { delta: 'First answer. ' } },
     { name: 'text_delta', data: { delta: 'Second answer! ' } },
-    { name: 'status', data: { phase: 'tool_start', tool: 'present_scene' } },
-    { name: 'scene', data: scene },
-    { name: 'status', data: { phase: 'tool_end', tool: 'present_scene', isError: false } },
+    { name: 'status', data: { phase: 'tool_start', tool: 'render_a2ui' } },
+    { name: 'a2ui', data: { messages: a2ui } },
+    { name: 'status', data: { phase: 'tool_end', tool: 'render_a2ui', isError: false } },
     { name: 'speech_override', data: { text: legacy.speech } },
   ]);
   await Promise.all([heardFirst.promise, spokeSecond.promise]);
@@ -287,7 +294,9 @@ test('turn SSE streams text and tool events, then ordered gateway audio and a us
 });
 
 test('SSE validates before headers and sends a redacted event for a runner failure', async t => {
-  const origin = await listen(t, agentServer(async () => { throw new Error('private model credential'); }, token));
+  const origin = await listen(t, agentServer(async () => {
+    throw new AgentTurnError('model_error', 'Private upstream detail with credential Bearer fixture-model-token');
+  }, token));
   const url = origin + '/v1/turn';
   for (const [headers, body, status, error] of [
     [{ 'Content-Type': 'application/json' }, JSON.stringify(turn), 401, 'Unauthorized'],
@@ -304,6 +313,105 @@ test('SSE validates before headers and sends a redacted event for a runner failu
   assert.deepEqual(await collect(response), [
     { name: 'error', data: { category: 'model_error', message: 'Agent model unavailable' } },
   ]);
+});
+
+test('HOMEVIEW_SSE_TURN_TIMEOUT_MS accepts integer milliseconds within its range', () => {
+  assert.equal(parseSseTurnTimeoutMs(), 90_000);
+  for (const value of [10_000, 180_000, 300_000]) assert.equal(parseSseTurnTimeoutMs(String(value)), value);
+  for (const value of ['', '9999', '300001', '-10000', '10000.5', '1e5', '0x10000', 'invalid']) {
+    assert.throws(() => parseSseTurnTimeoutMs(value),
+      /Invalid HOMEVIEW_SSE_TURN_TIMEOUT_MS, expected integer milliseconds from 10000 to 300000/);
+  }
+});
+
+test('SSE completes after more than one stall interval when the turn makes progress', { timeout: 8000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const release = gate();
+  const started = Promise.withResolvers<{ signal: AbortSignal; emit: TurnEventListener }>();
+  const run: Runner = async (_turn, signal, emit) => {
+    started.resolve({ signal, emit: emit! });
+    await release.promise;
+    return { version: 1, text: 'Finished' };
+  };
+  t.after(() => release.resolve());
+  const origin = await listen(t, agentServer(run, token, undefined, { sseTurnTimeoutMs: 10_000 }));
+  const response = await postTurn(origin);
+  const { emit, signal } = await started.promise;
+  t.mock.timers.tick(9_000);
+  emit({ type: 'status', phase: 'thinking' });
+  t.mock.timers.tick(9_000);
+  emit({ type: 'activity', waitMs: 0 });
+  t.mock.timers.tick(9_000);
+  emit({ type: 'text_delta', delta: 'Finished' });
+  assert.equal(signal.aborted, false);
+  release.resolve();
+  assert.deepEqual((await collect(response)).map(frame => frame.name), ['meta', 'status', 'text_delta', 'done']);
+});
+
+test('a stalled SSE turn aborts the runner and emits a timeout error with status 504 in the log', { timeout: 8000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const log = t.mock.method(console, 'error', () => {});
+  const sseTurnTimeoutMs = parseSseTurnTimeoutMs('180000');
+  const started = Promise.withResolvers<AbortSignal>();
+  const run: Runner = async (_turn, signal) => {
+    started.resolve(signal);
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    return { version: 1, text: 'After deadline' };
+  };
+  const origin = await listen(t, agentServer(run, token, undefined, { sseTurnTimeoutMs }));
+  const response = await postTurn(origin);
+  const signal = await started.promise;
+  t.mock.timers.tick(sseTurnTimeoutMs - 1);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(await collect(response), [
+    { name: 'error', data: { category: 'timeout', message: 'Agent model unavailable' } },
+  ]);
+  assert.equal(JSON.parse(String(log.mock.calls[0]!.arguments[0])).status, 504);
+});
+
+test('JSON turn completes after more than one stall interval on progress and returns 504 when stalled', { timeout: 8000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const log = t.mock.method(console, 'error', () => {});
+  const release = gate();
+  const firstStarted = Promise.withResolvers<{ signal: AbortSignal; emit: TurnEventListener }>();
+  const secondStarted = Promise.withResolvers<AbortSignal>();
+  let calls = 0;
+  const run: Runner = async (_turn, signal, emit) => {
+    if (++calls === 1) {
+      firstStarted.resolve({ signal, emit: emit! });
+      await release.promise;
+      return { version: 1, text: 'JSON finished' };
+    }
+    secondStarted.resolve(signal);
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    return { version: 1, text: 'After stall' };
+  };
+  t.after(() => release.resolve());
+  const origin = await listen(t, agentServer(run, token, undefined, { jsonTurnTimeoutMs: 10_000 }));
+
+  const firstPending = postTurn(origin, { text: 'multi-step json' }, 'application/json');
+  const { emit, signal } = await firstStarted.promise;
+  t.mock.timers.tick(9_000);
+  emit({ type: 'activity', waitMs: 0 });
+  t.mock.timers.tick(9_000);
+  emit({ type: 'status', phase: 'tool_end', tool: 'codemode' });
+  assert.equal(signal.aborted, false);
+  release.resolve();
+  const firstRes = await firstPending;
+  assert.equal(firstRes.status, 200);
+  assert.equal((await firstRes.json()).text, 'JSON finished');
+
+  const secondPending = postTurn(origin, { text: 'stalled json' }, 'application/json');
+  const secondSignal = await secondStarted.promise;
+  t.mock.timers.tick(9_999);
+  assert.equal(secondSignal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(secondSignal.aborted, true);
+  const secondRes = await secondPending;
+  assert.equal(secondRes.status, 504);
+  assert.equal(JSON.parse(String(log.mock.calls[0]!.arguments[0])).status, 504);
 });
 
 test('queued SSE turns report their status before executing', { timeout: 8000 }, async t => {
@@ -400,8 +508,8 @@ test('Pi steer cancels old speech on acceptance, then switches stream events at 
     if (user.endsWith('\ninterrupt') && messages.at(-1).role === 'user') {
       await releaseNewModel.promise;
       modelChunk(res, { role: 'assistant', tool_calls: [
-        { index: 0, id: 'scene', type: 'function', function: { name: 'present_scene',
-          arguments: JSON.stringify({ xml: '<Scene id="new"/>', ttlSeconds: 10 }) } },
+        { index: 0, id: 'visual', type: 'function', function: { name: 'render_a2ui',
+          arguments: JSON.stringify({ messages: visual('new') }) } },
         { index: 1, id: 'speech', type: 'function', function: { name: 'speak',
           arguments: JSON.stringify({ text: 'A shorter answer.' }) } },
       ] });
@@ -419,7 +527,7 @@ test('Pi steer cancels old speech on acceptance, then switches stream events at 
 
   const old = collect(await postTurn(origin, { request: 'chat', text: 'initial' }, undefined, AbortSignal.timeout(10_000)));
   await oldSpeechStarted.promise;
-  const next = collect(await postTurn(origin, { text: 'interrupt', interrupt: true,
+  const next = collect(await postTurn(origin, { text: 'interrupt', interrupt: true, originSurfaceId: 'desk-main',
     replyModes: ['text', 'speech'] }, undefined, AbortSignal.timeout(10_000)));
   await oldSpeechAborted.promise;
   releaseOldModel.resolve();
@@ -437,12 +545,12 @@ test('Pi steer cancels old speech on acceptance, then switches stream events at 
   assert.equal(newFrames[0]?.name, 'meta');
   const newId = newFrames[0]!.data.turnId;
   assert.notEqual(newId, oldId);
-  assert.deepEqual(newFrames[0]!.data.replyModes, ['text', 'speech', 'scene']);
+  assert.deepEqual(newFrames[0]!.data.replyModes, ['text', 'speech']);
   assert.deepEqual(newFrames[1], { name: 'status', data: { phase: 'thinking' } });
-  const scene = { xml: '<Scene id="new"/>', ttlSeconds: 10 };
-  assert.deepEqual(newFrames.find(event => event.name === 'scene')?.data, scene);
+  const a2ui = visual('new');
+  assert.deepEqual(newFrames.find(event => event.name === 'a2ui')?.data, { messages: a2ui });
   assert.deepEqual(newFrames.find(event => event.name === 'speech_override')?.data, { text: 'A shorter answer.' });
-  for (const tool of ['present_scene', 'speak']) {
+  for (const tool of ['render_a2ui', 'speak']) {
     assert(newFrames.some(event => event.name === 'status' && event.data.phase === 'tool_start' && event.data.tool === tool));
     assert(newFrames.some(event => event.name === 'status' && event.data.phase === 'tool_end' && event.data.tool === tool
       && event.data.isError === false));
@@ -452,7 +560,7 @@ test('Pi steer cancels old speech on acceptance, then switches stream events at 
     seq: 0, text: 'A replacement answer.', mime: 'audio/mpeg', data: Buffer.from('new audio').toString('base64'),
   });
   assert.deepEqual(newFrames.at(-1), { name: 'done', data: { version: 1, turnId: newId, text: 'A replacement answer.',
-    speech: 'A shorter answer.', scene, usage: { input: 18, output: 8, cacheRead: 12 } } });
+    speech: 'A shorter answer.', a2ui, usage: { input: 18, output: 8, cacheRead: 12 } } });
   for await (const event of queued) assert.notEqual(event.name, 'audio_chunk');
   assert.deepEqual(spoken, ['The initial answer.', 'A replacement answer.']);
   assert.equal(providerPrefixes.length, 4);

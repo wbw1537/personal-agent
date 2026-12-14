@@ -17,12 +17,12 @@ services:
     tmpfs: [/tmp:size=64m]
     volumes:
       - type: bind
-        source: /var/lib/personal-agent/workspace
+        source: /opt/homelab/data/homeview-agent/workspace
         target: /workspace
         bind:
           create_host_path: false
       - type: bind
-        source: /etc/personal-agent-sandbox
+        source: /etc/homelab/homeview-agent-sandbox
         target: /run/sandbox-secrets
         read_only: true
         bind:

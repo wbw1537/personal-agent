@@ -2,7 +2,7 @@ import { defineTool } from '@earendil-works/pi-coding-agent';
 import Type from 'typebox';
 import type { TProperties } from 'typebox';
 import { automationError, type AutomationStore, ruleModes, scheduleKinds } from './automation.js';
-import { triggerDecisions, triggerSources, urgencies } from './contract.js';
+import { proactiveChannels, triggerDecisions, urgencies } from './contract.js';
 
 const object = <T extends TProperties>(properties: T) =>
   Type.Object(properties, { additionalProperties: false });
@@ -10,11 +10,12 @@ const string = (maxLength: number, minLength = 1) => Type.String({ minLength, ma
 const id = string(160);
 const timezone = string(64);
 const urgency = Type.Union(urgencies.map(value => Type.Literal(value)));
-const source = Type.Union(triggerSources.map(value => Type.Literal(value)));
+const source = Type.String({ minLength: 1, maxLength: 32, pattern: '^[a-z][a-z0-9_-]{0,31}$' });
 const decision = Type.Union(triggerDecisions.map(value => Type.Literal(value)));
 const result = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data) }], details: {} });
 
-export function automationTools(store: AutomationStore, principal: string, signalForTurn: () => AbortSignal | undefined) {
+export function automationTools(store: AutomationStore, principal: string, signalForTurn: () => AbortSignal | undefined,
+  onNotified?: (text: string) => void) {
   async function perform(operation: (signal: AbortSignal) => unknown) {
     const signal = signalForTurn();
     if (!signal || signal.aborted) return { ...result({ error: 'Automation unavailable for this turn.' }), isError: true };
@@ -29,6 +30,7 @@ export function automationTools(store: AutomationStore, principal: string, signa
         runAt: Type.Optional(string(64)), delaySeconds: Type.Optional(Type.Integer({ minimum: 10 })),
         cronExpr: Type.Optional(string(256)), intervalSeconds: Type.Optional(Type.Integer({ minimum: 60 })),
         timezone: Type.Optional(timezone), prompt: string(1000), priority: Type.Optional(urgency), enabled: Type.Optional(Type.Boolean()),
+        model: Type.Optional(string(64)), inheritContext: Type.Optional(Type.Boolean({ description: 'Legacy storage field. Schedules run in isolated sessions.' })),
       }),
       async execute(_id, input) { return perform(() => store.upsertSchedule(principal, input)); },
     }),
@@ -49,6 +51,7 @@ export function automationTools(store: AutomationStore, principal: string, signa
         cooldownSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 86400 })),
         dedupeWindowSeconds: Type.Optional(Type.Integer({ minimum: 0, maximum: 86400 })),
         priority: Type.Optional(urgency), respectQuietHours: Type.Optional(Type.Boolean()), instruction: Type.Optional(string(1000, 0)),
+        model: Type.Optional(string(64)), inheritContext: Type.Optional(Type.Boolean({ description: 'Legacy storage field. Triggers run in isolated sessions.' })),
       }),
       async execute(_id, input) { return perform(() => store.upsertRule(principal, input)); },
     }),
@@ -85,13 +88,20 @@ export function automationTools(store: AutomationStore, principal: string, signa
     }),
     defineTool({
       name: 'notify_user', label: 'Notify user',
-      description: 'Deliver a proactive notification. Use critical for genuinely urgent events. Quiet hours and the hourly budget are enforced. An empty speakText requests silent delivery.',
+      description: 'Deliver a proactive notification. astrbot is the default and primary trusted QQ/chat archival channel. Add or use surface for the HomeView screen/speaker when HomeView presence or Home Assistant context indicates the user is available, or when on-screen or spoken delivery is appropriate. Use critical for genuinely urgent events. Quiet hours and the hourly budget are enforced. An empty speakText requests silent delivery.',
       parameters: object({
         urgency, title: Type.Optional(string(160)), text: string(3000), speakText: Type.Optional(string(500, 0)),
-        sceneXml: Type.Optional(string(16384)), ttlSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 120 })),
-        channels: Type.Optional(Type.Array(string(64), { minItems: 1, maxItems: 8 })),
+        channels: Type.Optional(Type.Array(Type.Union(proactiveChannels.map(v => Type.Literal(v))), { minItems: 1, maxItems: 2 })),
+        dedupeKey: Type.Optional(string(160)),
+        dedupeWindowSeconds: Type.Optional(Type.Integer({ minimum: 0, maximum: 86400 })),
       }),
-      async execute(_id, input) { return perform(signal => store.notify(principal, input, signal)); },
+      async execute(_id, input) {
+        return perform(async signal => {
+          const receipt = await store.notify(principal, input, signal);
+          if (!receipt.deduped) onNotified?.(input.text);
+          return receipt;
+        });
+      },
     }),
   ];
 }

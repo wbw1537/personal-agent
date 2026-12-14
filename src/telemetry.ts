@@ -123,11 +123,68 @@ export type TelemetrySpan = {
 
 const knownArguments: Record<string, readonly string[]> = {
   get_surface_state: [], codemode: ['code'], bash: ['command', 'timeout'], web_search: ['query', 'limit'],
-  speak: ['text'], present_scene: ['xml', 'ttlSeconds'],
-  memory_search: ['query', 'category', 'include_transcripts', 'limit'],
-  memory_upsert: ['category', 'key', 'content', 'expires_at'],
-  memory_forget: ['id_or_key', 'reason'], memory_profile: ['action', 'content'],
+  speak: ['text'], render_a2ui: ['messages'],
+  compact_context: ['instructions', 'keepRecentTokens'],
+  spawn_subagent: ['task', 'model', 'contextBrief', 'notifyOnComplete', 'wait', 'waitTimeoutSeconds'],
+  update_state: ['action', 'section', 'op', 'match', 'content'],
+  history_search: ['query', 'episode_id', 'limit', 'after'],
+  schedule_upsert: ['id', 'name', 'kind', 'runAt', 'delaySeconds', 'cronExpr', 'intervalSeconds', 'timezone', 'prompt', 'priority', 'enabled', 'model', 'inheritContext'],
+  schedule_list: ['includeDisabled'],
+  schedule_delete: ['id'],
+  trigger_rule_upsert: ['id', 'source', 'eventMatch', 'mode', 'cooldownSeconds', 'dedupeWindowSeconds', 'priority', 'respectQuietHours', 'instruction', 'model', 'inheritContext'],
+  trigger_rule_list: [],
+  trigger_rule_delete: ['id'],
+  trigger_history_list: ['source', 'decision', 'limit'],
+  attention_policy_get: [],
+  attention_policy_set: ['quietStart', 'quietEnd', 'timezone', 'allowCriticalInQuiet', 'maxNotificationsPerHour', 'defaultSpeak', 'reset'],
+  notify_user: ['urgency', 'title', 'text', 'speakText', 'channels', 'dedupeKey', 'dedupeWindowSeconds'],
 };
+
+export function observeReflection(exporter: TelemetryExporter, info: {
+  principal: string;
+  episodeId: string;
+  model: string;
+  kind: 'idle' | 'catchup';
+  attempt: number;
+}) {
+  const input = JSON.stringify({ episodeId: info.episodeId, kind: info.kind, attempt: info.attempt });
+  const root = exporter.start('episode-reflection', {
+    'user.id': info.principal, 'session.id': info.principal, 'langfuse.user.id': info.principal, 'langfuse.session.id': info.principal,
+    'langfuse.trace.name': 'homeview-reflection',
+    'langfuse.trace.tags': ['homeview', 'reflection', info.kind],
+    'langfuse.observation.type': 'generation',
+    'gen_ai.request.model': info.model,
+    'langfuse.trace.input': input,
+    'langfuse.observation.input': input,
+  });
+  return {
+    finish(outcome: {
+      ok: boolean;
+      error?: string;
+      usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number };
+      summaryChars?: number;
+      memoryOps?: number;
+      consolidated?: boolean;
+    }) {
+      root.end({
+        ...(outcome.usage && {
+          'gen_ai.usage.input_tokens': outcome.usage.input,
+          'gen_ai.usage.output_tokens': outcome.usage.output,
+          'gen_ai.usage.cache_read.input_tokens': outcome.usage.cacheRead,
+          'gen_ai.usage.cache_creation.input_tokens': outcome.usage.cacheWrite,
+          'gen_ai.usage.total_tokens': outcome.usage.totalTokens,
+        }),
+        'langfuse.observation.output': JSON.stringify({
+          ok: outcome.ok,
+          ...(outcome.summaryChars !== undefined && { summaryChars: outcome.summaryChars }),
+          ...(outcome.memoryOps !== undefined && { memoryOps: outcome.memoryOps }),
+          ...(outcome.consolidated !== undefined && { consolidated: outcome.consolidated }),
+          ...(outcome.error && { error: outcome.error }),
+        }),
+      }, !outcome.ok);
+    },
+  };
+}
 
 function redactedToolArguments(keys: readonly string[], args: unknown) {
   return JSON.stringify(Object.fromEntries(keys
@@ -136,12 +193,15 @@ function redactedToolArguments(keys: readonly string[], args: unknown) {
 }
 
 export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: string, model: string,
-  mcpArgumentKeys: (name: string) => readonly string[] | undefined = () => undefined) {
+  mcpArgumentKeys: (name: string) => readonly string[] | undefined = () => undefined,
+  modelAlias?: string) {
   const input = JSON.stringify({ characters: turn.text.length, inputMode: turn.inputMode ?? 'text', request: turn.request });
   const root = exporter.start('turn', {
     'user.id': principal, 'session.id': principal, 'langfuse.user.id': principal, 'langfuse.session.id': principal,
-    'langfuse.trace.name': 'homeview-turn', 'langfuse.trace.tags': ['homeview', turn.request],
+    'langfuse.trace.name': 'homeview-turn',
+    'langfuse.trace.tags': ['homeview', turn.request, ...(modelAlias ? ['model:' + modelAlias] : [])],
     'langfuse.observation.type': 'agent', 'langfuse.trace.input': input, 'langfuse.observation.input': input,
+    ...(modelAlias && { 'homeview.model.alias': modelAlias }),
   });
   let generation: TelemetrySpan | undefined;
   let generationStarted = 0;
@@ -156,8 +216,10 @@ export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: 
           if (event.message.role === 'assistant') {
             generationStarted = cycleStarted;
             firstToken = undefined;
+            const requestModel = event.message.model && event.message.model !== 'auto' ? event.message.model : model;
             generation = exporter.start('generation', { 'langfuse.observation.type': 'generation',
-              'gen_ai.request.model': model }, root, cycleStarted);
+              'gen_ai.request.model': requestModel, ...(modelAlias && { 'homeview.model.alias': modelAlias }) },
+              root, cycleStarted);
           }
           break;
         case 'message_update':
@@ -220,7 +282,7 @@ export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: 
       generation?.end({}, true);
       compaction?.end({}, true);
       for (const { span } of tools.values()) span.end({ isError: true }, true);
-      const metadata = JSON.stringify({ characters: output.text.length, speech: !!output.speech, scene: !!output.scene });
+      const metadata = JSON.stringify({ characters: output.text.length, speech: !!output.speech, a2uiMessages: output.a2ui?.length ?? 0 });
       root.end({ 'langfuse.trace.output': metadata, 'langfuse.observation.output': metadata,
         ...(error && { 'error.type': error }) }, !!error);
     },

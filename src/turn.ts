@@ -1,11 +1,26 @@
 import type { Turn } from './contract.js';
 
-export type TurnErrorCategory = 'tool_budget_exceeded' | 'model_error' | 'timeout' | 'aborted' | 'capacity' | 'empty_turn';
+export type TurnErrorCategory = 'model_error' | 'timeout' | 'aborted' | 'capacity' | 'empty_turn';
 
 export class AgentTurnError extends Error {
-  constructor(readonly category: TurnErrorCategory) {
+  readonly detail?: string;
+
+  constructor(readonly category: TurnErrorCategory, detail?: string) {
     super(category);
     this.name = 'AgentTurnError';
+    // Provider errors can embed JSON-escaped messages as well as plain text.
+    this.detail = detail
+      ?.replace(/\\+(?:[nrt]|u(?:000[9ad]|202[89]))/gi, ' ')
+      .replace(/\bBearer\s+[^\s"',;<>]+/gi, 'Bearer [redacted]')
+      .replace(/\b((?:[a-z0-9]+[-_])*(?:token|secret|password|api[-_]?key))(?:\\?["'])?\s*(?:[=:]\s*|\s+)(?:\\".*?(?:\\"|$)|\\'.*?(?:\\'|$)|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&"'<>]+)/gis, '$1=[redacted]')
+      .replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim().slice(0, 200).replace(/[\uD800-\uDBFF]$/, '') || undefined;
+  }
+}
+
+export class ModelSelectionError extends Error {
+  constructor(message: 'Unknown model' | 'Unsupported thinking level for model') {
+    super(message);
+    this.name = 'ModelSelectionError';
   }
 }
 
@@ -19,7 +34,7 @@ export function resolvePrincipalId(turn: Turn, defaultPrincipal?: string) {
 }
 
 export function resolveReplyModes(turn: Turn) {
-  return [...(turn.replyModes ?? ['text', 'speech']), ...(turn.request === 'chat' ? [] : ['scene'])];
+  return turn.replyModes ?? ['text', 'speech'];
 }
 
 function formatter(timeZone: string) {
@@ -34,6 +49,17 @@ function formatter(timeZone: string) {
   }
 }
 
+export function resolveTimezone(timeZone?: string) {
+  return timeZone && formatter(timeZone)?.resolvedOptions().timeZone || 'Asia/Shanghai';
+}
+
+function formatA2uiAction({ action }: NonNullable<Turn['a2uiAction']>) {
+  const { surfaceId, name, sourceComponentId, timestamp, context = {} } = action;
+  const json = JSON.stringify({ surfaceId, name, sourceComponentId, timestamp, context })
+    .replace(/[<>\u007f-\u009f\u2028\u2029]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+  return ['<a2ui_action>', json, '</a2ui_action>'];
+}
+
 export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimezone?: string, now = new Date()) {
   const format = (turn.timezone && formatter(turn.timezone)) || (defaultTimezone && formatter(defaultTimezone))
     || formatter('Asia/Shanghai')!;
@@ -41,12 +67,12 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
   const hour = Number(parts.hour);
   const period = hour < 5 || hour >= 22 ? 'night' : hour < 12 ? 'morning' : hour < 18 ? 'afternoon' : 'evening';
   const offset = parts.timeZoneName?.slice(3) || '+00:00';
-  const sceneMode = turn.request === 'preview' ? 'pinned' : turn.request === 'temporary' ? 'temporary' : 'none';
   const replyModes = resolveReplyModes(turn);
   const trigger = turn.trigger;
   // Escape anything that could create a new header field or close the trusted envelope.
   const kind = trigger?.kind.replace(/[<>\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, char =>
     '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+  const model = turn.model ?? trigger?.model;
   return [
     '<turn_meta>',
     `time: ${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${offset} (${parts.weekday}, ${period})`,
@@ -57,8 +83,83 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
     ...(trigger ? [`rule_id: ${trigger.ruleId ?? 'none'}`, `quiet_hours: ${trigger.quietHours ? 'active' : 'inactive'}`] : []),
     'input_mode: ' + (turn.inputMode ?? 'text'),
     'reply_modes: ' + replyModes.join(','),
-    'scene_mode: ' + sceneMode,
+    'request: ' + turn.request,
+    ...(turn.originSurfaceId && !trigger ? ['origin_surface_id: ' + turn.originSurfaceId] : []),
+    ...(model ? [(model.includes('/') ? 'model_id: ' : 'model_alias: ') + model] : []),
+    ...(turn.thinkingLevel ? ['thinking_level: ' + turn.thinkingLevel] : []),
+    ...(turn.a2uiAction ? formatA2uiAction(turn.a2uiAction) : []),
     '</turn_meta>',
     turn.text,
   ].join('\n');
+}
+
+export function formatSubagentEnvelope(options: {
+  principalId: string;
+  source: string;
+  task: string;
+  modelAlias: string;
+  contextBrief?: string;
+  notifyOnComplete: boolean;
+  synchronous?: boolean;
+  timezone?: string;
+  defaultTimezone?: string;
+  trigger?: Turn['trigger'];
+}, now = new Date()) {
+  const format = (options.timezone && formatter(options.timezone))
+    || (options.defaultTimezone && formatter(options.defaultTimezone))
+    || formatter('Asia/Shanghai')!;
+  const parts = Object.fromEntries(format.formatToParts(now).map(({ type, value }) => [type, value]));
+  const hour = Number(parts.hour);
+  const period = hour < 5 || hour >= 22 ? 'night' : hour < 12 ? 'morning' : hour < 18 ? 'afternoon' : 'evening';
+  const offset = parts.timeZoneName?.slice(3) || '+00:00';
+  const trigger = options.trigger;
+  const kind = trigger?.kind.replace(/[<>\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, char =>
+    '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+  const source = trigger ? `trigger:${trigger.source}:${kind}` : options.source;
+  const lines = [
+    '<turn_meta>',
+    `time: ${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${offset} (${parts.weekday}, ${period})`,
+    'timezone: ' + format.resolvedOptions().timeZone,
+    'principal: ' + options.principalId,
+    'source: ' + source,
+    'kind: ' + (trigger ? 'trigger' : 'subagent'),
+    ...(trigger ? [`rule_id: ${trigger.ruleId ?? 'none'}`, `quiet_hours: ${trigger.quietHours ? 'active' : 'inactive'}`] : []),
+    'input_mode: text',
+    'reply_modes: text',
+    'model_alias: ' + options.modelAlias,
+    '</turn_meta>',
+  ];
+  if (options.contextBrief) {
+    const brief = JSON.stringify(options.contextBrief).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
+    lines.push('<context_brief>', brief, '</context_brief>');
+  }
+  if (trigger) {
+    lines.push(options.task);
+  } else {
+    lines.push(
+      '<subagent_task>',
+      options.synchronous && !options.notifyOnComplete
+        ? 'You are running as a subagent awaited by the parent turn. Complete the task using available tools and output a concise, self-contained final summary directly for the parent to synthesize, without calling notify_user.'
+        : options.notifyOnComplete
+          ? 'You are running asynchronously as a subagent. Complete the task using available tools. When finished, call notify_user directly to deliver the result to the user, then output a concise final summary for the main conversation log.'
+          : 'You are running asynchronously as a subagent. Complete the task using available tools and output a concise final summary for the main conversation log without calling notify_user.',
+      'Task: ' + options.task,
+      '</subagent_task>',
+    );
+  }
+  return lines.join('\n');
+}
+
+export function splitTurnEnvelope(text: string): { meta: Record<string, string>; text: string } {
+  const delimiter = '\n</turn_meta>\n';
+  const end = text.startsWith('<turn_meta>\n') ? text.indexOf(delimiter) : -1;
+  const meta: Record<string, string> = Object.create(null);
+  if (end < 0) return { meta, text };
+  for (const line of text.slice('<turn_meta>\n'.length, end).split('\n')) {
+    if (line === '<a2ui_action>') break;
+    const colon = line.indexOf(': ');
+    if (colon <= 0) continue;
+    meta[line.slice(0, colon)] = line.slice(colon + 2);
+  }
+  return { meta, text: text.slice(end + delimiter.length) };
 }

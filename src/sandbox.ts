@@ -17,14 +17,18 @@ function internalHost(hostname: string) {
   return /^[a-z0-9-]+$/.test(host) || /\.(?:localhost|local|lan|internal|home\.arpa)$/.test(host);
 }
 
+const defaultSandboxTimeoutSeconds = 30;
+const maxSandboxTimeoutSeconds = 180;
+
 export function sandboxBashOperations(url: URL, token: string): BashOperations {
   return {
     async exec(command, cwd, { onData, signal, timeout }) {
       if (!command.length || command.length > 16_384 || command.includes('\0')
-        || (timeout !== undefined && (!Number.isInteger(timeout) || timeout < 1 || timeout > 60))) {
-        throw new Error('Sandbox requires a command of 1–16384 characters and an integer timeout of 1–60 seconds.');
+        || (timeout !== undefined && (!Number.isInteger(timeout) || timeout < 1 || timeout > maxSandboxTimeoutSeconds))) {
+        throw new Error(`Sandbox requires a command of 1–16384 characters and an integer timeout of 1–${maxSandboxTimeoutSeconds} seconds.`);
       }
-      const deadline = AbortSignal.timeout(((timeout ?? 15) + 2) * 1000);
+      const effectiveTimeout = timeout ?? defaultSandboxTimeoutSeconds;
+      const deadline = AbortSignal.timeout((effectiveTimeout + 5) * 1000);
       let result: Partial<SandboxResult>;
       try {
         const response = await fetch(url, {
@@ -51,7 +55,7 @@ export function sandboxBashOperations(url: URL, token: string): BashOperations {
         throw new Error('Sandbox unavailable or returned an invalid response');
       }
       if (result.truncated) onData(Buffer.from('\n[Sandbox output truncated]\n'));
-      if (result.timedOut) throw new Error(`timeout:${timeout ?? 15}`);
+      if (result.timedOut) throw new Error(`timeout:${effectiveTimeout}`);
       return { exitCode: result.exitCode ?? null };
     },
   };
@@ -72,7 +76,7 @@ export async function sandboxToolFromEnv(env: NodeJS.ProcessEnv) {
     spawnHook: context => ({ ...context, cwd: '/workspace', env: {} }),
   });
   return (permitted: () => AbortSignal | undefined) => defineTool({ ...tool,
-    description: 'Run Bash inside the isolated sandbox workspace. Commands have a 15-second default timeout and a 60-second maximum.',
+    description: `Run Bash inside the isolated sandbox workspace. Commands have a ${defaultSandboxTimeoutSeconds}-second default timeout and a ${maxSandboxTimeoutSeconds}-second maximum.`,
     promptSnippet: 'Run Bash in the isolated sandbox workspace',
     promptGuidelines: [],
     execute: (...args: Parameters<typeof tool.execute>) => {

@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
+import { A2UI_BASIC_CATALOG_ID, type A2uiAgentMessage } from '../src/a2ui.js';
 import { turnInput } from '../src/contract.js';
 import { audioFromEnv } from '../src/audio.js';
 import { agentServer } from '../src/http.js';
@@ -18,14 +21,18 @@ import { AgentTurnError } from '../src/turn.js';
 import { TelemetryExporter } from '../src/telemetry.js';
 import { loadMcpConfigFromEnv } from '../src/mcp.js';
 import { webSearchToolFromEnv } from '../src/web-search.js';
-import type { Runner } from '../src/contract.js';
+import type { Runner, TurnStreamEvent } from '../src/contract.js';
 
-const staticTools = ['attention_policy_get', 'attention_policy_set', 'get_surface_state',
-  'memory_forget', 'memory_profile', 'memory_search', 'memory_upsert', 'notify_user',
-  'present_scene', 'schedule_delete', 'schedule_list', 'schedule_upsert', 'speak',
-  'trigger_history_list', 'trigger_rule_delete', 'trigger_rule_list', 'trigger_rule_upsert'];
+const staticTools = ['attention_policy_get', 'attention_policy_set', 'compact_context', 'get_surface_state',
+  'history_search', 'notify_user',
+  'render_a2ui', 'schedule_delete', 'schedule_list', 'schedule_upsert', 'spawn_subagent', 'speak',
+  'trigger_history_list', 'trigger_rule_delete', 'trigger_rule_list', 'trigger_rule_upsert', 'update_state'];
 const token = 'fixture-internal-token-test-only';
-const turn = { version: 1, sessionId: 'desk-main', text: '客厅空气怎么样？', request: 'preview', state: {} } as const;
+const turn = { version: 1, sessionId: 'desk-main', originSurfaceId: 'desk-main', text: '客厅空气怎么样？', request: 'preview', state: {} } as const;
+function visual(surfaceId: string): A2uiAgentMessage[] {
+  return [{ version: '1.0', createSurface: { surfaceId, catalogId: A2UI_BASIC_CATALOG_ID,
+    components: [{ id: 'root', component: 'Text', text: 'Fixture view' }] } }];
+}
 async function listen(server: ReturnType<typeof createServer>, port = 0) {
   server.listen(port, '127.0.0.1');
   await once(server, 'listening');
@@ -33,7 +40,7 @@ async function listen(server: ReturnType<typeof createServer>, port = 0) {
   assert(address && typeof address !== 'string');
   return address.port;
 }
-test('validates bearer and input, then returns the fixture XML', async t => {
+test('validates bearer and input, then returns the fixture A2UI', async t => {
   const server = agentServer(fixtureRunner, token);
   const port = await listen(server);
   t.after(() => server.close());
@@ -50,7 +57,10 @@ test('validates bearer and input, then returns the fixture XML', async t => {
   assert.equal((await post({ ...turn, text: '' }, token)).status, 400);
   const response = await post(turn, token);
   assert.equal(response.status, 200);
-  assert.match((await response.json()).scene.xml, /mode="pinned"/);
+  const output = await response.json();
+  assert.equal(output.a2ui[0].createSurface.surfaceId, 'agent_air');
+  assert.equal(output.a2ui[0].createSurface.dataModel.reading, 'CO₂ · 620 ppm');
+  assert.equal('scene' in output, false);
   assert.equal((await fetch('http://127.0.0.1:' + port + '/v1/audio/speech', {
     method: 'POST', headers: { Authorization: 'Bearer ' + token },
   })).status, 503);
@@ -154,15 +164,16 @@ test('native MCP discovers HA, Windmill and Codex, executes allowed tools, and k
       { name: 'mcp__ha__GetLiveContext', args: { area: 'fixture-kitchen' } },
       { name: 'mcp__windmill__probe_http_target', args: { target: 'fixture-navidrome' } },
       { name: 'mcp__codex__submit_task', args: { mandate: 'fixture-private-mandate' } },
-      { name: 'present_scene', args: { xml: '<Scene id="model_card" mode="temporary"/>' } },
+      { name: 'render_a2ui', args: { messages: visual('model_card') } },
     ]);
   });
   t.after(() => model.close());
-  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env, ...windmill.env, ...codex.env, ...collector.env });
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env, ...windmill.env, ...codex.env, ...collector.env,
+    HOMEVIEW_MCP_EXPOSURE: 'direct' });
   t.after(() => run.close?.());
   const result = await run({ ...turn, request: 'temporary' }, AbortSignal.timeout(10_000));
   assert.equal(result.text, 'Fixture answer');
-  assert.match(result.scene?.xml ?? '', /model_card/);
+  assert.deepEqual(result.a2ui, visual('model_card'));
   assert.deepEqual(invoked.sort(), ['codex:fixture-private-mandate', 'ha:fixture-kitchen', 'windmill:fixture-navidrome']);
   await run({ ...turn, request: 'chat', text: 'try host tools' }, AbortSignal.timeout(5000));
   assert.equal(requests.length, 4);
@@ -171,6 +182,8 @@ test('native MCP discovers HA, Windmill and Codex, executes allowed tools, and k
   for (const request of requests) {
     assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), available);
     assert.equal(modelPrefix(request), modelPrefix(requests[0]!));
+    const sysText = request.messages.filter(m => m.role === 'system').map(m => plainText(m.content)).join('\n');
+    assert.match(sysText, /<mcp_instructions>[\s\S]*\[codex\][\s\S]*Remote fixture instructions\./);
   }
   const denied = requests[3]!.messages.slice(-7);
   assert(denied.every(message => message.role === 'tool' && /not found/.test(plainText(message.content))));
@@ -184,7 +197,128 @@ test('native MCP discovers HA, Windmill and Codex, executes allowed tools, and k
   assert.doesNotMatch(JSON.stringify(collector.spans), /fixture-private-mandate|fixture-kitchen|fixture-navidrome/);
 });
 
-test('a hanging MCP server leaves chat and healthy tools available and a late connection leaves all prefixes intact', async t => {
+test('MCP servers load bearer credentials with server-specific timeout defaults and env overrides', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'homeview-mcp-colab-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await writeFile(join(directory, 'homeview-mcp-colab-token'), 'fixture-file-token\n', { mode: 0o600 });
+  const url = 'http://colab-mcp-proxy:4184/mcp';
+  const env = { CREDENTIALS_DIRECTORY: directory, HOMEVIEW_MCP_COLAB_URL: url,
+    HOMEVIEW_MCP_HA_URL: 'https://ha.fixture.test/mcp', HOMEVIEW_MCP_HA_TOKEN: 'fixture-ha',
+    HOMEVIEW_MCP_WINDMILL_URL: 'https://windmill.fixture.test/mcp', HOMEVIEW_MCP_WINDMILL_TOKEN: 'fixture-windmill',
+    HOMEVIEW_MCP_CODEX_URL: 'https://codex.fixture.test/mcp', HOMEVIEW_MCP_CODEX_TOKEN: 'fixture-codex',
+    HOMEVIEW_MCP_KNOWLEDGE_URL: 'https://knowledge.fixture.test/mcp', HOMEVIEW_MCP_KNOWLEDGE_TOKEN: 'fixture-knowledge',
+    HOMEVIEW_MCP_EMAIL_URL: 'https://email.fixture.test/mcp', HOMEVIEW_MCP_EMAIL_TOKEN: 'fixture-email' };
+  const { config } = await loadMcpConfigFromEnv(env);
+  assert.deepEqual(config.servers.map(server => [server.name, server.config.timeout]),
+    [['ha', 30], ['windmill', 60], ['codex', 60], ['colab', 120], ['knowledge', 30], ['email', 30]]);
+  assert.deepEqual(config.servers.map(server => server.config.exposure),
+    ['direct', 'codemode', 'codemode', 'codemode', 'codemode', 'codemode']);
+  assert.deepEqual(config.servers.find(server => server.name === 'colab')?.config, {
+    type: 'http', url, exposure: 'codemode', timeout: 120, headers: { Authorization: 'Bearer fixture-file-token' },
+  });
+  for (const seconds of [5, 180, 300]) {
+    const { config: custom } = await loadMcpConfigFromEnv({ ...env, HOMEVIEW_MCP_EXPOSURE: 'hybrid', HOMEVIEW_MCP_COLAB_TOKEN: 'fixture-env-token',
+      HOMEVIEW_MCP_HA_TIMEOUT_SECONDS: '45',
+      HOMEVIEW_MCP_WINDMILL_TIMEOUT_SECONDS: '90',
+      HOMEVIEW_MCP_CODEX_TIMEOUT_SECONDS: '75',
+      HOMEVIEW_MCP_KNOWLEDGE_TIMEOUT_SECONDS: '25',
+      HOMEVIEW_MCP_EMAIL_TIMEOUT_SECONDS: '40',
+      HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS: String(seconds) });
+    assert.deepEqual(custom.servers.map(server => [server.name, server.config.timeout]),
+      [['ha', 45], ['windmill', 90], ['codex', 75], ['colab', seconds], ['knowledge', 25], ['email', 40]]);
+    assert.deepEqual(custom.servers.find(server => server.name === 'colab')?.config, {
+      type: 'http', url, exposure: 'codemode', timeout: seconds, headers: { Authorization: 'Bearer fixture-env-token' },
+    });
+  }
+});
+
+test('MCP servers reject invalid timeouts', async () => {
+  for (const value of ['', '-1', '0', '4', '301', '5.5', '1e2', '0x10', 'invalid']) {
+    await assert.rejects(loadMcpConfigFromEnv({ HOMEVIEW_MCP_COLAB_URL: 'http://colab-mcp-proxy:4184/mcp',
+      HOMEVIEW_MCP_COLAB_TOKEN: 'fixture-env-token', HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS: value }),
+    /Invalid HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS, expected integer seconds from 5 to 300/);
+    await assert.rejects(loadMcpConfigFromEnv({ HOMEVIEW_MCP_WINDMILL_URL: 'https://windmill.fixture.test/mcp',
+      HOMEVIEW_MCP_WINDMILL_TOKEN: 'fixture-env-token', HOMEVIEW_MCP_WINDMILL_TIMEOUT_SECONDS: value }),
+    /Invalid HOMEVIEW_MCP_WINDMILL_TIMEOUT_SECONDS, expected integer seconds from 5 to 300/);
+  }
+});
+
+test('Email MCP loads bearer credentials in codemode with 30s default timeout', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'homeview-mcp-email-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await writeFile(join(directory, 'homeview-mcp-email-token'), 'fixture-email-token\n', { mode: 0o600 });
+  const url = 'http://email-mcp:8080/mcp';
+  const { config } = await loadMcpConfigFromEnv({
+    CREDENTIALS_DIRECTORY: directory,
+    HOMEVIEW_MCP_EMAIL_URL: url,
+  });
+  assert.deepEqual(config.servers.find(server => server.name === 'email')?.config, {
+    type: 'http', url, exposure: 'codemode', timeout: 30, headers: { Authorization: 'Bearer fixture-email-token' },
+  });
+});
+
+test('hybrid MCP inlines Knowledge signatures and exposes server instructions once', async t => {
+  let called = 0;
+  const knowledge = await mcpFixture(t, 'knowledge', server => {
+    server.registerTool('knowledge_resolve', { inputSchema: { query: z.string() } }, ({ query }) => {
+      called++;
+      return mcpText(JSON.stringify({ query, matches: [] }));
+    });
+  });
+  const requests: ModelRequest[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    requests.push(request);
+    if (request.messages.at(-1)?.role !== 'user') return streamReply(res, 'Knowledge checked.');
+    streamReply(res, undefined, [{ name: 'codemode', args: { code: 'return await tools.mcp__knowledge__knowledge_resolve({ query: "NAS" });' } }]);
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...knowledge.env });
+  t.after(() => run.close?.());
+  const result = await run({ ...turn, request: 'chat', text: 'check NAS' }, AbortSignal.timeout(10_000));
+  assert.equal(result.text, 'Knowledge checked.');
+  assert.equal(called, 1);
+  const sysText = requests[0]!.messages.filter(m => m.role === 'system').map(m => plainText(m.content)).join('\n');
+  assert.match(sysText, /<mcp_servers>[\s\S]*mcp__knowledge \(codemode\): Remote fixture instructions\./);
+  assert.doesNotMatch(sysText, /<mcp_instructions>|<codemode>/);
+  assert.equal(sysText.match(/Remote fixture instructions\./g)?.length, 1);
+  assert.match(requests[0]!.tools.find(tool => tool.function.name === 'codemode')!.function.description,
+    /mcp__knowledge__knowledge_resolve\(args: \{ query: string; \}\): Promise<\{ content: Array</);
+});
+
+test('hybrid MCP discovers Colab tools and executes list_runtimes from codemode', async t => {
+  let calls = 0;
+  const colab = await mcpFixture(t, 'colab', server => {
+    server.registerTool('list_runtimes', {}, () => {
+      calls++;
+      return mcpText('Colab fixture runtime');
+    });
+    server.registerTool('create_runtime', {}, () => mcpText('New Colab fixture runtime'));
+  });
+  const requests: ModelRequest[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    requests.push(request);
+    if (request.messages.at(-1)?.role === 'user') {
+      return streamReply(res, undefined, [{ name: 'codemode', args: { code: 'return await tools.mcp__colab__list_runtimes({});' } }]);
+    }
+    streamReply(res, 'Found a Colab runtime.');
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...colab.env });
+  t.after(() => run.close?.());
+  const output = await run({ ...turn, request: 'chat', text: 'List Colab runtimes' }, AbortSignal.timeout(8000));
+  assert.equal(output.text, 'Found a Colab runtime.');
+  assert.equal(calls, 1);
+  assert.deepEqual(requests[0]?.tools.map(tool => tool.function.name).sort(),
+    [...staticTools, 'codemode'].sort());
+  assert.match(requests[0]!.tools.find(tool => tool.function.name === 'codemode')!.function.description,
+    /mcp__colab__create_runtime/);
+  assert.equal(requests[1]?.messages.at(-1)?.role, 'tool');
+  assert.match(plainText(requests[1]!.messages.at(-1)!.content), /Colab fixture runtime/);
+});
+
+test('hybrid MCP freezes the first catalog and prefix while late tools remain callable', async t => {
   const gate = latch();
   const slow = new McpServer({ name: 'slow', version: '1.0.0' });
   slow.registerTool('late_tool', {}, () => mcpText('late'));
@@ -202,11 +336,22 @@ test('a hanging MCP server leaves chat and healthy tools available and a late co
   const ha = await mcpFixture(t, 'ha', server => {
     server.registerTool('GetLiveContext', {}, () => mcpText('healthy fixture'));
   });
+  const windmill = await mcpFixture(t, 'windmill', server => {
+    server.registerTool('startup_probe', {}, () => mcpText('startup probe fixture'));
+  });
   const requests: ModelRequest[] = [];
   const model = createServer(async (req, res) => {
     const request = await readJson(req) as ModelRequest;
     requests.push(request);
-    if (latestUser(request).endsWith('different principal')) return streamReply(res, 'separate history');
+    const user = latestUser(request);
+    if (request.messages.at(-1)?.role === 'user' && user.endsWith('call late tool')) {
+      return streamReply(res, undefined, [{ name: 'codemode', args: { code: 'return await tools.mcp__codex__late_tool({});' } }]);
+    }
+    if (user.endsWith('different principal')) return streamReply(res, 'separate history');
+    if (user.endsWith('call late tool')) {
+      assert.match(plainText(request.messages.at(-1)!.content), /late/);
+      return streamReply(res, 'late tool available');
+    }
     if (request.messages.at(-1)?.role === 'user') {
       return streamReply(res, undefined, [{ name: 'mcp__ha__GetLiveContext', args: {} }]);
     }
@@ -214,23 +359,30 @@ test('a hanging MCP server leaves chat and healthy tools available and a late co
     streamReply(res, 'healthy');
   });
   t.after(() => model.close());
-  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env,
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env, ...windmill.env,
     HOMEVIEW_MCP_CODEX_URL: 'http://127.0.0.1:' + await listen(hanging) + '/mcp', HOMEVIEW_MCP_CODEX_TOKEN: 'fixture' });
   t.after(() => run.close?.());
   assert.equal((await run(turn, AbortSignal.timeout(8000))).text, 'healthy');
   gate.resolve();
   for (let attempt = 0; attempt < 100 && !listed; attempt++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(listed, true, 'the previously hanging server completed discovery');
-  assert.equal((await run(turn, AbortSignal.timeout(5000))).text, 'healthy');
+  assert.equal((await run({ ...turn, text: 'call late tool' }, AbortSignal.timeout(5000))).text, 'late tool available');
   assert.equal((await run({ ...turn, principalId: 'different', text: 'different principal' },
     AbortSignal.timeout(5000))).text, 'separate history');
   for (const request of requests) {
-    assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), [...staticTools, 'mcp__ha__GetLiveContext'].sort());
+    assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), [...staticTools, 'mcp__ha__GetLiveContext', 'codemode'].sort());
+    const description = request.tools.find(tool => tool.function.name === 'codemode')!.function.description;
+    assert.match(description, /mcp__windmill__startup_probe/);
+    assert.doesNotMatch(description, /mcp__ha__GetLiveContext|mcp__codex__late_tool/);
+    const sys = request.messages.filter(message => message.role === 'system').map(message => plainText(message.content)).join('\n');
+    assert.match(sys, /<mcp_instructions>\s*\[ha\]\s*Remote fixture instructions\.\s*<\/mcp_instructions>/);
+    assert.match(sys, /<mcp_servers>[\s\S]*mcp__windmill \(codemode\): Remote fixture instructions\./);
+    assert.doesNotMatch(sys, /<codemode>|mcp__codex__late_tool/);
     assert.equal(modelPrefix(request), modelPrefix(requests[0]!));
   }
 });
 
-test('codemode uses the same allowlist and counts nested MCP calls against the turn budget', async t => {
+test('codemode uses the same allowlist across nested MCP calls', async t => {
   let calls = 0;
   const ha = await mcpFixture(t, 'ha', server => {
     server.registerTool('GetLiveContext', {}, () => {
@@ -248,8 +400,8 @@ test('codemode uses the same allowlist and counts nested MCP calls against the t
       assert.doesNotMatch(output, /"name":"(?:read|write|edit|bash|find|grep|ls)"/);
       return streamReply(res, 'codemode fixture answer');
     }
-    const code = latestUser(request).includes('exhaust budget')
-      ? 'for (let i = 0; i < 20; i++) await tools.mcp__ha__GetLiveContext({});'
+    const code = latestUser(request).includes('many calls')
+      ? 'let result; for (let i = 0; i < 20; i++) result = await tools.mcp__ha__GetLiveContext({}); return result;'
       : 'return { catalog: await searchTools(""), result: await tools.mcp__ha__GetLiveContext({}) };';
     streamReply(res, undefined, [{ name: 'codemode', args: { code } }]);
   });
@@ -260,12 +412,16 @@ test('codemode uses the same allowlist and counts nested MCP calls against the t
   assert.equal((await ask('native codemode')).text, 'codemode fixture answer');
   assert.equal((await ask('use it again')).text, 'codemode fixture answer');
   assert.equal(calls, 2);
-  await assert.rejects(ask('exhaust budget'), { category: 'tool_budget_exceeded' });
-  assert.equal(calls, 13, 'one codemode call and eleven nested calls fit each turn budget');
+  assert.equal((await ask('many calls')).text, 'codemode fixture answer');
+  assert.equal(calls, 22);
   for (const request of requests) {
     assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), [...staticTools, 'codemode'].sort());
+    assert.match(request.tools.find(tool => tool.function.name === 'codemode')!.function.description, /mcp__ha__GetLiveContext/);
     assert.equal(modelPrefix(request), modelPrefix(requests[0]!));
   }
+  const latestSystem = requests.at(-1)!.messages.filter(m => m.role === 'system').map(m => plainText(m.content)).join('\n');
+  assert.match(latestSystem, /<mcp_servers>[\s\S]*mcp__ha \(codemode\): Remote fixture instructions\./);
+  assert.doesNotMatch(latestSystem, /<mcp_instructions>/);
 });
 
 test('principal mapping restores conversation and preserves isolation across restarts', async t => {
@@ -290,13 +446,13 @@ test('principal mapping restores conversation and preserves isolation across res
   t.after(() => chat.close());
   const env = { HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'fixture',
     HOMEVIEW_PI_API_KEY: 'fixture-model-key', HOMEVIEW_PI_BASE_URL: 'http://127.0.0.1:' + port + '/v1',
-    HOMEVIEW_PI_SESSION_DIR: directory, HOMEVIEW_DEFAULT_PRINCIPAL: 'owner' };
+    HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_SESSION_DIR: directory, HOMEVIEW_DEFAULT_PRINCIPAL: 'wbw1537' };
   const ask = (sessionId: string, text: string) => turnInput.parse({ version: 1, sessionId, request: 'chat', text });
   const first = await piRunner({ ...env, HOMEVIEW_DEFAULT_PRINCIPAL: undefined });
-  await first(ask('owner', 'Remember the synthetic marker demo-cerulean.'), AbortSignal.timeout(5000));
+  await first(ask('wbw1537', 'Remember the synthetic marker demo-cerulean.'), AbortSignal.timeout(5000));
   await first.close!();
-  const oldFile = createHash('sha256').update('owner').digest('hex') + '.jsonl';
-  await rename(join(directory, 'owner.jsonl'), join(directory, oldFile));
+  const oldFile = createHash('sha256').update('wbw1537').digest('hex') + '.jsonl';
+  await rename(join(directory, 'wbw1537.jsonl'), join(directory, oldFile));
   await rm(join(directory, '.legacy-sessions'), { recursive: true });
 
   const reopened = await piRunner(env);
@@ -317,7 +473,7 @@ test('principal mapping restores conversation and preserves isolation across res
     await reopened.close!();
   }
   assert.deepEqual((await readdir(directory)).filter(name => name.endsWith('.jsonl')).sort(),
-    [oldFile, 'other_owner.jsonl', 'synthetic.jsonl', 'test-isolated.jsonl', 'owner.jsonl'].sort());
+    [oldFile, 'other_owner.jsonl', 'synthetic.jsonl', 'test-isolated.jsonl', 'wbw1537.jsonl'].sort());
   const afterRestart = await piRunner(env);
   try {
     assert.equal((await afterRestart({ ...ask('legacy-alias', 'What was the marker?'), principalId: oldFile.slice(0, 64) },
@@ -325,25 +481,25 @@ test('principal mapping restores conversation and preserves isolation across res
   } finally { await afterRestart.close!(); }
   const memory = await MemoryManager.open(env);
   try {
-    assert.deepEqual(memory.store('owner').search('cerulean', { include_transcripts: true }).transcripts
+    assert.deepEqual(memory.store('wbw1537').historySearch({ query: 'cerulean' }).episodes.flatMap(episode => episode.transcripts)
       .map(item => [item.role, item.text]), [['user', 'Remember the synthetic marker demo-cerulean.']]);
-    const matches = memory.store('owner').search('Found the synthetic marker.', { include_transcripts: true }).transcripts;
+    const matches = memory.store('wbw1537').historySearch({ query: 'Found the synthetic marker.' }).episodes.flatMap(episode => episode.transcripts);
     assert.equal(matches.length, 6);
-    assert.deepEqual(matches.slice(0, 3).map(item => item.text), Array(3).fill('Found the synthetic marker.'));
-    assert.equal(memory.store('other_owner').search('cerulean', { include_transcripts: true }).transcripts.length, 0);
+    assert.equal(matches.filter(item => item.text === 'Found the synthetic marker.').length, 3);
+    assert.equal(memory.store('other_owner').historySearch({ query: 'cerulean' }).episodes.flatMap(episode => episode.transcripts).length, 0);
   } finally { memory.close(); }
 
-  const transcript = (await readFile(join(directory, 'owner.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  const transcript = (await readFile(join(directory, 'wbw1537.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   const userId = transcript.find(entry => entry.message?.role === 'user').id;
   const verification = await MemoryManager.open(env);
   try {
-    assert.equal(verification.store('owner').search('cerulean', { include_transcripts: true }).transcripts[0]?.entry_id, userId);
+    assert.equal(verification.store('wbw1537').historySearch({ query: 'cerulean' }).episodes.flatMap(episode => episode.transcripts)[0]?.entry_id, userId);
   } finally { verification.close(); }
 });
 
 type ModelRequest = {
   messages: { role: string; content: string | { type: string; text: string }[] }[];
-  tools: { function: { name: string } }[];
+  tools: { function: { name: string; description: string } }[];
 };
 
 async function readJson(req: AsyncIterable<Buffer>) {
@@ -392,39 +548,39 @@ test('the model sees a byte-stable prefix and runtime guards honor each delivery
     requests.push(request);
     if (request.messages.at(-1)?.role !== 'user') return streamReply(res, '收到。');
     streamReply(res, undefined, [
-      { name: 'present_scene', args: { xml: '<Scene id="guard_test"/>' } },
+      { name: 'render_a2ui', args: { messages: visual(latestUser(request).includes('request: preview') ? 'guard_preview' : 'guard_test') } },
       { name: 'speak', args: { text: '说话测试' } },
       { name: 'get_surface_state', args: {} },
     ]);
   });
   const port = await listen(provider);
   t.after(() => provider.close());
-  const run = await piRunner({ ...modelEnv(port), HOMEVIEW_DEFAULT_PRINCIPAL: 'owner', HOMEVIEW_TIMEZONE: 'Asia/Shanghai' });
+  const run = await piRunner({ ...modelEnv(port), HOMEVIEW_DEFAULT_PRINCIPAL: 'wbw1537', HOMEVIEW_TIMEZONE: 'Asia/Shanghai' });
   t.after(() => run.close?.());
   const ask = (options: object) => run(turnInput.parse({ ...turn, ...options, state: {
     'air.co2': { source: 'mock', observedAt: 1, value: 842 },
   } }), AbortSignal.timeout(5000));
-  assert.deepEqual(await ask({ request: 'chat', inputMode: 'text', replyModes: ['text'], originSurfaceId: 'first-screen' }),
+  assert.deepEqual(await ask({ request: 'chat', inputMode: 'text', replyModes: ['text'], originSurfaceId: undefined }),
     { version: 1, text: '收到。' });
   const temporary = await ask({ request: 'temporary', inputMode: 'speech', replyModes: ['text', 'speech'],
     originSurfaceId: 'second-screen', timezone: 'America/New_York' });
   assert.equal(temporary.speech, '说话测试');
-  assert.match(temporary.scene?.xml ?? '', /guard_test/);
+  assert.deepEqual(temporary.a2ui, visual('guard_test'));
   const preview = await ask({ request: 'preview', replyModes: ['text'], originSurfaceId: 'third-screen', timezone: 'Bogus/Zone' });
   assert.equal(preview.speech, undefined);
-  assert.ok(preview.scene);
+  assert.deepEqual(preview.a2ui, visual('guard_preview'));
   assert.equal(requests.length, 6);
   const prefix = (request: ModelRequest) => JSON.stringify({
     system: request.messages.filter(message => message.role === 'system'), tools: request.tools,
   });
   for (const request of requests) assert.equal(prefix(request), prefix(requests[0]!));
   assert.deepEqual(requests[0]?.tools.map(tool => tool.function.name).sort(), staticTools);
-  assert.match(latestUser(requests[0]!), /<turn_meta>\ntime: .*\+08:00 .*\ntimezone: Asia\/Shanghai\nprincipal: owner\nsource: homeview:first-screen\nkind: user_turn\ninput_mode: text\nreply_modes: text\nscene_mode: none\n<\/turn_meta>/);
-  assert.match(latestUser(requests[2]!), /timezone: America\/New_York[\s\S]*homeview:second-screen\nkind: user_turn\ninput_mode: speech\nreply_modes: text,speech,scene\nscene_mode: temporary/);
-  assert.match(latestUser(requests[4]!), /timezone: Asia\/Shanghai[\s\S]*homeview:third-screen[\s\S]*scene_mode: pinned/);
+  assert.match(latestUser(requests[0]!), /<turn_meta>\ntime: .*\+08:00 .*\ntimezone: Asia\/Shanghai\nprincipal: wbw1537\nsource: homeview:desk-main\nkind: user_turn\ninput_mode: text\nreply_modes: text\nrequest: chat\n<\/turn_meta>/);
+  assert.match(latestUser(requests[2]!), /timezone: America\/New_York[\s\S]*homeview:second-screen\nkind: user_turn\ninput_mode: speech\nreply_modes: text,speech\nrequest: temporary\norigin_surface_id: second-screen/);
+  assert.match(latestUser(requests[4]!), /timezone: Asia\/Shanghai[\s\S]*homeview:third-screen[\s\S]*request: preview\norigin_surface_id: third-screen/);
   const toolResults = (index: number) => requests[index]!.messages.filter(message => message.role === 'tool');
   assert.deepEqual(toolResults(1).map(message => plainText(message.content)), [
-    'Scene delivery is unavailable in chat.', 'Speech is unavailable for this turn.', '{}',
+    'A2UI delivery requires an interactive visual surface or action.', 'Speech is unavailable for this turn.', '{}',
   ]);
   assert(toolResults(3).some(message => /842/.test(plainText(message.content))));
 });
@@ -432,11 +588,11 @@ test('the model sees a byte-stable prefix and runtime guards honor each delivery
 test('time envelope handles DST, fractional offsets, and invalid defaults', () => {
   const now = new Date('2026-11-23T12:25:00Z');
   const input = turnInput.parse({ ...turn, timezone: 'not/a_zone' });
-  assert.match(formatTurnEnvelope(input, 'owner', 'invalid', now), /2026-11-23T20:25:00\+08:00 \(Mon, evening\)/);
-  assert.match(formatTurnEnvelope({ ...input, timezone: 'America/New_York' }, 'owner', undefined,
+  assert.match(formatTurnEnvelope(input, 'wbw1537', 'invalid', now), /2026-11-23T20:25:00\+08:00 \(Mon, evening\)/);
+  assert.match(formatTurnEnvelope({ ...input, timezone: 'America/New_York' }, 'wbw1537', undefined,
     new Date('2026-07-04T03:10:00Z')), /2026-07-03T23:10:00-04:00 \(Fri, night\)/);
-  assert.match(formatTurnEnvelope(input, 'owner', 'Asia/Kathmandu', now), /2026-11-23T18:10:00\+05:45/);
-  assert.match(formatTurnEnvelope({ ...input, timezone: '+01:00' }, 'owner', 'Asia/Shanghai', now),
+  assert.match(formatTurnEnvelope(input, 'wbw1537', 'Asia/Kathmandu', now), /2026-11-23T18:10:00\+05:45/);
+  assert.match(formatTurnEnvelope({ ...input, timezone: '+01:00' }, 'wbw1537', 'Asia/Shanghai', now),
     /2026-11-23T20:25:00\+08:00/);
 });
 
@@ -478,7 +634,7 @@ test('legacy session IDs mapped to one principal queue through HTTP and receive 
   assert.deepEqual(order, ['first', 'second']);
 });
 
-test('Pi steering resolves both HTTP callers and switches source, speech, and scene at delivery', async t => {
+test('Pi steering resolves both HTTP callers and switches source, speech, and A2UI at delivery', async t => {
   const firstStarted = latch();
   const steered = latch();
   const release = latch();
@@ -497,7 +653,7 @@ test('Pi steering resolves both HTTP callers and switches source, speech, and sc
     if (provider.messages.at(-1)?.role === 'user') {
       return streamReply(res, undefined, [
         { name: 'speak', args: { text: 'new speech' } },
-        { name: 'present_scene', args: { xml: '<Scene id="new"/>' } },
+        { name: 'render_a2ui', args: { messages: visual('new') } },
       ]);
     }
     streamReply(res, 'new reply');
@@ -525,7 +681,7 @@ test('Pi steering resolves both HTTP callers and switches source, speech, and sc
   assert.equal(newResponse.status, 200);
   assert.deepEqual(await oldResponse.json(), { version: 1, text: 'Turn superseded by a newer request.' });
   assert.deepEqual(await newResponse.json(), { version: 1, text: 'new reply', speech: 'new speech',
-    scene: { xml: '<Scene id="new"/>' } });
+    a2ui: visual('new') });
   assert.equal(requests.length, 3);
   assert.match(requests[0]!, /source: homeview:old-screen/);
   assert.match(requests[1]!, /source: homeview:new-screen/);
@@ -565,19 +721,29 @@ test('a queued HTTP disconnect is logged and never executes', async t => {
   assert.equal(JSON.parse(String(log.mock.calls[0]?.arguments[0])).status, 499);
 });
 
+test('turn error details redact credentials and fit on one bounded line', () => {
+  const error = new AgentTurnError('model_error',
+    'Upstream 503\r\nBearer bearer-fixture TOKEN=token-fixture\n"secret": "quoted fixture" ' +
+    'password: \'password fixture\' nested_api_key=api-key-fixture\u2028' + 'x'.repeat(250));
+  assert.equal(error.message, 'model_error');
+  assert.equal(error.detail?.length, 200);
+  assert.match(error.detail!, /^Upstream 503 Bearer \[redacted\]/);
+  assert.doesNotMatch(error.detail!, /fixture|[\r\n\u2028]/);
+  assert.equal(new AgentTurnError('timeout', '\n\t ').detail, undefined);
+});
+
 test('turn errors map to safe status bodies and structured logs', async t => {
   const privateText = 'fixture client text and hidden detail';
   const log = t.mock.method(console, 'error', () => {});
   const run: Runner = async input => {
     if (input.text === privateText) throw new Error('internal stack and ' + privateText);
-    throw new AgentTurnError(input.text as AgentTurnError['category']);
+    throw new AgentTurnError(input.text as AgentTurnError['category'], 'private upstream message token=fixture-internal-token');
   };
   const server = agentServer(run, token);
   const port = await listen(server);
   t.after(() => server.close());
   for (const [input, category, status, label] of [
     [privateText, 'model_error', 502, 'Agent model unavailable'],
-    ['tool_budget_exceeded', 'tool_budget_exceeded', 502, 'Agent model unavailable'],
     ['empty_turn', 'empty_turn', 502, 'Agent model unavailable'],
     ['timeout', 'timeout', 504, 'Agent model unavailable'],
     ['capacity', 'capacity', 429, 'Agent busy'],
@@ -587,7 +753,7 @@ test('turn errors map to safe status bodies and structured logs', async t => {
     assert.equal(response.status, status);
     assert.deepEqual(await response.json(), { error: label });
     const logged = String(log.mock.calls.at(-1)?.arguments[0]);
-    assert.doesNotMatch(logged, /hidden detail|internal stack|fixture-internal-token/);
+    assert.doesNotMatch(logged, /hidden detail|internal stack|fixture-internal-token|private upstream message/);
     const { durationMs, ...data } = JSON.parse(logged);
     assert.ok(Number.isInteger(durationMs) && durationMs >= 0);
     assert.deepEqual(data, { event: 'turn_error', category, status, principalId: 'owner' });
@@ -716,43 +882,32 @@ test('Langfuse 500, refused, and hanging collector requests never delay successf
   for (const { arguments: args } of warn.mock.calls) assert.deepEqual(args, ['Langfuse telemetry export failed']);
 });
 
-test('Pi auto-compaction distills durable memories, saves a personal timeline, and keeps discarded text searchable', async t => {
+test('Pi auto-compaction refreshes working state, saves the summary and indexes discarded text', async t => {
   const directory = await mkdtemp(join(process.cwd(), 'homeview-compaction-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const collector = await collectSpans(t);
   const huge = 'Recent conversation about the garden. '.repeat(2300);
   const timeline = 'Personal timeline: may plant basil and prefers meals without cilantro.';
   const updatedTimeline = 'Personal timeline update: basil planting remains open.';
-  let distillations = 0;
+  const workingMd = '- Decide whether to plant basil.';
   let summaries = 0;
   const model = createServer(async (req, res) => {
     const request = await readJson(req) as ModelRequest;
     const system = request.messages.filter(message => message.role === 'system').map(message => plainText(message.content)).join('\n');
     const user = latestUser(request);
-    if (/Distill new durable memories/.test(system)) {
-      const input = JSON.parse(user);
-      distillations++;
-      if (distillations === 2) return streamReply(res, 'malformed extraction');
-      assert.match(input.conversation, /不要放香菜/);
-      assert.ok(input.existingKeys.includes('forgotten_device'));
-      return streamReply(res, JSON.stringify([
-        { category: 'preference', key: 'cilantro', content: '晚饭不要放香菜。' },
-        { category: 'preference', key: 'cilantro', content: 'Duplicate must not replace the first value.' },
-        { category: 'device_note', key: 'forgotten_device', content: 'An old note must remain forgotten.' },
-        { category: 'invalid', key: 'bad', content: 'invalid entry' },
-      ]));
-    }
     if (/personal-assistant timeline summary/.test(system)) {
       const input = JSON.parse(user);
       summaries++;
-      assert.match(input.profile, /Enjoys gardening/);
+      assert.match(input.memoryMd, /Enjoys gardening/);
       assert.match(input.recentThread, /garden/);
       if (summaries === 2) {
         assert.equal(input.previousSummary, timeline);
-        return streamReply(res, updatedTimeline);
+        assert.equal(input.workingMd, workingMd);
+        return streamReply(res, JSON.stringify({ summary: updatedTimeline, workingMd: '界'.repeat(1366) }));
       }
       assert.match(input.conversation, /不要放香菜/);
-      return streamReply(res, timeline);
+      assert.equal(input.workingMd, '- Initial garden plan.');
+      return streamReply(res, JSON.stringify({ summary: timeline, workingMd }));
     }
     if (user.endsWith('Discuss the garden') || user.endsWith('Discuss another garden')) {
       return streamReply(res, huge, undefined, { prompt_tokens: 22000, completion_tokens: 3000,
@@ -760,6 +915,7 @@ test('Pi auto-compaction distills durable memories, saves a personal timeline, a
     }
     if (user.endsWith('Continue')) {
       assert.match(JSON.stringify(request.messages), /Personal timeline/);
+      assert.match(JSON.stringify(request.messages), /Decide whether to plant basil/);
       assert.doesNotMatch(JSON.stringify(request.messages), /discarded-transcript-marker/);
     }
     if (user.endsWith('Continue again')) assert.match(JSON.stringify(request.messages), /basil planting remains open/);
@@ -767,13 +923,12 @@ test('Pi auto-compaction distills durable memories, saves a personal timeline, a
   });
   const port = await listen(model);
   t.after(() => { model.closeAllConnections(); model.close(); });
-  const env = { ...modelEnv(port), ...collector.env, HOMEVIEW_PI_SESSION_DIR: directory };
+  const env = { ...modelEnv(port), ...collector.env, HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_SESSION_DIR: directory };
   const setup = await MemoryManager.open(env);
   try {
     const store = setup.store('test-compact');
-    store.updateProfile('Enjoys gardening');
-    store.upsert({ category: 'device_note', key: 'forgotten_device', content: 'Old device configuration' });
-    store.forget('forgotten_device');
+    store.documents.patchMemory({ section: 'Identity & Profile', op: 'add', content: 'Enjoys gardening' });
+    store.documents.updateWorking('- Initial garden plan.');
   } finally { setup.close(); }
 
   const run = await piRunner(env);
@@ -788,13 +943,12 @@ test('Pi auto-compaction distills durable memories, saves a personal timeline, a
     assert.equal((await ask('Continue again')).text, 'Acknowledged.');
   } finally { await run.close?.(); }
 
-  assert.equal(distillations, 2);
   assert.equal(summaries, 2);
   const contents = await readFile(join(directory, 'test-compact.jsonl'), 'utf8');
   const entries = contents.trim().split('\n').map(line => JSON.parse(line));
   const [checkpoint, updated] = entries.filter(entry => entry.type === 'compaction');
   assert.equal(checkpoint.summary, timeline);
-  assert.equal(checkpoint.details.extractedMemoriesCount, 1);
+  assert.equal(checkpoint.details.extractedMemoriesCount, 0);
   assert.ok(checkpoint.tokensBefore > 0);
   assert.ok(entries.some(entry => entry.id === checkpoint.firstKeptEntryId));
   assert.equal(updated.summary, updatedTimeline);
@@ -802,16 +956,23 @@ test('Pi auto-compaction distills durable memories, saves a personal timeline, a
   const memory = await MemoryManager.open(env);
   try {
     const store = memory.store('test-compact');
-    assert.equal(store.search('香菜').memories[0]?.content, '晚饭不要放香菜。');
-    assert.equal(store.search('forgotten_device').memories.length, 0);
-    assert.equal(store.search('invalid entry').memories.length, 0);
-    assert.equal(store.search('discarded-transcript-marker', { include_transcripts: true }).transcripts[0]?.role, 'user');
+    assert.equal(store.state().workingMd, workingMd);
+    assert.match(store.state().memoryMd, /Enjoys gardening/);
+    const result = store.historySearch({ query: 'discarded-transcript-marker' }).episodes[0];
+    assert.equal(result?.transcripts[0]?.role, 'user');
+    assert.equal(result?.episode?.summary, updatedTimeline);
   } finally { memory.close(); }
   await collector.waitFor(() => collector.spans.some(span => span.name === 'compaction'));
   const span = collector.spans.find(span => span.name === 'compaction')!;
   assert.equal(attrs(span).reason, 'threshold');
   assert.equal(attrs(span).tokensBefore, String(checkpoint.tokensBefore));
-  assert.equal(attrs(span).extractedMemoriesCount, '1');
+  assert.equal(attrs(span).extractedMemoriesCount, '0');
+  const db = new DatabaseSync(join(directory, 'memory', 'test-compact.sqlite3'), { readOnly: true });
+  try {
+    const revision = db.prepare("SELECT content, reason FROM doc_revisions WHERE doc_name='WORKING.md' ORDER BY id DESC LIMIT 1").get();
+    assert.equal(revision?.content, '- Initial garden plan.');
+    assert.equal(revision?.reason, 'compaction:threshold');
+  } finally { db.close(); }
 });
 
 test('a failed steered delivery preserves the earlier answer and releases the mailbox', { timeout: 10_000 }, async t => {
@@ -855,26 +1016,44 @@ test('a failed steered delivery preserves the earlier answer and releases the ma
   assert.equal((await followup.json()).text, 'follow-up answer');
 });
 
-test('a tool budget failure is categorized and marks the root telemetry span as an error', async t => {
-  const log = t.mock.method(console, 'error', () => {});
-  const collector = await collectSpans(t);
+test('foreground and background turns exceed the former maximum and foreground progress precedes execution', async t => {
+  const events: TurnStreamEvent[] = [];
+  let completed = 0;
+  let backgroundResults = 0;
+  const ha = await mcpFixture(t, 'ha', server => {
+    server.registerTool('GetLiveContext', {}, () => {
+      assert(events.some(event => event.type === 'tool_preamble'));
+      completed++;
+      return mcpText('fixture tool result');
+    });
+  });
   const model = createServer(async (req, res) => {
-    await readJson(req);
-    streamReply(res, undefined, [{ name: 'get_surface_state', args: {} }]);
+    const request = await readJson(req) as ModelRequest;
+    const background = latestUser(request).includes('Check again');
+    if (request.messages.at(-1)?.role === 'tool') {
+      if (background) {
+        const results = request.messages.filter(message => message.role === 'tool');
+        backgroundResults = results.filter(message => plainText(message.content).trim() === '{}').length;
+      }
+      return streamReply(res, 'Finished checking.');
+    }
+    const name = background ? 'get_surface_state' : 'mcp__ha__GetLiveContext';
+    streamReply(res, undefined, Array.from({ length: 70 }, () => ({ name, args: {} })));
   });
   t.after(() => model.close());
-  const run = await piRunner({ ...modelEnv(await listen(model)), ...collector.env });
-  const server = agentServer(run, token);
-  t.after(() => server.close());
-  const response = await postTurn(await listen(server), { request: 'chat' }, AbortSignal.timeout(5000));
-  assert.equal(response.status, 502);
-  assert.deepEqual(await response.json(), { error: 'Agent model unavailable' });
-  assert.equal(JSON.parse(String(log.mock.calls[0]?.arguments[0])).category, 'tool_budget_exceeded');
-  await collector.waitFor(() => collector.spans.some(span => span.name === 'turn'));
-  const root = collector.spans.find(span => span.name === 'turn')!;
-  assert.deepEqual(root.status, { code: 2 });
-  assert.equal(attrs(root)['langfuse.observation.level'], 'ERROR');
-  assert.equal(attrs(root)['error.type'], 'tool_budget_exceeded');
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env });
+  t.after(() => run.close?.());
+  const foreground = await run({ ...turn, principalId: 'foreground' }, AbortSignal.timeout(25_000), event => events.push(event));
+  assert.equal(foreground.text, 'Finished checking.');
+  assert.equal(completed, 70);
+  assert.deepEqual(events.filter(event => event.type === 'tool_preamble'), [
+    { type: 'tool_preamble', text: '我先查一下相关服务。' },
+  ]);
+  const background = await run.runSubagent!({
+    principalId: 'background', task: 'Check again', source: 'fixture', notifyOnComplete: false,
+  }, AbortSignal.timeout(25_000));
+  assert.equal(background.summary, 'Finished checking.');
+  assert.equal(backgroundResults, 70);
 });
 
 test('telemetry keeps at most 128 spans queued or in flight and rate-limits failed exports', { timeout: 10_000 }, async t => {
@@ -1043,4 +1222,143 @@ test('MCP validates each endpoint and AnySearch uses its JSON request and result
   }
   assert.equal((await execute()).isError, true);
   assert.equal(requests, replies.length);
+});
+
+test('DeepSeek search uses /v1/tools/search contract, fallback DeepSeek key, and summary excerpts', async t => {
+  await assert.rejects(
+    webSearchToolFromEnv({ HOMEVIEW_WEB_SEARCH_PROVIDER: 'deepseek' }),
+    /Configure HOMEVIEW_WEB_SEARCH_API_KEY or HOMEVIEW_PI_DEEPSEEK_API_KEY/,
+  );
+  const seen: { auth?: string; body?: unknown }[] = [];
+  const search = createServer(async (req, res) => {
+    seen.push({ auth: req.headers.authorization, body: await readJson(req) });
+    if (seen.length === 2) {
+      res.statusCode = 429;
+      return res.end('rate limit');
+    }
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({
+      results: [
+        { rerank_score: 2.5, title: 'DS Result', url: 'https://deepseek.example/doc', snippet: 'short', summary: 'model summary', content: '' },
+        { rerank_score: 1.9, title: 'Fallback Snippet', url: 'https://deepseek.example/s', snippet: 'snippet fallback', summary: '', content: '' },
+        { title: 'Blocked', url: 'javascript:alert(1)', snippet: 'bad', summary: 'bad' },
+      ],
+    }));
+  });
+  t.after(() => search.close());
+  const url = 'http://127.0.0.1:' + await listen(search) + '/v1/tools/search';
+  const bind = await webSearchToolFromEnv({
+    HOMEVIEW_WEB_SEARCH_PROVIDER: 'deepseek',
+    HOMEVIEW_WEB_SEARCH_URL: url,
+    HOMEVIEW_PI_DEEPSEEK_API_KEY: 'ds-fallback-key',
+  });
+  const signal = AbortSignal.timeout(5000);
+  const tool = bind!(() => signal);
+  const longQuery = '  ' + 'q'.repeat(150) + '  ';
+  const first = await tool.execute('ds-1', { query: longQuery, limit: 3 }, signal, undefined, {} as never);
+  assert.equal(first.isError, undefined);
+  assert.deepEqual(JSON.parse(first.content[0]!.text), {
+    untrusted: true,
+    results: [
+      { title: 'DS Result', url: 'https://deepseek.example/doc', snippet: 'model summary' },
+      { title: 'Fallback Snippet', url: 'https://deepseek.example/s', snippet: 'snippet fallback' },
+    ],
+  });
+  assert.deepEqual(seen[0], {
+    auth: 'Bearer ds-fallback-key',
+    body: { query: 'q'.repeat(128), count: 3, need_content: false },
+  });
+  const second = await tool.execute('ds-2', { query: 'rate limited' }, signal, undefined, {} as never);
+  assert.equal(second.isError, true);
+});
+
+test('foreground state updates append hidden snapshots with an unchanged system and tool prefix', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'homeview-state-turn-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const requests: ModelRequest[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    requests.push(request);
+    if (request.messages.at(-1)?.role === 'tool') return streamReply(res, 'saved');
+    if (latestUser(request).endsWith('interrupt inbox delivery')) return streamReply(res, ' ');
+    if (latestUser(request).endsWith('update both documents')) return streamReply(res, undefined, [
+      { name: 'update_state', args: { action: 'patch_memory', section: 'Communication Preferences', op: 'add', content: 'Prefer plain text.' } },
+      { name: 'update_state', args: { action: 'update_working', content: 'Draft the outline.' } },
+    ]);
+    const context = request.messages.map(message => plainText(message.content)).join('\n');
+    return streamReply(res, context.includes('Prefer plain text.') && context.includes('Draft the outline.') ? 'state visible' : 'missing');
+  });
+  t.after(() => { model.closeAllConnections(); model.close(); });
+  const env = { ...modelEnv(await listen(model)), HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_SESSION_DIR: directory };
+  const state = await MemoryManager.open(env);
+  t.after(() => state.close());
+  const stored = state.store('test-state');
+  stored.recordInboxEvent({ id: 'pending', source: 'subagent:fixture', isTrigger: false, notified: false,
+    status: 'completed', summary: 'A pending result.' });
+  const ask = (run: Runner, text: string) => run({ ...turn, sessionId: 'test-state', request: 'chat', text }, AbortSignal.timeout(8000));
+  const first = await piRunner(env);
+  try {
+    await assert.rejects(ask(first, 'interrupt inbox delivery'), { category: 'empty_turn' });
+    assert.equal(stored.listUnseenInbox('test-state').length, 1);
+  } finally { await first.close?.(); }
+  const resumed = await piRunner(env);
+  try {
+    assert.equal((await ask(resumed, 'update both documents')).text, 'saved');
+    assert.deepEqual(stored.listUnseenInbox('test-state'), []);
+    assert.equal((await ask(resumed, 'read state')).text, 'state visible');
+  } finally { await resumed.close?.(); }
+  const restarted = await piRunner(env);
+  try { assert.equal((await ask(restarted, 'read state again')).text, 'state visible'); }
+  finally { await restarted.close?.(); }
+  assert.ok(requests.every(request => modelPrefix(request) === modelPrefix(requests[0]!)));
+  const entries = (await readFile(join(directory, 'test-state.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  const snapshots = entries.filter(entry => entry.type === 'custom_message' && entry.customType === 'homeview_state');
+  assert.equal(snapshots.length, 2);
+  assert.equal(entries.filter(entry => entry.type === 'custom_message' && entry.customType === 'homeview_inbox').length, 1);
+  assert.ok(snapshots.every(entry => entry.display === false));
+  assert.match(snapshots[1].content, /<core_memory bytes="\d+" limit="6144">[\s\S]*-\[\d{4}-\d{2}\] Prefer plain text\./);
+  assert.match(snapshots[1].content, /<working_state>\nDraft the outline\.\n<\/working_state>/);
+});
+
+test('Pi spills oversized history tool text before provider and JSONL delivery in both lanes', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'homeview-spill-turn-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const transcript = '🪴'.repeat(2100) + 'MIDDLE-SENTINEL' + '界'.repeat(3100);
+  const files: string[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    const last = request.messages.at(-1);
+    if (last?.role !== 'tool') return streamReply(res, undefined, [
+      { name: 'history_search', args: { episode_id: 'old-episode' } },
+    ]);
+    const text = plainText(last.content);
+    const path = /Full output: ([^\n]+)\]/.exec(text)?.[1];
+    if (path) files.push(path);
+    return streamReply(res, path && !text.includes('MIDDLE-SENTINEL') ? 'preview received' : 'spill missing');
+  });
+  t.after(() => { model.closeAllConnections(); model.close(); });
+  const env = { ...modelEnv(await listen(model)), HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_SESSION_DIR: directory };
+  const setup = await MemoryManager.open(env);
+  const store = setup.store('test-spill');
+  store.ensureEpisode('old-episode');
+  store.recordTranscript({ entry_id: 'huge', episode_id: 'old-episode', timestamp: 1, role: 'user', text: transcript });
+  setup.close();
+  const run = await piRunner(env);
+  try {
+    const foreground = await run({ ...turn, sessionId: 'test-spill', request: 'chat', text: 'Read past episode.' }, AbortSignal.timeout(8000));
+    assert.equal(foreground.text, 'preview received');
+    const background = await run.runSubagent!({ principalId: 'test-spill', source: 'subagent:fixture',
+      task: 'Read that episode.', notifyOnComplete: false }, AbortSignal.timeout(8000));
+    assert.equal(background.summary, 'preview received');
+  } finally { await run.close?.(); }
+  assert.equal(files.length, 2);
+  assert.notEqual(files[0], files[1]);
+  for (const path of files) {
+    assert.ok(path.startsWith(join(directory, 'spill') + '/'));
+    const raw = JSON.parse(await readFile(path, 'utf8'));
+    assert.equal(raw.episodes[0].transcripts[0].text, transcript);
+  }
+  const jsonl = await readFile(join(directory, 'test-spill.jsonl'), 'utf8');
+  assert.match(jsonl, /Tool output truncated/);
+  assert.doesNotMatch(jsonl, /MIDDLE-SENTINEL/);
 });

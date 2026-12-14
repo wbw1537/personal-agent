@@ -1,0 +1,285 @@
+hv-a2ui-surface,
+hv-a2ui-surface[data-theme="console"] {
+  --hv-bg: #ffffff;
+  --hv-line: rgba(25, 29, 36, 0.10);
+  --hv-ink: #191d24;
+  --hv-muted: #5a6373;
+  --hv-quiet: #5a6373;
+  --hv-accent: #1d4ed8;
+  --hv-primary-bg: #1d4ed8;
+  --hv-primary-ink: #ffffff;
+  --hv-hover: #eff4ff;
+  --hv-accent-line: #a9bef7;
+  --hv-button-bg: #ffffff;
+  --hv-button-line: var(--hv-line);
+  --hv-button-shadow: none;
+  --hv-trough: #f3f5f8;
+  --hv-trough-shadow: none;
+  --hv-input-bg: #ffffff;
+  --hv-error: #a32b34;
+  --hv-gap: 12px;
+  --hv-hit: 36px;
+  --hv-radius: 8px;
+  display: block;
+  min-width: 0;
+  color: var(--hv-ink);
+  background: var(--hv-bg);
+  font-size: .9375rem;
+  line-height: 1.5;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+hv-a2ui-surface[data-theme="homeview"] {
+  --hv-bg: var(--glass-panel-bg, #f6f8fc);
+  --hv-line: var(--divider-line, rgba(25, 29, 36, 0.14));
+  --hv-ink: var(--ink-primary, #191d24);
+  --hv-muted: var(--ink-secondary, #525e70);
+  --hv-quiet: var(--ink-tertiary, #647087);
+  --hv-accent: var(--accent, #375fc7);
+  --hv-primary-bg: var(--accent-grad, var(--hv-accent));
+  --hv-hover: var(--accent-soft, #e9efff);
+  --hv-accent-line: var(--accent-border, #a9bef7);
+  --hv-button-bg: var(--btn-bg, #ffffff);
+  --hv-button-line: var(--btn-border, var(--hv-line));
+  --hv-button-shadow: var(--btn-shadow, none);
+  --hv-trough: var(--trough-bg, #e9edf5);
+  --hv-trough-shadow: var(--trough-shadow, none);
+  --hv-input-bg: var(--input-bg, #ffffff);
+  --hv-error: light-dark(#a32b34, #ffadb3);
+  --hv-gap: 16px;
+  --hv-hit: 44px;
+  --hv-radius: 12px;
+  font-size: 1rem;
+}
+
+hv-a2ui-surface *,
+hv-a2ui-surface *::before,
+hv-a2ui-surface *::after { box-sizing: border-box; }
+
+hv-a2ui-surface [hidden],
+hv-a2ui-surface .hv-unavailable-media { display: none !important; }
+
+hv-a2ui-surface :focus-visible {
+  outline: 2px solid var(--hv-accent);
+  outline-offset: 3px;
+}
+
+hv-a2ui-surface .hv-sr-only,
+hv-a2ui-surface .hv-chips label > input {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+hv-a2ui-surface .hv-layout {
+  display: flex;
+  gap: var(--hv-gap);
+  min-width: 0;
+}
+
+hv-a2ui-surface .hv-column { flex-direction: column; }
+hv-a2ui-surface .hv-row { flex-wrap: wrap; }
+hv-a2ui-surface .hv-layout > * { min-width: 0; max-width: 100%; }
+hv-a2ui-surface .hv-align-items-start { align-items: flex-start; }
+hv-a2ui-surface .hv-align-items-center { align-items: center; }
+hv-a2ui-surface .hv-align-items-end { align-items: flex-end; }
+hv-a2ui-surface .hv-align-items-stretch { align-items: stretch; }
+hv-a2ui-surface .hv-justify-start { justify-content: flex-start; }
+hv-a2ui-surface .hv-justify-center { justify-content: center; }
+hv-a2ui-surface .hv-justify-end { justify-content: flex-end; }
+hv-a2ui-surface .hv-justify-between { justify-content: space-between; }
+hv-a2ui-surface .hv-justify-around { justify-content: space-around; }
+hv-a2ui-surface .hv-justify-evenly { justify-content: space-evenly; }
+hv-a2ui-surface .hv-justify-stretch > * { flex-grow: 1; }
+hv-a2ui-surface .hv-list { list-style: none; padding: 0; margin: 0; }
+hv-a2ui-surface .hv-list.hv-column > li + li { border-block-start: 1px solid var(--hv-line); padding-block-start: var(--hv-gap); }
+hv-a2ui-surface .hv-list.hv-row { flex-wrap: nowrap; overflow-x: auto; }
+hv-a2ui-surface .hv-list.hv-row > li { flex: none; }
+
+hv-a2ui-surface .hv-card {
+  padding: var(--hv-gap);
+  border: 1px solid var(--hv-line);
+  border-radius: var(--hv-radius);
+}
+
+hv-a2ui-surface .hv-divider,
+hv-a2ui-surface .hv-text hr {
+  border: 0;
+  border-block-start: 1px solid var(--hv-line);
+}
+
+hv-a2ui-surface .hv-divider { margin: 0; align-self: stretch; min-height: 1px; }
+hv-a2ui-surface .hv-divider.hv-vertical { border-block-start: 0; border-inline-start: 1px solid var(--hv-line); min-height: 1em; }
+
+hv-a2ui-surface .hv-text > :first-child,
+hv-a2ui-surface .hv-text li > :first-child { margin-block-start: 0; }
+hv-a2ui-surface .hv-text > :last-child,
+hv-a2ui-surface .hv-text li > :last-child { margin-block-end: 0; }
+hv-a2ui-surface .hv-text :is(p, ul, ol, blockquote, pre, hr, .hv-table-scroll) { margin-block: .65em; }
+hv-a2ui-surface .hv-text p { white-space: pre-line; }
+hv-a2ui-surface .hv-text :is(h1, h2, h3, h4, h5, h6) { line-height: 1.22; font-weight: 650; margin-block: .9em .35em; }
+hv-a2ui-surface .hv-text h1 { font-size: 1.5em; letter-spacing: -.028em; }
+hv-a2ui-surface .hv-text h2 { font-size: 1.28em; letter-spacing: -.02em; }
+hv-a2ui-surface .hv-text h3 { font-size: 1.12em; }
+hv-a2ui-surface .hv-text :is(h4, h5, h6) { font-size: 1em; }
+hv-a2ui-surface .hv-text a { color: var(--hv-accent); text-underline-offset: 3px; }
+hv-a2ui-surface .hv-text :is(ul, ol) { padding-inline-start: 1.4em; }
+hv-a2ui-surface .hv-text blockquote { border-inline-start: 2px solid var(--hv-line); padding-inline-start: 12px; margin-inline: 0; color: var(--hv-muted); }
+hv-a2ui-surface .hv-text :is(pre, :not(pre) > code) { background: var(--hv-trough); border-radius: 5px; }
+hv-a2ui-surface .hv-text pre { padding: 10px; overflow: auto; }
+hv-a2ui-surface .hv-text :not(pre) > code { padding: .1em .28em; }
+hv-a2ui-surface .hv-text .hv-table-scroll { overflow: auto; }
+hv-a2ui-surface .hv-text table { border-collapse: collapse; }
+hv-a2ui-surface .hv-text :is(th, td) { border-block-end: 1px solid var(--hv-line); padding: 6px 12px; }
+hv-a2ui-surface .hv-text .hv-align-left { text-align: left; }
+hv-a2ui-surface .hv-text .hv-align-center { text-align: center; }
+hv-a2ui-surface .hv-text .hv-align-right { text-align: right; }
+hv-a2ui-surface .hv-caption { color: var(--hv-muted); font-size: .86em; }
+
+hv-a2ui-surface .hv-icon { display: inline-flex; align-items: center; min-height: 1em; }
+hv-a2ui-surface .hv-icon svg { width: 1.2em; height: 1.2em; fill: currentColor; }
+hv-a2ui-surface .hv-media { display: block; max-width: 100%; }
+hv-a2ui-surface :is(video, audio).hv-media { width: 100%; }
+hv-a2ui-surface img.hv-media { height: auto; border-radius: var(--hv-radius); }
+hv-a2ui-surface img.hv-image-icon { width: 24px; height: 24px; }
+hv-a2ui-surface img.hv-image-avatar { width: 44px; height: 44px; border-radius: 50%; }
+hv-a2ui-surface img.hv-image-smallFeature { max-width: min(100%, 120px); }
+hv-a2ui-surface img.hv-image-mediumFeature { max-height: 250px; }
+hv-a2ui-surface img.hv-image-largeFeature { max-height: 400px; }
+hv-a2ui-surface img.hv-image-header { width: 100%; max-height: 200px; }
+hv-a2ui-surface .hv-fit-contain { object-fit: contain; }
+hv-a2ui-surface .hv-fit-cover { object-fit: cover; }
+hv-a2ui-surface .hv-fit-fill { object-fit: fill; }
+hv-a2ui-surface .hv-fit-none { object-fit: none; }
+hv-a2ui-surface .hv-fit-scale-down { object-fit: scale-down; }
+
+hv-a2ui-surface :is(.hv-button, .hv-tab) {
+  color: inherit;
+  font: inherit;
+  font-size: .94em;
+  font-weight: 600;
+  cursor: pointer;
+  min-height: var(--hv-hit);
+}
+
+hv-a2ui-surface .hv-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--hv-button-line);
+  background: var(--hv-button-bg);
+  box-shadow: var(--hv-button-shadow);
+  border-radius: 999px;
+  padding: 5px 14px;
+}
+
+hv-a2ui-surface .hv-button:hover:not(:disabled) { border-color: var(--hv-accent-line); background: var(--hv-hover); }
+hv-a2ui-surface .hv-button.hv-primary { border-color: transparent; color: var(--hv-primary-ink); background: var(--hv-primary-bg); }
+hv-a2ui-surface .hv-button.hv-primary:hover:not(:disabled) { filter: brightness(.92); }
+hv-a2ui-surface .hv-button.hv-borderless { color: var(--hv-accent); border-color: transparent; background: transparent; box-shadow: none; }
+hv-a2ui-surface .hv-button:disabled { opacity: .55; cursor: default; }
+
+hv-a2ui-surface .hv-tab-strip {
+  display: flex;
+  gap: 4px;
+  border-block-end: 1px solid var(--hv-line);
+  overflow-x: auto;
+}
+
+hv-a2ui-surface .hv-tab {
+  flex: none;
+  padding: 6px 12px;
+  border: 0;
+  border-block-end: 2px solid transparent;
+  background: transparent;
+  color: var(--hv-muted);
+}
+
+hv-a2ui-surface .hv-tab:hover { background: var(--hv-hover); }
+hv-a2ui-surface .hv-tab:focus-visible { outline-offset: -3px; }
+hv-a2ui-surface .hv-tab[aria-selected="true"] { color: var(--hv-accent); border-block-end-color: currentColor; }
+hv-a2ui-surface .hv-tab-panel { padding-block-start: var(--hv-gap); }
+
+hv-a2ui-surface .hv-dialog {
+  color: var(--hv-ink);
+  background: var(--hv-bg);
+  border: 1px solid var(--hv-line);
+  border-radius: var(--hv-radius);
+  min-width: min(320px, 90vw);
+  max-width: min(700px, 92vw);
+  padding: var(--hv-gap);
+}
+
+hv-a2ui-surface .hv-dialog::backdrop { background: rgb(12 17 27 / .55); }
+hv-a2ui-surface .hv-dialog-close { display: flex; margin-inline-start: auto; font-size: 1.15em; }
+
+hv-a2ui-surface :is(.hv-field, .hv-choice-field) { min-width: 0; }
+hv-a2ui-surface :is(.hv-field > label, .hv-choice-field > legend) {
+  display: block;
+  color: var(--hv-muted);
+  font-size: .9em;
+  font-weight: 600;
+  margin-block-end: 4px;
+}
+
+hv-a2ui-surface :is(.hv-field input, .hv-field textarea, .hv-choice-field > input) {
+  accent-color: var(--hv-accent);
+  color: var(--hv-ink);
+  font: inherit;
+  min-width: 0;
+}
+
+hv-a2ui-surface :is(.hv-field input:not([type="checkbox"], [type="range"]), .hv-field textarea, .hv-choice-field > input) {
+  background: var(--hv-input-bg);
+  border: 1px solid var(--hv-button-line);
+  border-radius: var(--hv-radius);
+  min-height: var(--hv-hit);
+  padding: 5px 9px;
+  width: 100%;
+}
+
+hv-a2ui-surface input::placeholder, hv-a2ui-surface textarea::placeholder { color: var(--hv-quiet); }
+hv-a2ui-surface textarea { display: block; resize: vertical; }
+hv-a2ui-surface .hv-field :is(input, textarea)[aria-invalid="true"] { border-color: var(--hv-error); }
+hv-a2ui-surface :is(.hv-field .hv-controls, .hv-choice-list label) { display: flex; align-items: center; gap: 8px; }
+
+hv-a2ui-surface .hv-check-field {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 0 8px;
+}
+
+hv-a2ui-surface .hv-check-field .hv-controls { grid-area: 1 / 1; }
+hv-a2ui-surface .hv-check-field > label { grid-area: 1 / 2; margin: 0; display: flex; align-items: center; min-height: var(--hv-hit); cursor: pointer; }
+hv-a2ui-surface .hv-check-field .hv-errors { grid-column: 1 / -1; }
+hv-a2ui-surface :is(input[type="checkbox"], input[type="radio"]) { margin: 0; accent-color: var(--hv-accent); width: 1.1em; height: 1.1em; }
+hv-a2ui-surface input[type="range"] { flex: 1; margin: 0; min-height: var(--hv-hit); }
+hv-a2ui-surface .hv-slider-field output { color: var(--hv-muted); font-size: .9em; font-variant-numeric: tabular-nums; min-width: 2ch; text-align: end; }
+
+hv-a2ui-surface .hv-choice-field { border: 0; padding: 0; margin: 0; }
+hv-a2ui-surface .hv-choice-field > input { margin-block-end: 6px; }
+hv-a2ui-surface .hv-choice-list { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+hv-a2ui-surface .hv-choice-list label { cursor: pointer; min-height: var(--hv-hit); }
+hv-a2ui-surface .hv-chips label { position: relative; padding: 4px 11px; border: 1px solid var(--hv-button-line); border-radius: 999px; }
+hv-a2ui-surface .hv-chips label:has(:checked) { border-color: var(--hv-accent-line); background: var(--hv-hover); color: var(--hv-accent); }
+hv-a2ui-surface .hv-chips label:has(:focus-visible) { outline: 2px solid var(--hv-accent); outline-offset: 2px; }
+hv-a2ui-surface .hv-errors { margin-block-start: 4px; color: var(--hv-error); font-size: .85em; white-space: pre-line; }
+
+hv-a2ui-surface[data-theme="homeview"] .hv-slider-field .hv-controls {
+  background: var(--hv-trough);
+  box-shadow: var(--hv-trough-shadow);
+  border-radius: var(--hv-radius);
+  padding-inline: 10px;
+}
+
+@media (max-width: 639px) {
+  hv-a2ui-surface[data-theme="console"] { --hv-hit: 44px; --hv-gap: 10px; }
+  hv-a2ui-surface .hv-row:not(.hv-list) { flex-direction: column; align-items: stretch; }
+  hv-a2ui-surface .hv-tab { padding-inline: 10px; }
+  hv-a2ui-surface :is(.hv-field input, .hv-field textarea, .hv-choice-field > input) { font-size: 1rem; }
+}

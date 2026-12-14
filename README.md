@@ -1,34 +1,36 @@
 # Personal Agent
 
-> **Active development & production branch:** [`codex/homeview-agent`](https://github.com/wbw1537/personal-agent/tree/codex/homeview-agent).
-> This `main` branch holds an earlier public release snapshot. For the current
-> implementation (bundled React Web Console SPA, `@homeview/a2ui-kit` / A2UI v1.0,
-> physical model catalog & routing, 25m episode lifecycle & four-quadrant memory,
-> synchronous parallel subagents, DeepSeek Search, hybrid MCP for HA/Windmill/Worker
-> Orchestrator/Colab/Knowledge/Email, and `agent-browser` CDP attachment), start
-> with the [current README](https://github.com/wbw1537/personal-agent/blob/codex/homeview-agent/README.md)
-> and [system architecture](https://github.com/wbw1537/personal-agent/blob/codex/homeview-agent/ARCHITECTURE.md).
+A Pi SDK-backed personal interaction service for [HomeView](https://github.com/wbw1537/homeview), the bundled
+Web Console SPA, and channel adapters such as [AstrBot Personal Agent Bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge).
+Start with the [system architecture and contract map](ARCHITECTURE.md) for
+component ownership, trust boundaries and cross-repository contracts.
+
+## Current capabilities
+
+- **Multi-channel turns & streaming:** `POST /v1/turn` (JSON & SSE) with per-principal `PrincipalMailbox` serialization, `interrupt: true` steering, activity watchdogs, and 5s/10s/30s transient model-error retries.
+- **Bundled Web Console & A2UI v1.0:** Pure-white React SPA (`web/`) with `token` or opt-in `trusted-lan` same-origin auth, plus the shared `@homeview/a2ui-kit` Light DOM renderer (`packages/a2ui-kit`) used by both the Web Console and HomeView.
+- **Multi-model routing & parallel subagents:** Physical model catalog (`catalog`), named presets (`voice`/`text`/`default`/`heavy`), automatic fallback, manual/auto compaction (`POST /v1/compact` & `compact_context`), and isolated `spawn_subagent` (async or in-turn parallel `wait: true`).
+- **Four-quadrant memory & episodes:** 25-minute idle `EpisodeManager` with preemptible reflection, bounded `MEMORY.md` & `WORKING.md`, SQLite trigram FTS5 `history_search`, 16 KiB tool-result spill protection, and external [Knowledge Service](https://github.com/wbw1537/knowledge-service) integration.
+- **Hybrid MCP, sandbox & speech:** Direct Home Assistant Assist MCP + frozen `codemode` for Windmill, [Worker Orchestrator](https://github.com/wbw1537/worker-orchestrator-mcp) (`codex`/`agy`/`pi`), Colab, Knowledge and Email; built-in DeepSeek `web_search`; hardened `agent-sandbox` + SSRF-blocking `egress-proxy` (with optional CDP browser attachment); stateless audio proxy to [Voice Gateway](https://github.com/wbw1537/voice-gateway).
+- **Proactive automation:** Self-managed `automation.sqlite3` schedules (`once`/`interval`/`cron`), L1 trigger ingress (`POST /internal/v1/triggers`), attention/quiet-hours policy, and L3 channel-filtered SSE outbox (`GET /v1/events/stream`, `GET /v1/events/:id/audio`).
+
+## Development
+
+`main` is the single long-lived branch. Start short-lived branches such as
+`codex/<topic>` from the latest `main`, then merge them back after checks pass.
+Use the deployed commit recorded in the operations index for production diagnostics.
 
 ## Related repositories
 
 | Repository | Active branch | Role |
 | --- | --- | --- |
-| [wbw1537/personal-agent](https://github.com/wbw1537/personal-agent) | [`codex/homeview-agent`](https://github.com/wbw1537/personal-agent/tree/codex/homeview-agent) | This repository: Pi SDK agent, Web Console SPA, `@homeview/a2ui-kit`, `agent-sandbox` and `egress-proxy` |
+| [wbw1537/personal-agent](https://github.com/wbw1537/personal-agent) | [`main`](https://github.com/wbw1537/personal-agent/tree/main) | This repository: Pi SDK agent, Web Console SPA, `@homeview/a2ui-kit`, `agent-sandbox` and `egress-proxy` |
 | [wbw1537/homeview](https://github.com/wbw1537/homeview) | [`codex/homeview-p1`](https://github.com/wbw1537/homeview/tree/codex/homeview-p1) | Vue kiosk, local Surface Runtime, pinned Live XML scenes, A2UI v1.0 overlays and audio playback |
 | [wbw1537/voice-gateway](https://github.com/wbw1537/voice-gateway) | [`main`](https://github.com/wbw1537/voice-gateway) | Stateless STT/TTS gateway (OpenRouter Qwen cloud speech with SenseVoice/Kokoro local fallback) |
 | [wbw1537/knowledge-service](https://github.com/wbw1537/knowledge-service) | [`main`](https://github.com/wbw1537/knowledge-service) | Self-hosted multi-domain SQLite+FTS5 semantic knowledge graph MCP server |
 | [wbw1537/worker-orchestrator-mcp](https://github.com/wbw1537/worker-orchestrator-mcp) | [`main`](https://github.com/wbw1537/worker-orchestrator-mcp) | Multi-backend coding worker MCP (`codex`, `agy`, `pi`) with SQLite task store and webhooks |
 | [wbw1537/astrbot_plugin_personal_agent_bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | [`main`](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | AstrBot plugin bridging selected personas to Personal Agent turns and L3 proactive notifications |
 | [wbw1537/My_Server](https://github.com/wbw1537/My_Server) *(private)* | [`main`](https://github.com/wbw1537/My_Server) | Homelab deployment overlays, Nginx ingress, `homeview-wake`, `agent-browser`, `colab-mcp-proxy`, `email-mcp`, `agy-acp-bridge`, `pi-worker`, Windmill/HA triggers and operations runbooks |
-
----
-
-## Snapshot guide (`main`)
-
-An independent, Pi SDK-backed personal interaction service. It accepts a
-versioned chat or HomeView turn and returns text, optional short speech and
-optional Live XML. HomeView owns device state, XML validation, display and
-Scene persistence. See [snapshot architecture](ARCHITECTURE.md).
 
 ## Run
 
@@ -40,6 +42,22 @@ npm run build
 npm test
 ```
 
+Build the React Web Console separately before opening `http://127.0.0.1:4180/`.
+
+```sh
+npm --prefix web ci
+npm run check:web
+npm --prefix web test
+npm run build:web
+```
+
+The Console build writes `dist/web`. Set
+`HOMEVIEW_ALLOWED_ORIGINS=http://127.0.0.1:4180` for local same-origin Console
+requests. Use the service token to unlock the Console in the default `token`
+mode. A trusted private deployment can opt into
+`HOMEVIEW_CONSOLE_AUTH_MODE=trusted-lan` with an explicit allowed origin. That
+mode uses the configured default principal.
+
 Export a dedicated `HOMEVIEW_AGENT_TOKEN` of at least 24 printable characters
 and pass the same secret to the Surface Runtime. The Agent serves
 `127.0.0.1:4180` by default; `HOMEVIEW_AGENT_PORT` overrides the port. Run
@@ -50,54 +68,159 @@ and pass the same secret to the Surface Runtime. The Agent serves
   `HOMEVIEW_PI_API_KEY`. These use Pi's bundled model catalog. To test an
   OpenAI-compatible provider, set `HOMEVIEW_PI_PROVIDER=homeview-compatible`
   and `HOMEVIEW_PI_BASE_URL` to its HTTPS API base or a loopback HTTP base.
-- For the Debian pilot, Pi 1.6.0 includes `deepseek` / `deepseek-flash` in
-  its catalog. `HOMEVIEW_PI_SESSION_DIR` enables restart-safe Pi transcripts
-  in a private, absolute directory owned by the service.
+- `HOMEVIEW_PI_SESSION_DIR` enables restart-safe Pi transcripts in a private,
+  absolute directory owned by the service. Pi 1.10.0 includes
+  `deepseek` / `deepseek-flash` in its catalog.
+- For per-turn model routing, configure
+  `HOMEVIEW_PI_MODELS` (JSON) or `HOMEVIEW_PI_MODELS_FILE` (JSON file path)
+  with optional top-level `contextWindow` (or `HOMEVIEW_PI_CONTEXT_WINDOW` to
+  cap every model's compaction window), a physical `catalog`, named settings
+  under `models`, and optional `routes` (`voice`, `text`, `trigger`, `subagent`).
+  `HOMEVIEW_PI_ROUTES` can override the route map. A turn can select a named
+  preset or a physical model with a `thinkingLevel`.
+  The Agent registers a Pi SDK virtual router (`homeview-router/auto`) that
+  routes voice turns to `voice` and text-only turns to `text`, keeps tool
+  continuations on the selected model, and follows configured `fallback`
+  chains on retries. Compaction defaults to the active model.
+- Manual context compaction is available both via `POST /v1/compact` (Bearer
+  authenticated with `HOMEVIEW_AGENT_TOKEN`, serialized per principal through
+  the mailbox, accepting optional `principalId`, `sessionId`, `instructions`,
+  `model`, and `keepRecentTokens`) and via the `compact_context` tool (which
+  schedules post-turn compaction on the active working model).
+- Background triggers (`POST /internal/v1/triggers`, accepting any validated
+  source matching `^[a-z][a-z0-9_-]{0,31}$` except reserved `schedule`) and
+  `spawn_subagent` run in isolated in-memory subagents. By default
+  `spawn_subagent` runs asynchronously without blocking the foreground lane;
+  passing `wait: true` (with optional `waitTimeoutSeconds`, default 120s,
+  range 10–300s) runs one or more subagents in parallel within the current turn
+  and returns their summaries directly for synthesis (falling back to
+  background execution on wait expiry without cancelling the child). A
+  delegated task can carry an explicit `contextBrief` of up to 4,096 UTF-8
+  bytes. Background outcomes and notifications delivered through `notify_user`
+  enter the foreground inbox, while synchronously awaited completions return
+  directly to the parent turn without duplicating an inbox item. Silent
+  maintenance stays in the audit trail and transcript history, with `[NOOP]`
+  outcomes omitted.
 
 Each turn supplies its delivery settings in a `<turn_meta>` header inside
-the user message. In chat, `get_surface_state` returns an empty object and
-`present_scene` declines the request. `speak` works only for turns that
-permit speech. Pi allows up to 12 tool calls per turn, including nested
-codemode calls. Project extensions, skills and local Pi shell and filesystem
-tools are disabled.
+the user message. In chat, `get_surface_state` returns an empty object.
+`speak` works only for turns that permit speech. Foreground and background
+turns have no limit based on the number of tool calls; execution is bounded by
+per-tool timeouts, inactivity watchdogs and cancellation. Project extensions,
+skills and local Pi shell and filesystem tools are disabled.
 
-## Phase 2 tools
+## ChatGPT plan on the private Debian deployment
+
+Set `HOMEVIEW_CHATGPT_DIR` to a private, persistent directory owned by the
+Agent (0700) outside the workspace. This feature reserves the `openai`
+provider. Keep static providers and every automatic preset unchanged. The
+Debian container must have a private Linux network namespace for its abstract
+admin socket. Keep the directory out of source control, exports and logs.
+
+Use `node scripts/chatgpt.mjs login` from Fedora with an existing verified SSH
+route to Debian. For a headless Fedora host forward TCP 14753 to its loopback
+over SSH and run `node scripts/chatgpt.mjs login --headless` on that host.
+Enter `http://127.0.0.1:14753` in the forwarded browser within ten minutes.
+Check the app and workspace, consent to using your plan and click the button
+on the callback page within two minutes to bind that browser. The browser must
+trust the private console certificate and reach the Debian LAN origin.
+
+The helper forwards the callback to the Agent over SSH. Debian validates
+PKCE flow state, the signed ID token, nonce and permission. It saves the
+issued registration, verified subject, host ID and rotating credentials in
+one atomic 0600 file. The Agent alone renews the grant. Reauthorization
+reuses this registration and requires the same account. The helper supports
+one owner and one bound browser. Keep using the existing Codex login separately.
+
+- `status` checks the account catalog. `test` also requests a synthetic OK from
+  GPT-6.3 Astra when listed and consumes a small amount of plan allowance.
+- `pair` (also supports `--headless`) binds another browser without a new
+  registration. It replaces the previous binding. Pair again after 30 days.
+- `logout` stops local plan access and attempts revocation. If remote revocation
+  is unconfirmed disconnect the app in ChatGPT settings. The host and registration
+  mapping remain for reauthorization. Never paste the callback URL or tokens.
+
+The HTTPS Console uses a separate HttpOnly browser cookie. Ordinary LAN
+sessions, API bearer holders, schedules and subagents cannot select this
+plan. Only explicit foreground selections send conversation history, memory
+and tool context to OpenAI. The Agent still shares its normal personal
+timeline across channels. Select Auto to return to standard routing.
+Compaction after subscription turns uses the existing text preset.
+
+The model picker refreshes its five-minute cache from the account-specific
+[models endpoint](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+on demand. Invisible models stay hidden. Server additions without known Pi
+metadata get basic text support. Astra 6.3 uses the Responses transport and
+low through max reasoning with the deployment's context cap.
+[Manage usage](https://chatgpt.com/settings/usage) for subscription limits.
+
+## Tools and MCP
 
 | Capability | URL variable | Token variable | Mounted credential |
 | --- | --- | --- | --- |
 | Home Assistant Assist | `HOMEVIEW_MCP_HA_URL` | `HOMEVIEW_MCP_HA_TOKEN` | `homeview-mcp-ha-token` |
 | Windmill | `HOMEVIEW_MCP_WINDMILL_URL` | `HOMEVIEW_MCP_WINDMILL_TOKEN` | `homeview-mcp-windmill-token` |
-| Codex orchestration | `HOMEVIEW_MCP_CODEX_URL` | `HOMEVIEW_MCP_CODEX_TOKEN` | `homeview-mcp-codex-token` |
+| Worker orchestration | `HOMEVIEW_MCP_CODEX_URL` | `HOMEVIEW_MCP_CODEX_TOKEN` | `homeview-mcp-codex-token` |
+| Colab | `HOMEVIEW_MCP_COLAB_URL` | `HOMEVIEW_MCP_COLAB_TOKEN` | `homeview-mcp-colab-token` |
+| Knowledge | `HOMEVIEW_MCP_KNOWLEDGE_URL` | `HOMEVIEW_MCP_KNOWLEDGE_TOKEN` | `homeview-mcp-knowledge-token` |
+| Email | `HOMEVIEW_MCP_EMAIL_URL` | `HOMEVIEW_MCP_EMAIL_TOKEN` | `homeview-mcp-email-token` |
 | Sandbox Bash | `HOMEVIEW_SANDBOX_URL` | `HOMEVIEW_SANDBOX_TOKEN` | `homeview-sandbox-token` |
-| Web search | `HOMEVIEW_WEB_SEARCH_URL` | `HOMEVIEW_WEB_SEARCH_API_KEY` (optional) | `homeview-web-search-api-key` |
+| Web search | `HOMEVIEW_WEB_SEARCH_URL` | `HOMEVIEW_WEB_SEARCH_API_KEY` (optional; `deepseek` falls back to `HOMEVIEW_PI_DEEPSEEK_API_KEY`) | `homeview-web-search-api-key` (or `homeview-pi-deepseek-api-key`) |
 
-Native Pi MCP discovers all tools exposed by the configured HA, Windmill
-and Codex endpoints. Their tokens control access. By default
-`HOMEVIEW_MCP_EXPOSURE=direct` exposes discovered tools as
-`mcp__<server>__<tool>`. The Agent freezes direct tool declarations for all
-principals after the first discovery window, up to four seconds. Healthy tools
-and chat remain usable during an outage. Restart the Agent to refresh the
-catalog. Known tools use the current session's connection when available.
-With `HOMEVIEW_MCP_EXPOSURE=codemode`,
-the fixed `codemode` declaration can discover MCP tools from scripts.
+Native Pi MCP discovers tools exposed by the configured endpoints. The
+endpoint tokens control access. Default `HOMEVIEW_MCP_EXPOSURE=hybrid` exposes
+Home Assistant directly and the other MCP entries via `codemode`. Each MCP
+server has a default tool timeout (`ha`, `knowledge`, `email`: 30s;
+`windmill`, `codex`: 60s; `colab`: 120s) overridable via
+`HOMEVIEW_MCP_<SERVER>_TIMEOUT_SECONDS` (5–300s). Use
+`direct` for `mcp__<server>__<tool>` declarations or `codemode` for a fixed
+declaration that discovers tools during script execution. The Agent snapshots direct declarations and
+codemode signatures during initial discovery. Later connections can supply
+callable tools without changing the prompt prefix. Restart the Agent to refresh them. Known tools use
+the current session's connection when available.
 
 Sandbox Bash runs in `/workspace` through a private HTTP or HTTPS endpoint.
 With no Sandbox URL the `bash` tool is absent. For web search, setting
-`HOMEVIEW_WEB_SEARCH_PROVIDER=anysearch` selects the provider's default
-endpoint, and `HOMEVIEW_WEB_SEARCH_URL` can override it. For a generic JSON
-service, set the URL alone or use `HOMEVIEW_WEB_SEARCH_PROVIDER=json`. The
-generic endpoint accepts a POST body with `query` and `limit`, and returns a
-`results` array with `title`, `url` and `snippet` fields. Search output is
-bounded and marked untrusted. [AnySearch Search API](https://www.anysearch.com/docs/api-endpoints/v1-search)
+`HOMEVIEW_WEB_SEARCH_PROVIDER=deepseek` selects DeepSeek's Search API
+(`https://api.deepseek.com/v1/tools/search`, falling back to
+`HOMEVIEW_PI_DEEPSEEK_API_KEY` / `homeview-pi-deepseek-api-key` if
+`HOMEVIEW_WEB_SEARCH_API_KEY` is unset), `HOMEVIEW_WEB_SEARCH_PROVIDER=anysearch`
+selects AnySearch's default endpoint, and `HOMEVIEW_WEB_SEARCH_URL` can
+override either. For a generic JSON service, set the URL alone or use
+`HOMEVIEW_WEB_SEARCH_PROVIDER=json`. The generic endpoint accepts a POST body
+with `query` and `limit`, and returns a `results` array with `title`, `url` and
+`snippet` fields. Search output is bounded and marked untrusted.
+[AnySearch Search API](https://www.anysearch.com/docs/api-endpoints/v1-search)
 
 Each principal has one active Pi run. Other requests for that principal queue
 by priority and arrival order and receive their own outputs. Waiting foreground
 turns take precedence over scheduled and webhook turns. The service runs up to four
 principals concurrently and admits up to eight queued requests per principal
-and 32 waiting principals. The deadline includes queue time and is 23 seconds
-for JSON turns and 90 seconds for SSE turns. Disconnecting removes a queued
-request. A full mailbox returns HTTP 429 for JSON and a `capacity` error event
-for SSE.
+and 32 waiting principals. JSON turns (`HOMEVIEW_JSON_TURN_TIMEOUT_MS`, 120
+seconds by default, valid range 10,000–300,000 ms) and SSE turns
+(`HOMEVIEW_SSE_TURN_TIMEOUT_MS`, 90 seconds by default, 180 seconds in the
+Debian Colab Compose configuration, valid range 10,000–300,000 ms) both use an
+inactivity watchdog that starts when the request is accepted, including queue
+time (`POST /v1/compact` retains the `HOMEVIEW_JSON_TURN_TIMEOUT_MS` deadline).
+Turn output, status changes, and internal Pi model and tool activity reset it.
+An idle interval that reaches the threshold ends the turn with a `timeout`
+error (HTTP 504 for JSON or a `timeout` error event for SSE). SSE keepalive
+comments leave the watchdog running.
+Disconnecting removes a queued request. A full mailbox returns HTTP 429 for
+JSON and a `capacity` error event for SSE.
+
+Spawned subagents and trigger subagents use their own inactivity watchdog.
+Set `HOMEVIEW_SUBAGENT_TIMEOUT_MS` to change the threshold (180 seconds by
+default, valid range 10,000–600,000 ms). Pi model and tool activity reset it,
+so an active run can span multiple intervals. Individual tools retain their
+own timeouts.
+
+Foreground Pi turns, spawned subagents, and trigger subagents allow up to
+three retries for transient model errors, with delays of 5s / 10s / 30s. Pi
+resumes at the failed model response and can use a configured fallback model.
+Retry waits extend the inactivity watchdog by the planned delay. Cancellation
+or shutdown ends the wait immediately. Capacity, invalid model selections, and
+HTTP 400 provider responses are terminal.
 
 With `interrupt: true`, an active Pi run can accept one steering request.
 When Pi delivers the steering message, later tool calls use that request's
@@ -114,8 +237,7 @@ steer, and additional interrupts during the same run, use the queue.
 `POST /v1/turn` accepts Bearer authentication and JSON with `version: 1`,
 `sessionId`, `text`, `request` (`chat`, `temporary` or `preview`), and optional
 bounded `state`. The response includes `version: 1`, `text`, optional `speech`,
-and optional `scene: { xml, ttlSeconds? }`. The Surface treats scene output
-as untrusted and rejects unregistered bindings, commands, and malformed XML.
+and optional `a2ui` messages. A2UI v1.0 is the Agent’s dynamic UI protocol.
 `GET /healthz` indicates process readiness on the loopback address.
 
 Clients can provide `originSurfaceId`, `inputMode`, `replyModes`, `principalId`,
@@ -130,11 +252,46 @@ Send `Accept: text/event-stream` to stream a turn. After request validation,
 the Agent opens the stream with HTTP 200. Each event has a named `event` field
 and a JSON `data` field. `meta` carries the turn ID, principal, session and
 resolved reply modes. `status` reports queueing, thinking and tool activity.
-`text_delta`, `scene` and `speech_override` deliver model and tool output as
+`tool_preamble` carries a short progress message before selected foreground
+tools run. Clients can display this separately from the answer. The text uses
+predefined descriptions and excludes tool arguments. Tool execution is subject
+to the turn watchdog and cancellation. Foreground and background turns have
+no limit based on the number of tool calls.
+`text_delta`, `a2ui` and `speech_override` deliver model and tool output as
 it arrives. The stream ends with `done`, which includes the final turn output,
 `turnId` and model token usage when available, or an `error` with a category
 and message. A keepalive comment is sent every 15 seconds while the stream is
-open. HomeView validates streamed scenes before displaying or saving them.
+open.
+
+The console discovers A2UI v1.0 and its basic catalog ID from
+`GET /v1/console/bootstrap`. For interactive requests, supply the
+client’s `originSurfaceId` such as `web-console` or `desk-main`. An
+`a2uiAction` also enables visual responses. Triggers and subagents cannot
+render surfaces. Each successful `render_a2ui` call emits an
+`a2ui` event with `{ messages }`. The JSON turn response and SSE `done` include
+the accepted messages in `a2ui`, in delivery order. Console episode history
+replays these messages from the assistant's saved tool results.
+Live validation state is held in memory for up to 16 principals and 16 surfaces
+per principal. Each surface can accumulate up to 256 KiB of state. Data-model
+update paths can contain up to 38 segments.
+
+Send a renderer action as `a2uiAction: { version: "1.0", action: { name,
+surfaceId, sourceComponentId, timestamp, context?, userMessage? } }` on
+`POST /v1/turn`. The turn uses `userMessage` or the action name when `text` is
+empty or omitted. Cookie-authenticated turn requests require an allowed Origin.
+
+The Console uses the framework-agnostic [A2UI kit](packages/a2ui-kit).
+Call `registerA2uiSurfaceElement()` once and import the kit’s `styles.css`.
+Assign an `A2uiSurfaceModel` to the Light DOM element’s `surface` property.
+Use `data-theme="console"` for inline conversation views or
+`data-theme="homeview"` to inherit the kiosk’s theme tokens. A client can
+call `A2uiStore.sync` with chronological assistant messages or
+`applyOverlay` with the cumulative message log for a temporary visual.
+Pass the store’s action callback back to the turn endpoint and call
+`dispose()` when the store is no longer used. In Vue, keep the store and its
+models outside deep reactivity using `shallowRef` or `markRaw`. Both the Web
+Console and [HomeView (`codex/homeview-p1`)](https://github.com/wbw1537/homeview/tree/codex/homeview-p1)
+consume this shared kit.
 
 With speech enabled and a Voice Gateway configured, the Agent synthesizes
 cleaned text in sentences with two requests in flight. Each `audio_chunk`
@@ -155,7 +312,7 @@ The tests run the real Pi SDK against local model, Streamable HTTP MCP,
 sandbox and search fixtures. Proxy tests use deterministic DNS and local HTTP
 and TLS fixtures.
 
-## Phase 4 automation
+## Automation and notifications
 
 - **L1 trigger ingress.** Set `HOMEVIEW_TRIGGER_TOKEN` or mount
   `homeview-trigger-token` in the Agent credential directory. With that
@@ -166,9 +323,11 @@ and TLS fixtures.
   `dedupeKey`, `priority`, `summary`, `timestamp` and a JSON object
   `payload` of up to 8192 serialized bytes. Actor IDs use their final
   colon-separated segment. The fallback is `HOMEVIEW_DEFAULT_PRINCIPAL` or
-  `owner`. Use credential-free event payloads. The response reports the
+  `wbw1537`. Use credential-free event payloads. The response reports the
   admission decision and audit ID. `accepted: true` means `queued_auto`.
-  The background turn can finish after the response.
+  The background turn can finish after the response. Retry logs include the
+  run type, retry number, and delay. A final trigger failure logs the audit ID
+  and error category.
 - **Agent-managed automation.** Ask the Personal Agent to create or edit
   schedules, pause them, inspect trigger history, or tune rules and attention
   settings. Schedules start empty. The initial Codex and HA rules are ordinary
@@ -178,39 +337,68 @@ and TLS fixtures.
   occurrence. A matching rule for `schedule.fired` can change admission.
   Schedules, rules, policy and recent history live in `automation.sqlite3`
   in the memory directory, or in SQLite memory for ephemeral operation.
-- **L2 notification delivery.** `notify_user` sends text, optional speech
-  and an optional Scene. An explicit empty `speakText` requests silence.
+- **L2 notification delivery.** `notify_user` defaults to `astrbot` for trusted
+  QQ/chat delivery. Add or select `surface` for the HomeView screen and optional
+  speech. An explicit empty `speakText` requests silence. A `dedupeKey` reuses
+  the prior receipt for the same principal and key without spending the hourly
+  budget. `dedupeWindowSeconds` defaults to six hours and accepts `0` to disable
+  the lookup.
   Quiet hours preserve visual delivery and suppress non-critical speech.
   The rolling hourly budget counts low and normal notifications, including
   silent deliveries. Equal quiet-hour endpoints disable the quiet window.
   Resetting the policy deletes overrides and restores the default guardrails.
 - **L3 event stream.** Use the Agent bearer on `GET /v1/events/stream`.
   Select a principal with `?principal=<id>` or use the default principal.
+  Filter delivery with `?channel=surface` or `?channels=surface,astrbot`.
   Connections without a cursor receive live events. Reconnect with
   `Last-Event-ID` (or `?after=<seq>`) to replay newer events from the last
   200 notifications. Each `proactive` event carries its sequence, text,
-  channels and any available audio or Scene. Replay honors current quiet
-  hours. HomeView validates Scene XML before displaying or saving it.
+  channels and an `audioRef` when audio is available. Fetch that URL with the
+  same authentication to receive `{ "mime": "...", "data": "<base64>" }`.
+  Replay and audio fetches both honor current quiet hours.
 
 ## Memory and telemetry
 
-Pi stores conversation history as `<principal>.jsonl`. On first startup
-with existing v1 files, it archives hashed transcripts under
-`.legacy-sessions`. A principal whose ID matches the original session key
-adopts its transcript on first use. Mapping several legacy session IDs to
-one default principal shares future history and keeps each unmatched old
-transcript in the archive.
+`HOMEVIEW_LIFECYCLE=episode` is the default. Pi writes each foreground
+episode to `episodes/<principal>/<episodeId>.jsonl` under
+`HOMEVIEW_PI_SESSION_DIR`. The first episode-mode startup moves existing
+flat timeline files into `.legacy-sessions/`. A separate migration marker
+keeps later starts from archiving rollback timelines again.
+
+`HOMEVIEW_LIFECYCLE=timeline` uses the single `<principal>.jsonl` timeline.
+On first use it copies an available archived timeline to that path. Both
+modes share the principal's state documents and searchable history.
+
+`HOMEVIEW_EPISODE_IDLE_MS` sets how long an episode stays open after a
+foreground turn settles. The default is `1500000` (25 minutes). A light
+episode closes with a short recent conversation tail and no model call.
+Substantive episodes use one reflection request through the principal
+mailbox. Interactive requests abort pending reflection and reuse the open
+episode. On restart, a recent episode resumes from JSONL. A stale episode
+supplies the new episode's recent tail while its reflection runs in the
+background. State revision checks protect newer work from stale updates.
 
 `HOMEVIEW_MEMORY_DIR` selects an absolute, service-owned directory with mode
-0700. By default, durable memory lives in the `memory` subdirectory of
-`HOMEVIEW_PI_SESSION_DIR`. With neither directory set, memory and profiles
-last for the life of the process. Each principal has a SQLite database and
-an optional Markdown profile of up to 2048 UTF-8 bytes. The database indexes
-durable records and new plain-text transcripts, including turns that Pi later
-compacts. Memory search accepts up to eight distinct whitespace-separated
-keywords. It returns full matches first, then partial matches ranked by
-matched terms and recency. Compaction attempts to save new durable memories
-and records a personal timeline summary in the conversation.
+0700. It defaults to the `memory` subdirectory of `HOMEVIEW_PI_SESSION_DIR`.
+Each principal has a SQLite database and a private subdirectory with
+`MEMORY.md` (6,144 UTF-8 bytes) and `WORKING.md` (4,096 UTF-8 bytes). With
+neither directory set, state lasts for the life of the process. The
+foreground `update_state` tool edits individual memory bullets or replaces
+working state. SQLite keeps the last 20 revisions of each document.
+
+`history_search` looks up episode summaries and original transcript text,
+including turns Pi later compacts. Expanding an episode returns chronological
+messages. Use `next_after` as `after` to continue. Compaction saves a timeline
+summary and can refresh working state. New episodes receive one hidden
+bootstrap with core memory, working state, unseen inbox items and recent
+dialogue in that order. Inbox items that arrive during an episode wait for
+the next bootstrap. On upgrade, a working-state notice
+points to archived legacy records that still need review.
+
+Tool results above 16 KiB of UTF-8 text retain a 6 KiB head and 4 KiB tail,
+with the original output written to a private spill file. `HOMEVIEW_SPILL_DIR`
+overrides the path. The default is `spill` under `HOMEVIEW_PI_SESSION_DIR`,
+or `/var/lib/homeview-agent/spill` when no session directory is set.
 
 Set `HOMEVIEW_LANGFUSE_URL` to the Langfuse OTLP HTTP traces endpoint and
 provide `HOMEVIEW_LANGFUSE_AUTH` or the mounted
@@ -229,12 +417,12 @@ The credential directory is read-only in the container. Mount only the
 service's own credential files and grant the process read access to them.
 
 With `CREDENTIALS_DIRECTORY`, the process reads `homeview-agent-token`,
-`homeview-pi-api-key` and the mounted Phase 2 credentials above.
-Environment-based credentials still work for local testing. The base Compose
-template leaves Phase 2 tools disabled by default. The
-[private Nginx route](deploy/debian-private-nginx.conf) serves the NodeDeck
-text pilot. Deployments, credential provisioning and runtime routes
-follow Homelab change control.
+`homeview-pi-api-key` and the mounted tool credentials above.
+Environment-based credentials work for local testing. The base template is
+combined with the deployment overlays and the site release selector. The
+[private Nginx pilot template](deploy/debian-private-nginx.conf) documents the
+early text-only cutover. The [homelab ingress source](https://github.com/wbw1537/My_Server/blob/main/services/homeview-agent/nginx/homeview-agent-private.conf)
+provides the current Console, SSE, audio and trigger routes.
 
 Apply the Phase 2 overlay with the base template to add the sandbox and
 egress proxy. Set `HOMEVIEW_SANDBOX_IMAGE` and `HOMEVIEW_EGRESS_PROXY_IMAGE`
@@ -244,62 +432,62 @@ directory. Match it to the agent's `homeview-sandbox-token`. The sandbox
 uses the internal network and the egress proxy for public HTTP and HTTPS.
 [Phase 2 overlay](deploy/debian-phase2.compose.yml)
 
-When Codex orchestration is deployed, add the Codex overlay to join its
-existing internal network and set the MCP URL. `HOMEVIEW_CODEX_NETWORK`
-defaults to `homeview-codex-backend`. [Codex overlay](deploy/debian-codex.compose.yml)
+When [Worker Orchestrator MCP](https://github.com/wbw1537/worker-orchestrator-mcp)
+is deployed, add the Codex/worker overlay to join its internal network and set
+the MCP URL. `HOMEVIEW_CODEX_NETWORK` defaults to `homeview-codex-backend`.
+[Worker overlay template](deploy/debian-codex.compose.yml)
 
-The Fedora pilot passed three Agent tests, including a Pi transcript reopen
-and independent sessions against local model fixtures. The runtime image
-booted its Pi entrypoint under UID 10001 with a read-only root filesystem.
-The health check returned 200 and a turn without the service token returned
-401. A mocked request verified the native DeepSeek model ID, non-thinking
-mode and a 3,000-token output cap.
+The production homelab deployment stacks the base template with site-managed
+overlays (`voice`, `phase2`, `codex`, `colab`, `models`, `knowledge`, `email`,
+and `browser-cdp` for isolated Chrome CDP access from `agent-sandbox`) tracked
+in [My_Server `services/homeview-agent/deploy/`](https://github.com/wbw1537/My_Server/tree/main/services/homeview-agent/deploy).
+For the installed topology, active Compose overlay order, release identities
+and rollback instructions, use the [homelab operations index](https://github.com/wbw1537/My_Server/blob/main/OPERATIONS.md#debian-personal-agent). Individual rollout and acceptance records are linked there.
 
-On 2026-11-22, three synthetic turns sent through the Pi SDK to the public
-DeepSeek Flash endpoint passed. A Chinese chat turn and `speak` tool took
-1.77 s, a same-session follow-up took 0.45 s, and a generated temporary Live
-XML card took 1.34 s including response retrieval and validation. All five
-model HTTP requests returned 200. The checks used invented text and no
-live tool data.
+## Local release build and plan
 
-CR-20261122-006 deployed the real Pi pilot on `agent-host` at
-`127.0.0.1:4180`, on source `d93ca67f4a345fc2ab18de1d7a08e4e2230f0bc7`
-and OCI image `sha256:c5d18cb328894f627c31276587a74af7e025b269e9abc7a718738bd802df8c14`.
-The service passed readiness, 401 without a bearer, real DeepSeek chat
-and `speak` in 1.882 s, then recalled its synthetic session after a
-container restart in 0.808 s. An independent session passed in 0.597 s.
-Both private JSONL files had mode 0600. The Compose project and state live
-under `/opt/personal-agent` and `/var/lib/personal-agent`.
-CR-20261122-008 and A1 connected NodeDeck to this image using dedicated TLS
-trust and the service bearer. The deployed Surface sends text turns with
-empty provider snapshots. Chromium verified a Chinese reply and a targeted
-Live XML card resolved on the initiating Surface.
+Use Python 3.11 or newer. `check` and `package` also need Git, tar, Node
+22.19 or newer, and npm. Packaging needs a Docker Buildx builder capable of
+exporting a single Linux amd64 image. The npm lockfiles control dependency
+installation. npm and the builder need their dependencies available from the
+cache or network.
 
-CR-20261122-009 enabled the dedicated Windmill MCP credential for
-`probe_http_target(target="navidrome")`. A live Pi turn used the tool and
-received HTTP 200 in 6 ms. NodeDeck continues resolving its own bindings.
+```sh
+python3 scripts/release.py check --revision HEAD
+python3 scripts/release.py package --revision HEAD --output /tmp/personal-agent-bundle
+```
 
-CR-20261122-010 activated both loopback audio endpoints on source
-`c00faa83c207aeff35f216e2794a5599f9b8ee02`. The
-[Debian voice overlay](deploy/debian-voice.compose.yml) joins the independent
-Voice Gateway's internal network while retaining the default network for
-the model and MCP. Production smoke checks returned a Mandarin transcript
-and 24 kHz WAV, and real text still worked with the Gateway stopped.
-The existing NodeDeck ingress serves text turns.
+`package` runs the same checks, tests and builds from an isolated export of
+the selected Git commit. It writes `image.tar` and `release.json` to a new
+directory after the build succeeds. The manifest records the source revision,
+platform, image tag, archive SHA-256 and image config digest. The build
+exports a loadable Docker archive directly. Published bundles are identified
+by the recorded digest as well as the commit-derived tag.
+
+`plan` only needs Python and the Docker Compose CLI. Pass the bundle, a site
+profile, the staged Compose directory and the reviewed current image tag.
+The command verifies the archive, compares the staged image selector with the
+reviewed baseline, and checks that Compose renders the proposed selector.
+It does not read live container state. See the
+[My_Server planning example](https://github.com/wbw1537/My_Server/blob/main/services/homeview-agent/deploy/README.md)
+for a complete local invocation. Run planner tests with
+`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_release.py`.
 
 ## Package the device demo
 
 `npm run build:fixture` creates `dist/fixture-agent.mjs`, a standalone
 artifact for the deterministic demo. The build checks that model and MCP
-libraries are absent. The NodeDeck [systemd unit](deploy/homeview-agent.service)
+libraries are absent. Send a temporary or preview turn with an
+`originSurfaceId` to receive the fixture A2UI air overview. The NodeDeck [systemd unit](deploy/homeview-agent.service)
 runs the fixture release from `/opt/homeview-agent/current` using the Node
 binary in the active HomeView release. It reads its local bearer token from a
 systemd credential. HomeView pulls the fixture unit in as an optional dependency.
 
-## Local model smoke test
+## Historical local model smoke test
 
 On Fedora, a disposable CPU-only llama.cpp server running Qwen3-1.7B Q4_K_M
-was tested through the real Pi SDK and the HomeView browser. With a directed
+was tested through the real Pi SDK and the HomeView browser before the A2UI
+migration. With a directed
 request, Pi emitted a strict Live XML scene and the browser rendered the
 bound fixture CO₂ reading in 11.9 s. A less specific request failed to
 produce a validated scene within the turn deadline. The model container used

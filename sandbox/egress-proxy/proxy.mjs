@@ -83,14 +83,15 @@ function dnsDeadline(promise, timeoutMs) {
 }
 
 export function createEgressProxy({
-  lookup = resolveDns, allowedPorts = [80, 443], connect = createConnection, timeoutMs = 15_000, allowFakeIp = false,
+  lookup = resolveDns, allowedPorts = [80, 443], connect = createConnection, timeoutMs = 60_000, allowFakeIp = false,
 } = {}) {
+  const dnsTimeoutMs = Math.min(timeoutMs, 15_000);
   const ports = new Set(allowedPorts);
   async function resolveTarget(target) {
     if (!ports.has(target.port) || isBlockedHostname(target.hostname)) throw new ProxyError(403);
     const literalFamily = isIP(target.hostname);
     const addresses = literalFamily ? [{ address: target.hostname, family: literalFamily }]
-      : await dnsDeadline(lookup(target.hostname, { all: true }), timeoutMs);
+      : await dnsDeadline(lookup(target.hostname, { all: true }), dnsTimeoutMs);
     if (!addresses.length) throw new ProxyError(502);
     // Only DNS-resolved public hostnames may use router fake-IP (198.18.0.0/15); numeric literals remain blocked.
     const ipPolicy = { allowFakeIp: allowFakeIp && !literalFamily };
@@ -150,7 +151,7 @@ export function createEgressProxy({
       fail(res, error instanceof ProxyError ? error.status : 502);
     }
   });
-  server.setTimeout(timeoutMs, socket => socket.destroy());
+  server.setTimeout(timeoutMs + Math.min(timeoutMs, 5_000), socket => socket.destroy());
   server.maxConnections = 128;
 
   server.on('connect', async (req, downstream, head) => {
@@ -193,7 +194,13 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   const port = Number(process.env.EGRESS_PROXY_PORT || 3128);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('Invalid EGRESS_PROXY_PORT');
   const allowFakeIp = ['1', 'true', 'yes'].includes((process.env.EGRESS_PROXY_ALLOW_FAKE_IP || '').toLowerCase());
-  const server = createEgressProxy({ allowFakeIp });
+  const rawTimeout = process.env.EGRESS_PROXY_TIMEOUT_MS;
+  const timeoutMs = rawTimeout === undefined || rawTimeout === '' ? 60_000 : Number(rawTimeout);
+  if (rawTimeout !== undefined && rawTimeout !== ''
+    && (!/^\d+$/.test(rawTimeout) || !Number.isInteger(timeoutMs) || timeoutMs < 5_000 || timeoutMs > 300_000)) {
+    throw new Error('Invalid EGRESS_PROXY_TIMEOUT_MS, expected integer milliseconds from 5000 to 300000');
+  }
+  const server = createEgressProxy({ allowFakeIp, timeoutMs });
   const sockets = new Set();
   server.on('connection', socket => {
     sockets.add(socket);

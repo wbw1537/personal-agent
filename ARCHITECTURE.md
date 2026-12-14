@@ -1,142 +1,106 @@
-# Personal Agent architecture
+# Personal Agent system architecture
 
-This page records the public release design. Use the [current system
-architecture](https://github.com/wbw1537/personal-agent/blob/codex/homeview-agent/ARCHITECTURE.md) for cross-repository development and protocol ownership.
+Personal Agent owns the conversation and tool loop. HomeView on NodeDeck, the
+bundled Web Console, and the AstrBot bridge are clients of this service. The
+Voice Gateway handles speech independently. This guide is the starting point
+for changes that span repositories. Find install targets, site configuration,
+and accepted release identities in the [private homelab operations index](https://github.com/wbw1537/My_Server/blob/main/OPERATIONS.md#debian-personal-agent).
 
-The Personal Agent is the long-running user interaction service on
-`agent-host`. HomeView is its first client. Later channel adapters
-can take over the conversations currently served by AstrBot. The Voice
-Gateway runs independently on the same host.
+## Repositories and dependencies
 
-```mermaid
-flowchart LR
-    Client[HomeView or future channel] --> Agent[Personal Agent on Debian]
-    Agent --> MCP[HA Assist and Windmill MCP]
-    Agent --> Executor[Codex orchestration MCP]
-    Executor -->|L1 trigger webhook| Agent
-    Agent --> Search[Configured web search API]
-    Agent --> Sandbox[Sandbox exec daemon]
-    Sandbox --> Proxy[Public HTTP and HTTPS egress proxy]
-    Agent -->|text, speech intent, Scene| Client
-    Agent -->|L3 proactive event stream| Client
-    Agent -->|STT and TTS HTTP routes| Voice[Voice Gateway on Debian]
-    Voice --> Providers[Configured speech engines]
-```
+| Repository | Active branch | Owns | Connects to |
+| --- | --- | --- | --- |
+| [wbw1537/personal-agent](https://github.com/wbw1537/personal-agent) | [`main`](https://github.com/wbw1537/personal-agent/tree/main) | Pi SDK loop, multi-model routing, principal mailbox, episodes/memory, automation, Web Console SPA, `@homeview/a2ui-kit`, `agent-sandbox` and `egress-proxy` | Its client channels, Voice Gateway, model/search providers, MCP servers and sandbox/browser |
+| [wbw1537/homeview](https://github.com/wbw1537/homeview) | [`codex/homeview-p1`](https://github.com/wbw1537/homeview/tree/codex/homeview-p1) | Vue kiosk, local Surface Runtime, pinned Live XML scenes, A2UI v1.0 overlays, device state and audio playback | Personal Agent for turns, speech and proactive events (`audioRef`); optional local bindings for Home Assistant and Navidrome |
+| [wbw1537/voice-gateway](https://github.com/wbw1537/voice-gateway) | [`main`](https://github.com/wbw1537/voice-gateway) | Stateless speech transcription and synthesis, cloud/local provider selection (OpenRouter Qwen + SenseVoice/Kokoro fallback) and bounded queues | Personal Agent's audio proxy and configured cloud or local speech engines |
+| [wbw1537/knowledge-service](https://github.com/wbw1537/knowledge-service) | [`main`](https://github.com/wbw1537/knowledge-service) | Durable multi-domain SQLite+FTS5 graph, schema/secret validation and append-only `mutations.jsonl` rollback history | Personal Agent via MCP (sole runtime writer) |
+| [wbw1537/worker-orchestrator-mcp](https://github.com/wbw1537/worker-orchestrator-mcp) | [`main`](https://github.com/wbw1537/worker-orchestrator-mcp) | Durable multi-backend job execution (`codex`, `agy`, `pi`), SQLite task store and completion/approval webhooks | Personal Agent via MCP and `/internal/v1/triggers`, plus remote Codex/AGY/Pi worker endpoints |
+| [wbw1537/astrbot_plugin_personal_agent_bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | [`main`](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | Persona-scoped channel routing, SSE streaming turn forwarding, voice transcription and `?channel=astrbot` L3 proactive delivery | Personal Agent via authenticated HTTPS and SSE |
+| [wbw1537/My_Server](https://github.com/wbw1537/My_Server) *(private)* | [`main`](https://github.com/wbw1537/My_Server) | Homelab deployment overlays, Nginx TLS ingress, [`homeview-wake`](https://github.com/wbw1537/My_Server/tree/main/services/nodedeck/wake), [`agent-browser`](https://github.com/wbw1537/My_Server/tree/main/services/agent-browser), [`colab-mcp-proxy`](https://github.com/wbw1537/My_Server/tree/main/services/colab-mcp-proxy), [`email-mcp`](https://github.com/wbw1537/My_Server/tree/main/services/email-mcp), [`agy-acp-bridge`](https://github.com/wbw1537/My_Server/tree/main/services/agy-acp-bridge), [`pi-worker`](https://github.com/wbw1537/My_Server/tree/main/services/pi-worker), Windmill/HA triggers, `homelab-cc-agent` and change history | NodeDeck, `debian-notification` and `fedora-dev` installations |
 
-## Service boundaries
+Branch from `main` for Agent changes and merge back after validation.
+Use the operations index
+to resolve the exact source revision for a deployed service. Public default
+branches and homelab release revisions can differ. In a local checkout, the
+Agent, Voice Gateway and Worker Orchestrator may appear as `homeview-agent`,
+`homeview-voice-gateway` and `codex-orchestrator-mcp`.
 
-- **Personal Agent** owns conversation routing, the Pi loop, model settings
-  and tool policy. It accepts text or a transcript and returns text, short
-  speech intent and an optional Scene from one turn. Plain chat works
-  without HomeView or a Voice Gateway.
-- **Surface Runtime** owns live signals, the presentation destination,
-  validated XML, the scene registry and device commands. A shared Agent
-  session does not change which Surface receives its own response.
-- **Voice Gateway** owns provider selection, voice mapping and upstream
-  credentials. Clients send audio or short speech text to the two
-  OpenAI-compatible routes on the Agent HTTP service. The routes forward
-  to the private gateway without entering the Pi loop. Playback and stop
-  belong to the client.
-- **Codex orchestration** owns long-running delegated tasks. The agent
-  submits an authorized objective, scope and verification criteria, then
-  can use the returned job ID to check progress.
+## Contracts and change routing
 
-## Pi SDK and application responsibilities
-
-Reviewed against the installed Pi SDK packages at version 1.6.0.
-[Pi SDK](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sdk.md) ·
-[Pi MCP](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md)
-
-| Capability | Pi SDK provides | Personal Agent service owns |
+| Change | Contract owner | Check with |
 | --- | --- | --- |
-| Model and tools | Model catalog, provider auth, streaming transport, typed tools, model/tool loop | Model selection and budget, tool allowlists, argument constraints, approval and audit |
-| Conversation | `AgentSession`, persistent JSONL `SessionManager`, compaction, branching and reconstruction | Channel principal mapping, stable conversation IDs, retention and backup |
-| Concurrency | Steer, follow-up, abort, idle and settled events within an SDK session | Admission control, request identity, deadlines, retries for side effects and reconnect behavior |
-| MCP | Native discovery, transport and cancellation | In-memory endpoint and bearer config, explicit namespace allowlist, treatment of returned data |
-| Output | Text deltas, tool and lifecycle events, custom tools | Public response contract, channel targeting, speech intent and artifact validation hand-off |
-| Skills and execution | Optional extensions, codemode and pluggable Bash operations | Project extensions and local Pi tools disabled. Bash operations execute remotely when configured |
+| Text, response streaming, model selection or channel routing | [Agent turn schema](src/contract.ts) and [HTTP handlers](src/http.ts) | HomeView's Agent client, AstrBot bridge, or the Web Console client in [web/src](web/src), depending on the changed fields |
+| Kiosk scenes and local state | [HomeView Surface protocol](https://github.com/wbw1537/homeview/blob/main/docs/PROTOCOL.md) | HomeView's parser, runtime and Vue client. The kiosk consumes Live XML and resolves its live bindings locally |
+| Dynamic UI generated by the Agent | [A2UI validation](src/a2ui.ts), [turn schema](src/contract.ts), and [shared A2UI kit](packages/a2ui-kit) | Check tool output, SSE updates, history replay or overlay state, and the `a2uiAction` roundtrip |
+| Capture, speech or hands-free interaction | [Agent audio proxy](src/http.ts), [Voice Gateway request contract](https://github.com/wbw1537/voice-gateway#readme), and HomeView's loopback `/internal/voice/*` endpoints | For NodeDeck, check the [wake client](https://github.com/wbw1537/My_Server/blob/main/services/nodedeck/wake/daemon.py) and the HomeView runtime together. Clients own playback and interruption |
+| Webhooks, proactive delivery or MCP | [Agent HTTP handlers](src/http.ts), [automation store](src/automation.ts), and [MCP configuration](src/mcp.ts) | Check the affected event producer, the admission and delivery path, and any client subscribing to `/v1/events/stream` |
 
-The service explicitly loads MCP and optional codemode in SDK sessions. The
-system prompt is fixed. Direct tool declarations are frozen across all
-principals after the first discovery window. Tool execution uses the current
-session's connection. Codemode uses a static declaration and discovers its callable
-inventory when a script runs. A tool-call guard covers model and nested
-calls, and active turn cancellation propagates to remote operations.
+The Web Console is a React build in this repository. It shares the Agent's
+`/v1/turn` service with HomeView and AstrBot. The Console consumes A2UI v1.0
+surfaces inline, including interactive actions and replay from episode history.
+A2UI v1.0 is the Agent’s only dynamic UI protocol. The shared kit (`@homeview/a2ui-kit`)
+provides transcript (`console` theme) and temporary overlay (`homeview` theme)
+rendering; both the Web Console and HomeView (`codex/homeview-p1`) consume it.
+HomeView continues to own local pinned scenes and state.
+Surface IDs identify delivery targets. Agent principals identify conversation
+and memory ownership.
 
-## Acceptance increments
+When deployed with the sandbox and browser overlays, `agent-sandbox` executes
+`bash` commands behind the SSRF-filtering `egress-proxy` and can attach via
+Playwright CLI to the isolated Chrome CDP relay (`agent-browser`). Built-in
+`web_search` uses DeepSeek Search (or configured AnySearch/JSON providers).
+Foreground turns, `spawn_subagent` (async or synchronous parallel `wait: true`),
+and trigger subagents use activity watchdogs with 5s/10s/30s transient
+model-error retries and no tool-call count ceiling.
 
-1. **Local Agent.** Keep the versioned `POST /v1/turn` contract and existing
-   Surface variants. Accept `chat` with Surface state and Scene delivery
-   disabled at tool execution time.
-   Use Pi file-backed sessions when explicitly configured. The same
-   conversation key restores the prior turn in a fresh runner. A different
-   key has independent history. The local NodeDeck fixture remains usable.
-2. **Debian pilot.** Use the production Pi entrypoint in a separate
-   container with host loopback binding, private state and file-mounted
-   credentials. Verify DeepSeek Flash chat and tool calls, restart and
-   follow-up, then exercise a narrowly scoped Windmill MCP read. Start with
-   one trusted application. Multi-user access needs validated channel
-   principals and application-owned conversation routing.
-3. **HomeView integration.** Enable a private authenticated HTTPS route
-   from the Surface Runtime. Use a configured conversation key for the
-   single-user kiosk. Verify one live read, a valid transient Scene and
-   a follow-up. Service interruption should leave the clock and the
-   deterministic Surface data usable.
-4. **Real interaction and migration.** Add channel adapters and translate
-   SDK events into versioned application progress, text, short speech
-   intent and Scene proposals. Route long jobs through explicitly
-   authorized executors. Establish retention, write confirmation, resume
-   and recovery, then evaluate AstrBot channel-by-channel in parallel.
+Audio clients use the Agent's authenticated `/v1/audio/transcriptions` and
+`/v1/audio/speech` routes. Those requests proxy to the Voice Gateway outside
+the Pi loop. NodeDeck's wake daemon does local capture, wake detection and
+streaming transcription for captions. The daemon can send a local transcript
+or submit audio for final transcription through HomeView. With a configured
+cloud finalizer, local fallbacks are handled by the speech path. Kiosk text
+and deterministic scenes can operate independently of the Voice Gateway.
 
-## Storage and trust
+## Agent state and trust
 
-The Agent's HTTP bearer token identifies a trusted application. An
-end-user-facing adapter must authenticate callers and assign their principal
-IDs server-side. The principal mailbox owns serialization and deadlines.
-The originating Surface still receives its own output. The model sees the
-same system prompt and tool declarations for each turn, while the user
-message carries the turn's source, time and delivery modes.
+The Pi SDK owns the model and tool loop, streaming, and persistent JSONL
+sessions. The Agent owns principal resolution, admission, tool exposure and
+the application protocol. Direct MCP declarations freeze after discovery.
+Hybrid exposure keeps Home Assistant direct and exposes configured Windmill,
+worker, Colab, Knowledge and Email tools through a fixed codemode declaration.
+The tool guard applies to direct and nested calls. Tool results and provider
+data enter as untrusted inputs.
 
-Use a single Agent process for one session volume. Pi persists JSONL and
-checkpoints model context with a personal timeline summary. Per-principal
-SQLite stores hold durable memories and a full-text index of turns recorded
-since Phase 1, and a bounded Markdown profile holds core information.
-Persisted conversation, memory and tool results are personal data. Langfuse
-receives timing, usage, tool names and schema argument keys when configured.
-Argument values are redacted. MCP server catalogs and scopes are operator
-configured. MCP, shell and search results are treated as untrusted data.
+`EpisodeManager` owns foreground episode files and idle deadlines. A new
+episode appends a hidden snapshot before the first user message. Foreground
+work can preempt reflection. SQLite commits episode closure, state revisions
+and the document journal together. The bounded `MEMORY.md` and `WORKING.md`
+hold the interactive working context. Episode summaries and transcripts form
+searchable history. The Knowledge Service owns the independent domain graph.
 
-Phase 4 stores schedules, trigger rules, the attention policy, trigger audit
-and the notification outbox in a mode-0600 SQLite database under the memory
-directory. Pi exposes a fixed automation tool set. It reads current automation
-only when tools run or when the Agent constructs a background trigger turn.
-The dedicated L1 bearer authenticates event producers. Deterministic rule
-admission keeps observed and rejected events out of the model loop. Schedule
-advancement and audit insertion commit together before dispatch. A restart
-does not re-run a claimed occurrence. A crash between that commit and mailbox
-submission can lose the turn.
+The automation store holds schedules, trigger admission rules, attention
+policy, audit and notification outbox. A dedicated credential authenticates L1
+trigger producers, rules decide whether to dispatch background work, and
+delivery policy gates notifications. L3 subscribers use a persisted cursor to
+recover notifications. A claimed schedule advances before background dispatch,
+so a crash in that interval can lose the run. Clients retain ownership of
+presentation and playback.
 
-The L2 tool enforces quiet hours and the rolling budget before committing a
-notification. Speech synthesis has its own deadline. L3 wakes live subscribers
-after the outbox commit and uses the persisted sequence for reconnects.
-HomeView retains ownership of Scene validation, presentation and playback.
+Service API clients use Bearer authentication. The Web Console uses its
+same-origin session and Origin checks. Its default token mode requires a
+service-token unlock. An opt-in trusted-LAN mode admits same-origin browser
+requests as the configured default principal. A channel adapter authenticates
+its caller and selects the principal server-side. Deploy a single Agent writer
+per session volume. Sessions, state documents and tool spill files are
+private application data. When enabled, telemetry receives usage, timing and
+redacted tool metadata.
 
-The initial model is DeepSeek Flash through the Pi catalog, in non-thinking
-mode for interactive latency. Provider credentials, Agent client auth, MCP
-tokens and the web search API key have separate scopes. The client sends
-transcript text to Pi. Web search credentials stay in the Agent process.
+## Local verification
 
-The sandbox daemon and proxy run as separate unprivileged containers with
-read-only roots and resource limits. Commands start in a verified workspace
-directory, receive a minimal environment, and run in a process group that
-the daemon kills on timeout or client disconnect. The sandbox workspace is
-shared by commands across Agent principals. The only credential mounted in
-the sandbox container is its own exec token. Commands share the daemon UID,
-which can read that mounted token. Agent, model, search and MCP credentials
-are outside the sandbox container.
-
-The proxy accepts absolute HTTP requests and HTTPS CONNECT on ports 80 and
-443. It checks every DNS answer against private and special-use ranges and
-dials the validated address directly. The Docker internal network restricts
-the sandbox's direct network reach to its peers. The Agent remains protected
-by its separate bearer on that network.
+Start with the [Agent quickstart](README.md#run), then run the checks for the
+contract being changed. `npm test` covers the Agent's HTTP and model/tool
+fixtures. For Console changes, run `npm run check:web`, `npm --prefix web test`,
+`npm --prefix packages/a2ui-kit test`, and `npm run build:web`. For HomeView changes, use its runtime and browser
+checks against the local Agent fixture. For speech changes, use the Voice
+Gateway's model-free tests and the Agent audio proxy tests before testing
+with real speech providers.

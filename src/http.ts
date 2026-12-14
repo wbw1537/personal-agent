@@ -1,36 +1,42 @@
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { principalPattern, triggerInput, turnInput, type Output, type Runner, type Turn, type TurnEventListener } from './contract.js';
+import { compactInput, defaultAgentPrincipal, principalPattern, triggerInput, turnInput,
+  type ConsoleBootstrap, type Output, type Runner, type Turn, type TurnEventListener } from './contract.js';
 import { credential } from './credentials.js';
 import { audioError, audioFromEnv, isAudioPath, type AudioProxy } from './audio.js';
 import { AutomationStore } from './automation.js';
+import { bearerMatches, consoleCookie, ConsoleSessionStore, hash, parseAllowedOrigins, parseConsoleAuthMode,
+  type ConsoleAuthMode } from './console-auth.js';
+import { consoleStatic } from './console-static.js';
 import { PrincipalMailbox } from './mailbox.js';
 import { privateMemoryDirectory } from './private-storage.js';
 import { OrderedSpeechPipeline } from './speech-pipeline.js';
+import { defaultSubagentStallTimeoutMs, stallWatchdog } from './stall-watchdog.js';
 import { normalizeTrigger, startTriggers } from './triggers.js';
-import { abortError, AgentTurnError, resolveReplyModes } from './turn.js';
+import { abortError, AgentTurnError, ModelSelectionError, resolveReplyModes } from './turn.js';
 
-const hash = (value: string) => createHash('sha256').update(value).digest();
 function json(res: ServerResponse, status: number, data: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(data));
 }
+const mutatingMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const maxBodyBytes = 131_072;
 async function body(req: IncomingMessage, allowChunked = false) {
   if (!allowChunked || req.headers['content-length'] !== undefined) {
     const length = Number(req.headers['content-length']);
-    if (!Number.isSafeInteger(length) || length <= 0 || length > 24_576) throw new Error('Invalid body size');
+    if (!Number.isSafeInteger(length) || length <= 0 || length > maxBodyBytes) throw new Error('Invalid body size');
   }
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of allowChunked ? req.iterator({ destroyOnReturn: false }) : req) {
     total += chunk.length;
-    if (total > 24_576) throw new Error('Invalid body size');
+    if (total > maxBodyBytes) throw new Error('Invalid body size');
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
 }
 
-async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: Turn, audio?: AudioProxy) {
+async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: Turn, timeoutMs: number, audio?: AudioProxy) {
   if (res.destroyed) return;
   const started = performance.now();
   const controller = new AbortController();
@@ -38,7 +44,7 @@ async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: 
   const speechStop = new AbortController();
   const disconnect = () => controller.abort();
   res.once('close', disconnect);
-  const deadline = setTimeout(() => controller.abort(new DOMException('Turn timed out', 'TimeoutError')), 90_000);
+  const watchdog = stallWatchdog(controller, timeoutMs);
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store',
     Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
@@ -74,6 +80,8 @@ async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: 
         if (type === 'superseded') completeSuperseded({ ...event.output, superseded: true });
         return;
       }
+      watchdog.progress(type === 'activity' ? event.waitMs : 0);
+      if (type === 'activity') return;
       if (type === 'meta') {
         if (turnId) return;
         turnId = event.turnId;
@@ -91,24 +99,26 @@ async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: 
     if (output.superseded) speechStop.abort();
     if (speech) await speech.finish(15_000, speechOverride ?? output.speech);
     if (signal.aborted) throw abortError(signal);
-    const { version, text, speech: spoken, scene, superseded: wasSuperseded, usage } = output;
-    send('done', { version, turnId: ensureMeta(), text, speech: spoken, scene, superseded: wasSuperseded, usage });
+    const { version, text, speech: spoken, a2ui, superseded: wasSuperseded, usage } = output;
+    send('done', { version, turnId: ensureMeta(), text, speech: spoken, ...(a2ui?.length && { a2ui }),
+      superseded: wasSuperseded, usage });
   } catch (error) {
     speechStop.abort();
     const category = error instanceof AgentTurnError ? error.category : signal.aborted ? abortError(signal).category : 'model_error';
     const status = category === 'capacity' ? 429 : category === 'timeout' ? 504 : category === 'aborted' ? 499 : 502;
     console.error(JSON.stringify({ event: 'turn_error', category, status, durationMs: Math.round(performance.now() - started),
       principalId: mailbox.principalId(turn), stream: true }));
-    send('error', { category, message: category === 'capacity' ? 'Agent busy' : 'Agent model unavailable' });
+    const limited = turn.subscriptionApproved && error instanceof AgentTurnError && error.detail === 'chatgpt_limit';
+    send('error', { category, message: limited ? 'chatgpt_limit' : category === 'capacity' ? 'Agent busy' : 'Agent model unavailable' });
   } finally {
     clearInterval(keepalive);
-    clearTimeout(deadline);
+    watchdog.stop();
     res.off('close', disconnect);
     if (!res.destroyed) res.end();
   }
 }
 
-function outboxStream(store: AutomationStore, defaultPrincipal: string) {
+function outboxStream(store: AutomationStore) {
   const clients = new Map<ServerResponse, { principal: string; send: () => void }>();
   const unsubscribe = store.onOutbox(event => {
     for (const client of clients.values()) {
@@ -121,13 +131,15 @@ function outboxStream(store: AutomationStore, defaultPrincipal: string) {
     }
   }, 20_000).unref();
 
-  function open(req: IncomingMessage, res: ServerResponse, query: string | undefined) {
-    const params = new URLSearchParams(query);
-    const principal = params.get('principal') ?? defaultPrincipal;
+  function open(req: IncomingMessage, res: ServerResponse, params: URLSearchParams, principal: string) {
     const after = req.headers['last-event-id'] ?? params.get('after') ?? undefined;
     if (!principalPattern.test(principal) || (after !== undefined &&
       (typeof after !== 'string' || !/^\d+$/.test(after) || !Number.isSafeInteger(Number(after))))) {
       return json(res, 400, { error: 'Invalid event stream cursor or principal' });
+    }
+    const channels = new Set([...params.getAll('channel'), ...params.getAll('channels').flatMap(value => value.split(','))]);
+    for (const channel of channels) {
+      if (!/^[a-z0-9_-]{1,32}$/.test(channel)) return json(res, 400, { error: 'Invalid event stream channel' });
     }
     if (clients.size >= 16) return json(res, 429, { error: 'Too many event stream subscribers' });
     let cursor = after === undefined ? store.latestOutboxSeq(principal) : Number(after);
@@ -137,7 +149,8 @@ function outboxStream(store: AutomationStore, defaultPrincipal: string) {
           const event = store.nextOutboxEvent(principal, cursor);
           if (!event) return;
           cursor = event.seq;
-          if (!res.write(`id: ${event.seq}\nevent: proactive\ndata: ${JSON.stringify(store.forDelivery(event))}\n\n`)) return;
+          if (channels.size && !event.channels.some(channel => channels.has(channel))) continue;
+          if (!res.write(`id: ${event.seq}\nevent: proactive\ndata: ${JSON.stringify(store.forStreamDelivery(event))}\n\n`)) return;
         }
       } catch {
         res.destroy();
@@ -172,7 +185,33 @@ function outboxStream(store: AutomationStore, defaultPrincipal: string) {
 
 type AutomationOptions = {
   triggerToken?: string; defaultPrincipal?: string; schedulerTickMs?: number; automation?: AutomationStore;
+  sseTurnTimeoutMs?: number; jsonTurnTimeoutMs?: number; subagentTimeoutMs?: number;
+  allowedOrigins?: string; consoleDir?: string; consoleAuthMode?: ConsoleAuthMode;
 };
+
+export function parseSseTurnTimeoutMs(value: string | number = 90_000) {
+  const timeoutMs = Number(value);
+  if ((typeof value === 'string' && !/^\d+$/.test(value)) || !Number.isInteger(timeoutMs) || timeoutMs < 10_000 || timeoutMs > 300_000) {
+    throw new Error('Invalid HOMEVIEW_SSE_TURN_TIMEOUT_MS, expected integer milliseconds from 10000 to 300000');
+  }
+  return timeoutMs;
+}
+
+export function parseJsonTurnTimeoutMs(value: string | number = 120_000) {
+  const timeoutMs = Number(value);
+  if ((typeof value === 'string' && !/^\d+$/.test(value)) || !Number.isInteger(timeoutMs) || timeoutMs < 10_000 || timeoutMs > 300_000) {
+    throw new Error('Invalid HOMEVIEW_JSON_TURN_TIMEOUT_MS, expected integer milliseconds from 10000 to 300000');
+  }
+  return timeoutMs;
+}
+
+export function parseSubagentTimeoutMs(value: string | number = defaultSubagentStallTimeoutMs) {
+  const timeoutMs = Number(value);
+  if ((typeof value === 'string' && !/^\d+$/.test(value)) || !Number.isInteger(timeoutMs) || timeoutMs < 10_000 || timeoutMs > 600_000) {
+    throw new Error('Invalid HOMEVIEW_SUBAGENT_TIMEOUT_MS, expected integer milliseconds from 10000 to 600000');
+  }
+  return timeoutMs;
+}
 
 export function agentServer(run: Runner, token: string, audio?: AudioProxy, options: AutomationOptions = {}) {
   if (token.length < 24 || !/^[!-~]+$/.test(token)) throw new Error('A dedicated Agent token of at least 24 characters is required');
@@ -182,26 +221,39 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     throw new Error('A dedicated Trigger token of at least 24 characters is required');
   }
   const triggerBearer = triggerToken && hash('Bearer ' + triggerToken);
-  const defaultPrincipal = options.defaultPrincipal?.trim() || 'owner';
+  const defaultPrincipal = options.defaultPrincipal?.trim() || run.console?.defaultPrincipal || defaultAgentPrincipal;
   if (!principalPattern.test(defaultPrincipal)) throw new Error('Invalid default Agent principal');
   if (!Number.isSafeInteger(schedulerTickMs) || schedulerTickMs <= 0 || schedulerTickMs > 2_147_483_647) {
     throw new Error('Invalid scheduler tick interval');
   }
+  const sseTurnTimeoutMs = parseSseTurnTimeoutMs(options.sseTurnTimeoutMs);
+  const jsonTurnTimeoutMs = parseJsonTurnTimeoutMs(options.jsonTurnTimeoutMs);
+  const subagentTimeoutMs = options.subagentTimeoutMs === undefined ? undefined : parseSubagentTimeoutMs(options.subagentTimeoutMs);
+  const allowedOrigins = parseAllowedOrigins(options.allowedOrigins ?? process.env.HOMEVIEW_ALLOWED_ORIGINS);
+  const consoleAuthMode = parseConsoleAuthMode(options.consoleAuthMode ?? process.env.HOMEVIEW_CONSOLE_AUTH_MODE, allowedOrigins);
+  const httpsOrigin = [...allowedOrigins].some(origin => origin.startsWith('https:'));
+  const sessions = new ConsoleSessionStore(defaultPrincipal);
+  const serveConsole = consoleStatic(options.consoleDir ?? (process.env.HOMEVIEW_CONSOLE_DIR || undefined));
   const store = run.automation ?? options.automation ?? new AutomationStore();
-  const events = outboxStream(store, defaultPrincipal);
+  const events = outboxStream(store);
   if (audio?.synthesize) store.setSynthesizer(audio.synthesize.bind(audio));
   const mailbox = new PrincipalMailbox(run);
+  run.bindMailbox?.(mailbox);
   let triggers: ReturnType<typeof startTriggers> | undefined;
-  const server = createServer({ requestTimeout: 8000, headersTimeout: 5000 }, async (req, res) => {
+  const server = createServer({ requestTimeout: 30_000, headersTimeout: 5000 }, async (req, res) => {
     const address = server.address();
     const host = address && typeof address !== 'string' ? '127.0.0.1:' + address.port : undefined;
+    const [path = '', query] = req.url?.split(/\?(.*)/s, 2) ?? [];
+    const triggerPath = path === '/internal/v1/triggers';
     const isTrigger = req.method === 'POST' && req.url === '/internal/v1/triggers';
     const internalHost = isTrigger && address && typeof address !== 'string' && req.headers.host === 'personal-agent:' + address.port;
-    if (!host || (req.headers.host !== host && !internalHost) || req.headers.origin) return json(res, 403, { error: 'Forbidden' });
+    const origin = req.headers.origin;
+    if (!host || (req.headers.host !== host && !internalHost)
+      || origin !== undefined && (triggerPath || !allowedOrigins.has(origin))) return json(res, 403, { error: 'Forbidden' });
     if (req.method === 'GET' && req.url === '/healthz') return json(res, 200, { status: 'ready' });
     if (isTrigger) {
       if (!triggerBearer || !triggers || store.signal.aborted) return json(res, 503, { error: 'Trigger ingress unavailable' });
-      if (!timingSafeEqual(hash(req.headers.authorization ?? ''), triggerBearer)) return json(res, 401, { error: 'Unauthorized' });
+      if (!bearerMatches(req.headers.authorization, triggerBearer)) return json(res, 401, { error: 'Unauthorized' });
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'JSON required' });
       let input: ReturnType<typeof triggerInput.parse>;
       try { input = triggerInput.parse(await body(req, true)); }
@@ -215,38 +267,214 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       }
       return;
     }
-    const [path, query] = req.url?.split(/\?(.*)/s, 2) ?? [];
     const isOutbox = req.method === 'GET' && path === '/v1/events/stream';
+    const outboxAudioId = req.method === 'GET' ? /^\/v1\/events\/([a-f0-9-]{1,80})\/audio$/.exec(path)?.[1] : undefined;
+    const isCompact = req.method === 'POST' && path === '/v1/compact';
+    const isTurn = req.method === 'POST' && req.url === '/v1/turn';
+    const isConsoleAuth = path === '/v1/console/auth';
+    const isPair = req.method === 'POST' && path === '/v1/console/chatgpt/pair';
+    const isBootstrap = req.method === 'GET' && path === '/v1/console/bootstrap';
+    const isEpisodes = req.method === 'GET' && path === '/v1/console/episodes';
     const audioPath = isAudioPath(req.url) ? req.url : undefined;
-    if (!isOutbox && ((!audioPath && req.url !== '/v1/turn') || req.method !== 'POST')) return json(res, 404, { error: 'Unavailable' });
-    if (!timingSafeEqual(hash(req.headers.authorization ?? ''), bearer)) {
+    if (!isOutbox && !outboxAudioId && !isCompact && !isTurn && !isConsoleAuth && !isPair && !isBootstrap && !isEpisodes
+      && !(audioPath && req.method === 'POST')) {
+      try {
+        if (await serveConsole(req, res, path)) return;
+      } catch {
+        if (!res.headersSent && !res.destroyed) return json(res, 500, { error: 'Console unavailable' });
+        res.destroy();
+        return;
+      }
+      return json(res, 404, { error: 'Unavailable' });
+    }
+    const authorized = bearerMatches(req.headers.authorization, bearer);
+    const cookie = consoleCookie(req.headers, httpsOrigin);
+    const fetchSite = req.headers['sec-fetch-site'];
+    const crossSite = fetchSite === 'cross-site' || fetchSite === 'same-site';
+    const isMutating = mutatingMethods.has(req.method ?? '');
+    const cookieForbidden = crossSite || isMutating && origin === undefined;
+    const trustedLan = consoleAuthMode === 'trusted-lan';
+    if (isConsoleAuth) {
+      if (trustedLan && (req.method === 'GET' || req.method === 'POST' || req.method === 'DELETE')) {
+        if (!authorized && (crossSite || isMutating && origin === undefined)) return json(res, 403, { error: 'Forbidden' });
+        if (req.method === 'GET' && !authorized && !sessions.authenticate(cookie.id, false)) {
+          const session = sessions.issue();
+          res.setHeader('Set-Cookie', cookie.set(session.id));
+        }
+        return json(res, 200, { authenticated: true, principalId: defaultPrincipal, authMode: 'trusted-lan' });
+      }
+      if (req.method === 'POST') {
+        let verified = authorized;
+        if (!verified && req.headers['content-type']?.split(';')[0] === 'application/json') {
+          try {
+            const input = await body(req, true) as { token?: unknown } | null;
+            if (typeof input?.token === 'string') verified = bearerMatches('Bearer ' + input.token, bearer);
+          } catch { /* Invalid JSON cannot verify a token. */ }
+        }
+        if (!verified) return json(res, 401, { error: 'Unauthorized' });
+        sessions.revoke(cookie.id);
+        const session = sessions.issue();
+        res.setHeader('Set-Cookie', cookie.set(session.id));
+        return json(res, 200, session.status);
+      }
+      if (req.method === 'GET' || req.method === 'DELETE') {
+        const session = sessions.authenticate(cookie.id, !cookieForbidden && req.method === 'GET');
+        if (session && !authorized && cookieForbidden) return json(res, 403, { error: 'Forbidden' });
+        if (req.method === 'GET') return json(res, 200, session ?? { authenticated: false });
+        sessions.revoke(cookie.id);
+        res.setHeader('Set-Cookie', cookie.set(''));
+        return json(res, 200, { authenticated: false });
+      }
+      return json(res, 404, { error: 'Unavailable' });
+    }
+    const cookieSession = !authorized && sessions.authenticate(cookie.id, !cookieForbidden);
+    const trustedLanAuth = !authorized && trustedLan && !crossSite
+      && (isMutating ? origin !== undefined : (fetchSite === 'same-origin' || origin !== undefined || Boolean(cookieSession)));
+    const browserAuth = Boolean(cookieSession || trustedLanAuth);
+    if (!authorized && !browserAuth) {
+      if (!authorized && trustedLan && crossSite) {
+        if (audioPath) return audioError(res, 403, 'Forbidden');
+        return json(res, 403, { error: 'Forbidden' });
+      }
       if (audioPath) return audioError(res, 401, 'Unauthorized');
       return json(res, 401, { error: 'Unauthorized' });
     }
-    if (isOutbox) {
+    if (browserAuth && cookieForbidden) return json(res, 403, { error: 'Forbidden' });
+    // The general API bearer and trusted LAN mode do not grant plan access.
+    const plan = run.subscription;
+    const secureBrowser = browserAuth && !crossSite && req.headers['x-forwarded-proto'] === 'https'
+      && (origin === undefined || origin.startsWith('https://'));
+    if (isPair) {
+      if (!plan || !secureBrowser || !origin || !cookieSession) return json(res, 403, { error: 'Forbidden' });
+      try {
+        const proof = (await body(req) as { proof?: unknown }).proof;
+        const value = typeof proof === 'string' && proof.length === 43 && plan.account.claim(proof);
+        if (!value) return json(res, 403, { error: 'Forbidden' });
+        res.setHeader('Set-Cookie', '__Host-pa_plan=' + value + '; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=2592000');
+        return json(res, 200, { paired: true });
+      } catch { return json(res, 400, { error: 'Pairing failed' }); }
+    }
+    const planCookie = req.headers.cookie?.match(/(?:^|;\s*)__Host-pa_plan=([\w-]{43})(?:;|$)/)?.[1];
+    const owner = secureBrowser && plan?.account.owns(planCookie);
+    if (isBootstrap) {
+      if (!run.console) return json(res, 503, { error: 'Console unavailable' });
+      const { timezone, lifecycle, models, presets, routes, a2ui } = run.console.bootstrap;
+      const bootstrap: ConsoleBootstrap = { principalId: defaultPrincipal, timezone, lifecycle,
+        audioEnabled: Boolean(audio), models, presets, routes, a2ui };
+      if (owner && plan) {
+        try {
+          const extras = await plan.models(new URLSearchParams(query).get('refresh') === '1');
+          return json(res, 200, { ...bootstrap, models: [...models, ...extras], chatgpt: 'connected' });
+        } catch { return json(res, 200, { ...bootstrap, chatgpt: 'unavailable' }); }
+      }
+      return json(res, 200, bootstrap);
+    }
+    if (isEpisodes) {
+      if (!run.console) return json(res, 503, { error: 'Console unavailable' });
+      const params = new URLSearchParams(query);
+      const rawLimit = params.get('limit') ?? '4';
+      const before = params.get('before');
+      if (!/^(?:[1-9]|10)$/.test(rawLimit) || before !== null && !/^[a-z0-9-]{1,100}$/i.test(before)) {
+        return json(res, 400, { error: 'Invalid episode cursor or limit' });
+      }
+      try { return json(res, 200, await run.console.episodes(defaultPrincipal, Number(rawLimit), before)); }
+      catch { return json(res, 500, { error: 'Episode history unavailable' }); }
+    }
+    if (isOutbox || outboxAudioId) {
+      const params = new URLSearchParams(query);
+      const principal = params.get('principal') ?? defaultPrincipal;
+      if (browserAuth && principal !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
+      if (outboxAudioId) {
+        const notificationAudio = !store.signal.aborted && store.outboxAudio(principal, outboxAudioId);
+        return notificationAudio ? json(res, 200, notificationAudio) : json(res, 404, { error: 'Notification audio unavailable' });
+      }
       if (!triggers || store.signal.aborted) return json(res, 503, { error: 'Event stream unavailable' });
-      return events.open(req, res, query);
+      return events.open(req, res, params, principal);
     }
     if (audioPath) {
       if (!audio) return audioError(res, 503, 'Voice Gateway unavailable');
       return audio(audioPath, req, res);
     }
+    if (isCompact) {
+      if (!run.compact) return json(res, 503, { error: 'Compaction unavailable' });
+      if (req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'JSON required' });
+      let input: ReturnType<typeof compactInput.parse>;
+      try {
+        const raw = req.headers['content-length'] === '0' ? {} : await body(req, true);
+        input = compactInput.parse(raw);
+      } catch {
+        return json(res, 400, { error: 'Invalid compact request' });
+      }
+      if (browserAuth && input.principalId && input.principalId !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
+      const principalId = browserAuth ? defaultPrincipal : input.principalId
+        ?? (input.sessionId
+          ? mailbox.principalId({ version: 1, sessionId: input.sessionId, text: 'compact', request: 'chat', state: {} })
+          : defaultPrincipal);
+      const started = performance.now();
+      const controller = new AbortController();
+      const timed = AbortSignal.timeout(jsonTurnTimeoutMs);
+      const signal = AbortSignal.any([controller.signal, timed]);
+      const disconnect = () => controller.abort();
+      res.once('close', disconnect);
+      if (res.destroyed) disconnect();
+      try {
+        const result = await mailbox.runExclusive(principalId, signal, () => run.compact!({
+          principalId,
+          instructions: input.instructions,
+          model: input.model,
+          thinkingLevel: input.thinkingLevel,
+          keepRecentTokens: input.keepRecentTokens,
+        }, signal));
+        if (!res.destroyed) json(res, 200, result);
+      } catch (error) {
+        if (error instanceof ModelSelectionError) {
+          if (!res.destroyed) json(res, 400, { error: error.message });
+          return;
+        }
+        const category = error instanceof AgentTurnError ? error.category : signal.aborted ? abortError(signal).category : 'model_error';
+        const status = category === 'capacity' ? 429 : category === 'timeout' ? 504 : category === 'aborted' ? 499 : 502;
+        console.error(JSON.stringify({ event: 'compact_error', category, status, durationMs: Math.round(performance.now() - started),
+          principalId }));
+        if (!res.destroyed) json(res, status, { error: category === 'capacity' ? 'Agent busy' : 'Compaction unavailable' });
+      } finally {
+        res.off('close', disconnect);
+      }
+      return;
+    }
     if (req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'JSON required' });
     let turn: ReturnType<typeof turnInput.parse>;
     try { turn = turnInput.parse(await body(req)); }
     catch { return json(res, 400, { error: 'Invalid turn' }); }
+    if (browserAuth) {
+      if (turn.principalId && turn.principalId !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
+      turn.principalId = defaultPrincipal;
+    }
+    if (plan && turn.model?.startsWith('openai/')) {
+      if (!owner || !origin || !cookieSession) return json(res, 403, { error: 'Forbidden' });
+      try {
+        if (!(await plan.models()).some(item => item.id === turn.model)) return json(res, 400, { error: 'Unknown model' });
+      } catch { return json(res, 503, { error: 'ChatGPT unavailable' }); }
+      (turn as Turn).subscriptionApproved = true;
+    }
+    try { run.validateTurn?.(turn); }
+    catch (error) {
+      if (error instanceof ModelSelectionError) return json(res, 400, { error: error.message });
+      return json(res, 500, { error: 'Agent model unavailable' });
+    }
     if (req.headers.accept?.split(',').some(value => value.split(';', 1)[0]?.trim().toLowerCase() === 'text/event-stream')) {
-      return streamTurn(res, mailbox, turn, audio);
+      return streamTurn(res, mailbox, turn, sseTurnTimeoutMs, audio);
     }
     const started = performance.now();
     const controller = new AbortController();
-    const timed = AbortSignal.timeout(23_000);
-    const signal = AbortSignal.any([controller.signal, timed]);
+    const { signal } = controller;
     const disconnect = () => controller.abort();
     res.once('close', disconnect);
     if (res.destroyed) disconnect();
+    const watchdog = stallWatchdog(controller, jsonTurnTimeoutMs);
     try {
-      const { usage: _usage, superseded: _superseded, ...output } = await mailbox.submit(turn, signal);
+      const { usage: _usage, superseded: _superseded, ...output } = await mailbox.submit(turn, signal, 'interactive', event => {
+        watchdog.progress(event.type === 'activity' ? event.waitMs : 0);
+      });
       if (!res.destroyed) json(res, 200, output);
     } catch (error) {
       const category = error instanceof AgentTurnError ? error.category : signal.aborted ? abortError(signal).category : 'model_error';
@@ -255,11 +483,12 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
         principalId: mailbox.principalId(turn) }));
       if (!res.destroyed) json(res, status, { error: category === 'capacity' ? 'Agent busy' : 'Agent model unavailable' });
     } finally {
+      watchdog.stop();
       res.off('close', disconnect);
     }
   });
   server.once('listening', () => {
-    if (!store.signal.aborted) triggers = startTriggers(store, mailbox, schedulerTickMs);
+    if (!store.signal.aborted) triggers = startTriggers(store, mailbox, schedulerTickMs, run.runSubagent, subagentTimeoutMs);
   });
   const stopAutomationTransport = () => {
     triggers?.stop();
@@ -286,6 +515,9 @@ export async function startAgent(run: Runner, mode: string) {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid Agent port');
   const bind = process.env.HOMEVIEW_AGENT_BIND ?? '127.0.0.1';
   if (bind !== '127.0.0.1' && bind !== '0.0.0.0') throw new Error('Invalid Agent bind address');
+  const sseTurnTimeoutMs = parseSseTurnTimeoutMs(process.env.HOMEVIEW_SSE_TURN_TIMEOUT_MS);
+  const jsonTurnTimeoutMs = parseJsonTurnTimeoutMs(process.env.HOMEVIEW_JSON_TURN_TIMEOUT_MS);
+  const subagentTimeoutMs = parseSubagentTimeoutMs(process.env.HOMEVIEW_SUBAGENT_TIMEOUT_MS);
   const token = await credential(process.env, 'HOMEVIEW_AGENT_TOKEN', 'homeview-agent-token');
   if (!token) throw new Error('Configure the dedicated Agent token');
   const audio = await audioFromEnv(process.env).catch(() => {
@@ -297,6 +529,7 @@ export async function startAgent(run: Runner, mode: string) {
   const automation = !run.automation && memoryDir ? new AutomationStore(await privateMemoryDirectory(memoryDir)) : undefined;
   const server = agentServer(run, token, audio, {
     triggerToken, automation, defaultPrincipal: process.env.HOMEVIEW_DEFAULT_PRINCIPAL,
+    sseTurnTimeoutMs, jsonTurnTimeoutMs, subagentTimeoutMs,
   });
   let stopping = false;
   const stop = () => {
