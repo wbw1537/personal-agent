@@ -63,7 +63,7 @@ and pass the same secret to the Surface Runtime. The Agent serves
   OpenAI-compatible provider, set `HOMEVIEW_PI_PROVIDER=homeview-compatible`
   and `HOMEVIEW_PI_BASE_URL` to its HTTPS API base or a loopback HTTP base.
 - `HOMEVIEW_PI_SESSION_DIR` enables restart-safe Pi transcripts in a private,
-  absolute directory owned by the service. Pi 1.6.0 includes
+  absolute directory owned by the service. Pi 1.10.0 includes
   `deepseek` / `deepseek-flash` in its catalog.
 - For per-turn model routing, configure
   `HOMEVIEW_PI_MODELS` (JSON) or `HOMEVIEW_PI_MODELS_FILE` (JSON file path)
@@ -168,8 +168,9 @@ server has a default tool timeout (`ha`, `knowledge`, `email`: 30s;
 `windmill`, `codex`: 60s; `colab`: 120s) overridable via
 `HOMEVIEW_MCP_<SERVER>_TIMEOUT_SECONDS` (5–300s). Use
 `direct` for `mcp__<server>__<tool>` declarations or `codemode` for a fixed
-declaration that discovers tools during script execution. Direct declarations
-freeze after discovery. Restart the Agent to refresh them. Known tools use
+declaration that discovers tools during script execution. The Agent snapshots direct declarations and
+codemode signatures during initial discovery. Later connections can supply
+callable tools without changing the prompt prefix. Restart the Agent to refresh them. Known tools use
 the current session's connection when available.
 
 Sandbox Bash runs in `/workspace` through a private HTTP or HTTPS endpoint.

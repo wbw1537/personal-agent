@@ -28,7 +28,7 @@ export function piModelRetry(session: AgentSession, scope: 'foreground' | 'subag
     retryableSession._isRetryableError = (message: { stopReason?: unknown; errorMessage?: unknown }) =>
       originalIsRetryable.call(session, message) || isCloudflareTransientError(message);
   }
-  // Pi 1.6 applies its exponential calculation and then clamps it to maxAgentDelayMs.
+  // Pi applies its exponential calculation and then clamps it to maxAgentDelayMs.
   // Give it the next delay as both values and let Pi own the continuation and abortable sleep.
   settings.getRetrySettings = () => {
     const defaults = getRetrySettings.call(settings);

@@ -8,9 +8,7 @@ import type { CatalogModel, PhysicalModel } from './models.js';
 const base = 'https://api.openai.com/v1';
 const provider = openaiProvider();
 const known = new Map(provider.getModels().map(model => [model.id, model]));
-// 1.6 predates Astra 6.3. Its Responses transport, effort map and conservative
-// Pi window are identical to the 6.2 Astra definition in this SDK.
-const astra = known.get('gpt-6.2-astra')!;
+const astra = known.get('gpt-6.3-astra')!;
 const selected = new AsyncLocalStorage<string>();
 
 export function withSubscription<T>(selection: string, task: () => T) {
@@ -26,9 +24,9 @@ export function subscriptionCatalog(connection: ChatGPT, runtime: ModelRuntime, 
     if (items === previous) return catalog;
     const models = items.map(({ slug, name }) => {
       // Unknown slugs get conservative text support without invented effort levels.
-      const template = known.get(slug) ?? (slug === 'gpt-6.3-astra' ? astra : {
+      const template = known.get(slug) ?? {
         ...astra, input: ['text'] as ('text' | 'image')[], reasoning: false, thinkingLevelMap: undefined,
-      });
+      };
       return { ...template, id: slug, name, baseUrl: base, api: 'openai-responses' as const,
         contextWindow: Math.min(window, template.contextWindow),
         compat: { ...template.compat, supportsAdditionalTools: true, supportsMidConvoSystemMessages: true,

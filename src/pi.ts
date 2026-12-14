@@ -235,6 +235,14 @@ const renderA2uiParameters = Type.Object({
   messages: Type.Array(Type.Record(Type.String(), Type.Unknown()), { minItems: 1, maxItems: 16 }),
 }, { additionalProperties: false });
 
+// Pi identifies the selected virtual model in its prompt. Both routers
+// share the same instructions and choose a physical model later.
+const routerPrompt: ExtensionFactory = pi => {
+  pi.on('before_agent_start', event => {
+    event.systemPromptOptions.sections.model = 'HomeView Model Router selects the model for each turn.';
+  });
+};
+
 export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetryDelays = modelRetryDelaysMs): Promise<Runner> {
   const lifecycle = lifecycleMode(env.HOMEVIEW_LIFECYCLE);
   const episodeIdleMs = parsePositiveInt(env.HOMEVIEW_EPISODE_IDLE_MS, 'HOMEVIEW_EPISODE_IDLE_MS',
@@ -589,7 +597,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       ...automationTools(automation, principal, signal),
       ...(bash ? [bash] : []), ...(search ? [search] : [])];
     const settingsManager = sessionSettings(pool.minContextWindow);
-    const extensionFactories: ExtensionFactory[] = [spillExtension, pi => {
+    const extensionFactories: ExtensionFactory[] = [routerPrompt, spillExtension, pi => {
       pi.on('before_agent_start', async () => {
         const current = permitted();
         if (!entry || !current || current.turn.trigger) return;
@@ -759,7 +767,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
           ...automationTools(automation, principal, activeSignal, text => { notification = text; }),
           ...(bash ? [bash] : []), ...(search ? [search] : [])];
         const settingsManager = sessionSettings(target.model.contextWindow);
-        const extensionFactories: ExtensionFactory[] = [spillExtension, pi => {
+        const extensionFactories: ExtensionFactory[] = [routerPrompt, spillExtension, pi => {
           pi.on('session_before_compact', event => {
             const compactTarget = resolveSessionCompactionModel(subagentSession!, target, false);
             return compactPersonalTimeline(event, undefined, compactTarget);

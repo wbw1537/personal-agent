@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { createCodemodeExtension, createMcpExtension } from '@earendil-works/pi-coding-agent';
-import type { ExtensionFactory, LoadedMcpConfig, ToolDefinition, ToolLoadout, ToolLoadoutChanges } from '@earendil-works/pi-coding-agent';
+import type { ExtensionFactory, LoadedMcpConfig, ToolDefinition } from '@earendil-works/pi-coding-agent';
+import { codemodeSection } from '@earendil-works/pi-codemode/discovery';
 import { credential } from './credentials.js';
 
 const servers: readonly {
@@ -70,23 +71,20 @@ function formatServerInstructions(tools: readonly ToolMetadata[]): string | unde
     .join('\n\n');
 }
 
-function freezeCodemodeCatalog(
-  prepareLoadout: NonNullable<ToolDefinition['prepareLoadout']>,
-  catalog: readonly ToolMetadata[],
-): ToolLoadoutChanges | undefined {
-  const definitions = new Map(catalog.map(tool => [tool.name, tool]));
-  const callable: ToolLoadout['callable'] = catalog.map(tool => ({
-    ...tool,
-    async execute() { throw new Error('MCP catalog entry is not executable'); },
-  }));
-  // Pi invokes createCodemodeDescription through this public hook. Its live executor
-  // still sees the current registry, including tools discovered after startup.
-  return prepareLoadout({
-    declared: [], callable, registered: callable,
-    getExposure: () => 'codemode',
-    getNamespace: name => definitions.get(name)?.namespace,
-    getPromptGuidelines: name => definitions.get(name)?.promptGuidelines ?? [],
-  });
+// Pi 1.10 renders declarations in a per-turn section. Render the startup
+// snapshot once for our fixed tool prefix, keeping server instructions in
+// Pi's mcp_servers section and execution on the live registry.
+function describeCodemodeTools(catalog: readonly ToolMetadata[]) {
+  const names = new Set(catalog.flatMap(tool => tool.namespace ? [tool.namespace.name] : []));
+  return codemodeSection({
+    namespaces: [...names].map(name => ({ name })),
+    tools: catalog.map(tool => ({
+      name: tool.name, namespace: tool.namespace?.name,
+      description: [tool.description, ...(tool.promptGuidelines ?? []).map(line => '- ' + line)].join('\n'),
+      inputSchema: { ...tool.parameters },
+      outputSchema: tool.outputSchema ? { ...tool.outputSchema } : { type: 'string' },
+    })),
+  }, 2400);
 }
 
 export function homeviewMcpExtension(config: LoadedMcpConfig, codemode: boolean) {
@@ -97,18 +95,28 @@ export function homeviewMcpExtension(config: LoadedMcpConfig, codemode: boolean)
   let startup: Promise<void> | undefined;
   let directCatalog: ToolMetadata[] = [];
   let directInstructions: string | undefined;
-  let codemodeLoadout: ToolLoadoutChanges | undefined;
+  let declarations: string | undefined;
   let codemodeServerSection: string | null | undefined;
   return (activeSignal: () => AbortSignal | undefined): ExtensionFactory => async pi => {
-    let prepareCodemode: ToolDefinition['prepareLoadout'];
     if (codemode) {
-      await createCodemodeExtension({ mode: 'on', models: false, inlineBudget: 2400 })({
+      await createCodemodeExtension({ mode: 'on', models: false, inlineBudget: 0 })({
         ...pi,
         registerTool(tool) {
-          prepareCodemode = tool.prepareLoadout;
-          pi.registerTool({ ...tool, prepareLoadout: () => codemodeLoadout });
+          pi.registerTool({
+            ...tool,
+            prepareLoadout(loadout) {
+              const changes = tool.prepareLoadout?.(loadout);
+              if (!declarations) return changes;
+              return { ...changes, descriptions: {
+                ...changes?.descriptions, [tool.name]: tool.description + '\n\n' + declarations,
+              } };
+            },
+          });
         },
       });
+      // Let the MCP extension list all indirect servers, even if Pi marked
+      // them pending before our discovery window elapsed.
+      pi.on('before_agent_start', event => { delete event.systemPromptOptions.sections.codemode; });
     }
     function freezeCatalog() {
       if (!startupTools) return;
@@ -116,8 +124,8 @@ export function homeviewMcpExtension(config: LoadedMcpConfig, codemode: boolean)
       startupTools = undefined;
       directCatalog = catalog.filter(tool => tool.exposure === 'direct');
       directInstructions = formatServerInstructions(directCatalog);
-      if (prepareCodemode) {
-        codemodeLoadout = freezeCodemodeCatalog(prepareCodemode, catalog.filter(tool => tool.exposure === 'codemode'));
+      if (codemode) {
+        declarations = describeCodemodeTools(catalog.filter(tool => tool.exposure === 'codemode'));
       }
     }
     // Pi's startup wait covers direct servers. Extend discovery to the codemode servers
@@ -144,7 +152,7 @@ export function homeviewMcpExtension(config: LoadedMcpConfig, codemode: boolean)
         // Erase SDK generics at the registry boundary. Pi validates against the declared schema.
         const { execute, ...metadata } = tool as ToolDefinition;
         if (tool.exposure === 'hidden') startupTools?.delete(tool.name);
-        // Pi exposes native codemode MCP tools as deferred so it never inlines them on its own.
+        // Use the site's exposure when building the snapshot, independent of Pi's discovery state.
         else startupTools?.set(tool.name, { ...metadata, exposure: server.exposure });
         const guarded: ToolDefinition = { ...metadata, execute: (...args) => {
           const turn = activeSignal();

@@ -280,9 +280,10 @@ test('hybrid MCP inlines Knowledge signatures and exposes server instructions on
   assert.equal(called, 1);
   const sysText = requests[0]!.messages.filter(m => m.role === 'system').map(m => plainText(m.content)).join('\n');
   assert.match(sysText, /<mcp_servers>[\s\S]*mcp__knowledge \(codemode\): Remote fixture instructions\./);
-  assert.doesNotMatch(sysText, /<mcp_instructions>/);
+  assert.doesNotMatch(sysText, /<mcp_instructions>|<codemode>/);
+  assert.equal(sysText.match(/Remote fixture instructions\./g)?.length, 1);
   assert.match(requests[0]!.tools.find(tool => tool.function.name === 'codemode')!.function.description,
-    /mcp__knowledge__knowledge_resolve/);
+    /mcp__knowledge__knowledge_resolve\(args: \{ query: string; \}\): Promise<\{ content: Array</);
 });
 
 test('hybrid MCP discovers Colab tools and executes list_runtimes from codemode', async t => {
@@ -376,6 +377,7 @@ test('hybrid MCP freezes the first catalog and prefix while late tools remain ca
     const sys = request.messages.filter(message => message.role === 'system').map(message => plainText(message.content)).join('\n');
     assert.match(sys, /<mcp_instructions>\s*\[ha\]\s*Remote fixture instructions\.\s*<\/mcp_instructions>/);
     assert.match(sys, /<mcp_servers>[\s\S]*mcp__windmill \(codemode\): Remote fixture instructions\./);
+    assert.doesNotMatch(sys, /<codemode>|mcp__codex__late_tool/);
     assert.equal(modelPrefix(request), modelPrefix(requests[0]!));
   }
 });
