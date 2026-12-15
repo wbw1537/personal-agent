@@ -17,12 +17,14 @@ async function execute(plan: Subscription, command: { action: string; port: numb
     case 'pair': return { proof: account.pair() };
     case 'logout': return { remoteRevoked: await account.logout() };
     case 'status':
+    case 'test-background':
     case 'test': {
       if (!account.connected) return { connected: false };
-      const models = await plan.models(true);
-      const astra = models.some(model => model.id === 'openai/gpt-6.3-astra');
+      const { models: catalog } = await plan.catalog(true);
+      const models = catalog.filter(item => item.provider === 'chatgpt');
+      const astra = models.some(model => model.id === 'chatgpt/gpt-6.3-astra');
       return { connected: true, models: models.length, astra,
-        ...(command.action === 'test' && astra && { inference: await plan.probe() }) };
+        ...(command.action !== 'status' && astra && { inference: await plan.probe(command.action === 'test-background') }) };
     }
     default: throw Error('Unknown action');
   }

@@ -2,7 +2,7 @@ import { RuntimePanel } from './RuntimePanel.tsx';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useA2uiSurfaces } from './a2ui.tsx';
 import { episodePage, HttpError, json, jsonPost, request, type A2uiActionMessage, type Auth, type Episode, type Message, type Proactive } from './api.ts';
-import { retainThinking, turnSelection, type Bootstrap, type ThinkingLevel } from './models.ts';
+import { usesPlan, retainThinking, turnSelection, type Bootstrap, type ThinkingLevel } from './models.ts';
 import { Brand, clockFor, Composer, EpisodeSection, Icon, MessageView, Notification } from './presentation.tsx';
 import { readTurnEvents, type Status } from './sse.ts';
 import { useVoice } from './voice.ts';
@@ -100,7 +100,7 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     try {
       const config = await json<Bootstrap>('/v1/console/bootstrap?refresh=1');
       setBootstrap(config);
-      if (model.startsWith('openai/') && !config.models.some(item => item.id === model)) {
+      if (usesPlan(bootstrap, model) && !turnSelection(config, model, '').model) {
         setModel('');
         setThinking('');
         setFeedback('订阅模型暂不可用，请重新选择模型。');
@@ -328,7 +328,7 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
         locked();
         return;
       }
-      const unavailable = model.startsWith('openai/') && error instanceof HttpError && [403, 503].includes(error.status);
+      const unavailable = usesPlan(bootstrap, model) && error instanceof HttpError && [403, 503].includes(error.status);
       const invalid = error instanceof HttpError && (error.status === 400 || unavailable);
       if (invalid && !a2uiAction && sequence === nextMessage.current) setDraft(current => current || text);
       update(id, message => ({ ...finishTools(message), pending: false,

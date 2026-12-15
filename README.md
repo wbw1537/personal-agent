@@ -112,8 +112,9 @@ skills and local Pi shell and filesystem tools are disabled.
 ## ChatGPT plan on the private Debian deployment
 
 Set `HOMEVIEW_CHATGPT_DIR` to a private, persistent directory owned by the
-Agent (0700) outside the workspace. This feature reserves the `openai`
-provider. Keep static providers and every automatic preset unchanged. The
+Agent (0700) outside the workspace. The `chatgpt` provider uses the existing OAuth account and its
+dynamic model catalog. The `openai` provider can independently use an API key.
+Use `chatgpt/gpt-6.3-astra` for subscription selections in updated clients. The
 Debian container must have a private Linux network namespace for its abstract
 admin socket. Keep the directory out of source control, exports and logs.
 
@@ -134,18 +135,35 @@ one owner and one bound browser. Keep using the existing Codex login separately.
 
 - `status` checks the account catalog. `test` also requests a synthetic OK from
   GPT-6.3 Astra when listed and consumes a small amount of plan allowance.
+  `test-background` uses the background router with the configured Astra
+  `heavy` preset and synthetic input, without writing to the personal timeline.
 - `pair` (also supports `--headless`) binds another browser without a new
   registration. It replaces the previous binding. Pair again after 30 days.
 - `logout` stops local plan access and attempts revocation. If remote revocation
   is unconfirmed disconnect the app in ChatGPT settings. The host and registration
   mapping remain for reauthorization. Never paste the callback URL or tokens.
 
-The HTTPS Console uses a separate HttpOnly browser cookie. Ordinary LAN
-sessions, API bearer holders, schedules and subagents cannot select this
-plan. Only explicit foreground selections send conversation history, memory
-and tool context to OpenAI. The Agent still shares its normal personal
-timeline across channels. Select Auto to return to standard routing.
-Compaction after subscription turns uses the existing text preset.
+To add Astra to the existing `models` map, use the following entry alongside
+a public default such as `text`. Leave endpoint, token and model limits to
+the provider. The global context cap applies.
+
+```json
+{ "heavy": { "provider": "chatgpt", "model": "gpt-6.3-astra", "thinkingLevel": "high" } }
+```
+
+The paired owner can select the model or its alias, dispatch a subagent with
+that alias (including a published role), or save it on a schedule or trigger
+rule. A saved choice allows that job to run while the browser is closed.
+These calls spend plan allowance and send task context and tool results
+to OpenAI. Foreground selections may include shared timeline and memory.
+Review the scope of event data before opting in. Choose a public alias to
+stop a job using the plan. Ordinary LAN and API bearer sessions cannot
+select a subscription or schedule it. Extension overrides cannot grant it.
+
+Automatic routes and fallback chains exclude subscription models. An
+unavailable subscription fails the selected call. DeepSeek can still start
+and serve other requests during logout or catalog outages. Compaction after
+subscription turns uses the existing text preset.
 
 The model picker refreshes its five-minute cache from the account-specific
 [models endpoint](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)

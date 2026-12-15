@@ -372,8 +372,8 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
         audioEnabled: Boolean(audio), models, presets, routes, a2ui };
       if (owner && plan) {
         try {
-          const extras = await plan.models(new URLSearchParams(query).get('refresh') === '1');
-          return json(res, 200, { ...bootstrap, models: [...models, ...extras], chatgpt: 'connected' });
+          const catalog = await plan.catalog(new URLSearchParams(query).get('refresh') === '1');
+          return json(res, 200, { ...bootstrap, ...catalog, chatgpt: 'connected' });
         } catch { return json(res, 200, { ...bootstrap, chatgpt: 'unavailable' }); }
       }
       return json(res, 200, bootstrap);
@@ -459,10 +459,12 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       turn.principalId = defaultPrincipal;
     }
     if (runtimeOwner && origin) (turn as Turn).runtimeOwner = true;
-    if (plan && turn.model?.startsWith('openai/')) {
+    if (owner && origin && cookieSession) (turn as Turn).modelOwner = true;
+    const restricted = plan?.restrictedId(turn.model);
+    if (plan && restricted) {
       if (!owner || !origin || !cookieSession) return json(res, 403, { error: 'Forbidden' });
       try {
-        if (!(await plan.models()).some(item => item.id === turn.model)) return json(res, 400, { error: 'Unknown model' });
+        if (!(await plan.catalog()).models.some(item => item.id === restricted)) return json(res, 400, { error: 'Unknown model' });
       } catch { return json(res, 503, { error: 'ChatGPT unavailable' }); }
       (turn as Turn).subscriptionApproved = true;
     }

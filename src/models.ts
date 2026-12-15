@@ -3,8 +3,6 @@ import { getSupportedThinkingLevels, type Api, type Model, type ModelThinkingLev
 import type { ModelRouteRequest, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { z } from 'zod';
 import { modelAliasPattern, thinkingLevelInput, thinkingLevels, type Turn } from './contract.js';
-import { subscriptionCatalog } from './chatgpt-models.js';
-import type { ChatGPT } from './chatgpt.js';
 import { credential } from './credentials.js';
 import { ModelSelectionError, resolveReplyModes, splitTurnEnvelope } from './turn.js';
 
@@ -69,8 +67,19 @@ export type ResolvedModel = {
 
 export type RouterState = { alias: string; thinkingLevel?: ModelThinkingLevel; tried?: string[] };
 
+// A managed provider owns its catalog and credentials. The pool owns alias
+// resolution, which principals may select a model, and automatic routing.
+export interface ManagedProvider {
+  id: string;
+  configure(slugs: string[], contextWindow?: number): Promise<void>;
+  discover(force?: boolean): Promise<PhysicalModel[]>;
+  run<T>(id: string, task: () => T): T;
+}
+
 export interface ModelPool {
-  subscriptionModels?: (force?: boolean) => Promise<CatalogModel[]>;
+  restrictedId(selection?: string): string | undefined;
+  runSelected<T>(selection: string, authorized: boolean, task: () => T): T;
+  ownerCatalog(force?: boolean): Promise<{ models: CatalogModel[]; presets: ModelPreset[] }>;
   readonly virtualModel: Model<Api>;
   readonly backgroundModel: Model<Api>;
   readonly aliases: readonly string[];
@@ -147,7 +156,7 @@ function defaultThinkingLevel(levels: readonly ModelThinkingLevel[], preferred: 
 
 const physicalId = (spec: PhysicalSpec) => `${spec.provider}/${spec.model}`;
 
-export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelRuntime, chatgpt?: ChatGPT): Promise<ModelPool> {
+export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelRuntime, providers: ManagedProvider[] = []): Promise<ModelPool> {
   let rawSpecs: Record<string, ModelSpec>;
   let rawCatalog: PhysicalSpec[] = [];
   let rawRoutes: z.infer<typeof routesSchema> = {};
@@ -202,8 +211,21 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     groups.set(id, group);
   }
 
-  if (chatgpt && [...groups.keys()].some(key => key.startsWith('openai/'))) {
-    throw Error('ChatGPT requires a separate provider from static OpenAI models');
+  const managedProviders = new Map(providers.map(provider => [provider.id, provider]));
+  const managed = (spec: PhysicalSpec) => managedProviders.has(spec.provider);
+  for (const provider of providers) {
+    const slugs: string[] = [];
+    for (const { catalog, presets } of groups.values()) {
+      const spec = (catalog ?? presets[0])!;
+      if (spec.provider !== provider.id) continue;
+      for (const item of [...(catalog ? [catalog] : []), ...presets]) {
+        if (item.baseUrl || item.apiKeyFile || item.apiKeyEnv || item.maxTokens || item.contextWindow) {
+          throw Error(provider.id + ' manages its own endpoint, credentials and model limits');
+        }
+      }
+      slugs.push(spec.model);
+    }
+    await provider.configure(slugs, globalWindow);
   }
   const endpoints = new Map<string, string>();
   for (const spec of [...rawCatalog, ...Object.values(rawSpecs)]) {
@@ -222,6 +244,10 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
   const providersNeedingRegistration = new Set<string>();
   for (const [id, { catalog, presets }] of groups) {
     const spec = (catalog ?? presets[0])!;
+    if (managed(spec)) {
+      configurations.set(id, { spec, label: spec.label, levels: spec.thinkingLevels });
+      continue;
+    }
     const fallbackWindow = globalWindow ?? (id === 'deepseek/deepseek-flash' ? flashContextWindow : undefined);
     const existing = modelRuntime.getPhysicalModel(spec.provider, spec.model);
     const custom = Boolean(catalog?.baseUrl || presets.some(preset => preset.baseUrl) || !existing && endpoints.has(spec.provider));
@@ -273,6 +299,7 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
   const providerKeys = new Map<string, string>();
   const keys = new Map<PhysicalSpec, string>();
   for (const spec of [...Object.values(rawSpecs), ...rawCatalog]) {
+    if (managed(spec)) continue;
     const allowLegacy = legacyMode || providerModels.size === 1 || spec.provider === env.HOMEVIEW_PI_PROVIDER;
     const key = await resolveProviderApiKey(env, spec, allowLegacy);
     if (!key) continue;
@@ -289,9 +316,10 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
   }
   for (const [id, { spec, levels, label }] of configurations) {
     const { provider, model: modelId } = spec;
-    const apiKey = catalogKeys.get(id) ?? keys.get(spec) ?? providerKeys.get(provider);
-    if (!apiKey) throw new Error(legacyMode ? 'Configure the Pi provider, model and API key' : `Missing API key for Pi model "${id}"`);
+    const apiKey = managed(spec) ? '' : catalogKeys.get(id) ?? keys.get(spec) ?? providerKeys.get(provider);
+    if (apiKey === undefined) throw new Error(legacyMode ? 'Configure the Pi provider, model and API key' : `Missing API key for Pi model "${id}"`);
     const model = modelRuntime.getPhysicalModel(provider, modelId)!;
+    if (!model) throw Error('Provider did not register configured model ' + id);
     const supported = getSupportedThinkingLevels(model);
     const allowed = model.reasoning && levels ? supported.filter(level => levels.includes(level)) : supported;
     if (!allowed.length || model.reasoning && levels?.some(level => !supported.includes(level))) {
@@ -316,10 +344,23 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     entries.set(alias, {
       alias, model: target.model, provider: spec.provider, modelId: spec.model, thinkingLevel,
       maxTokens: spec.maxTokens ?? target.model.maxTokens, fallback,
-      apiKey: keys.get(spec) ?? providerKeys.get(spec.provider)!,
+      apiKey: keys.get(spec) ?? target.apiKey,
     });
   }
 
+  // Resolve policy on the physical identity, including aliases and role defaults.
+  const restrictedId = (selection?: string) => {
+    if (!selection) return;
+    const target = entries.get(selection);
+    const id = target ? target.provider + '/' + target.modelId : selection;
+    const slash = id.indexOf('/');
+    return slash > 0 && managedProviders.has(id.slice(0, slash)) ? id : undefined;
+  };
+  for (const entry of entries.values()) {
+    if (entry.fallback && (restrictedId(entry.alias) || restrictedId(entry.fallback))) {
+      throw Error('Subscription models require explicit selection and cannot use fallback');
+    }
+  }
   const aliases = [...entries.keys()];
   const defaultAlias = entries.has('default') ? 'default' : aliases[0]!;
   const pickRoute = (configured: string | undefined, preferred: string, fallback: string) => {
@@ -338,6 +379,9 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     if (routes[name] === 'heavy') throw new Error(`The heavy model cannot be the default ${name} route`);
   }
 
+  if (Object.values(routes).some(route => restrictedId(route))) {
+    throw Error('Subscription models cannot be automatic routes');
+  }
   const resolveAlias = (alias: string) => {
     const resolved = entries.get(alias);
     if (!resolved) throw new ModelSelectionError('Unknown model');
@@ -369,7 +413,8 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     if (!meta) return;
     const defaults = meta.kind === 'trigger' ? routes.trigger : meta.kind === 'subagent' ? routes.subagent
       : meta.input_mode === 'speech' || meta.reply_modes?.split(',').includes('speech') ? routes.voice : routes.text;
-    const target = lookup(meta.model_id ?? meta.model_alias) ?? resolveAlias(defaults);
+    const selection = meta.model_id ?? meta.model_alias;
+    const target = restrictedId(selection) ? select(selection!) : lookup(selection) ?? resolveAlias(defaults);
     const level = thinkingLevelInput.safeParse(meta.thinking_level);
     if (level.success && physical.get(`${target.provider}/${target.modelId}`)!.catalog.thinkingLevels.includes(level.data)) {
       return withThinkingLevel(target, level.data);
@@ -395,7 +440,7 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
 
   const autoAliases = new Set([routes.text, routes.voice, routes.trigger]);
   const autoModels = [...entries.values()].filter(entry => autoAliases.has(entry.alias)
-    || entry.alias !== 'heavy' && entry.provider === textModel.provider);
+    || !restrictedId(entry.alias) && entry.alias !== 'heavy' && entry.provider === textModel.provider);
   const allModels = [...physical.values()].map(fromPhysical);
   const contextWindow = (models: readonly ResolvedModel[]) => Math.min(...models.map(entry => entry.model.contextWindow));
   const minContextWindow = contextWindow(autoModels);
@@ -439,10 +484,36 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     return model;
   }
 
+  const catalog = [...physical.values()].map(target => target.catalog).filter(item => !restrictedId(item.id));
+  const visiblePresets = (models: CatalogModel[]) => {
+    const visible = new Set(models.map(item => item.id));
+    return presets.filter(preset => visible.has(preset.modelId));
+  };
   return {
-    subscriptionModels: chatgpt && subscriptionCatalog(chatgpt, modelRuntime, globalWindow ?? minContextWindow, physical),
+    restrictedId,
+    runSelected(selection, authorized, task) {
+      const id = restrictedId(selection);
+      if (!id) return task();
+      if (!authorized) throw new ModelSelectionError('Unknown model');
+      return managedProviders.get(id.split('/')[0]!)!.run(id, task);
+    },
+    async ownerCatalog(force) {
+      const models = [...catalog];
+      for (const provider of providers) {
+        const discovered = await provider.discover(force);
+        for (const [id, item] of physical) {
+          if (item.catalog.provider === provider.id && !groups.has(id)) physical.delete(id);
+        }
+        for (const item of discovered) {
+          const id = item.catalog.id;
+          if (!groups.has(id)) physical.set(id, item);
+          models.push(physical.get(id)!.catalog);
+        }
+      }
+      return { models, presets: visiblePresets(models) };
+    },
     virtualModel: registerRouter('auto', true), backgroundModel: registerRouter('background', false),
-    aliases, presets, catalog: [...physical.values()].map(target => target.catalog), routes, minContextWindow,
+    aliases, presets: visiblePresets(catalog), catalog, routes, minContextWindow,
     hasAlias: alias => entries.has(alias),
     resolveAlias, select, withThinkingLevel, resolveWorkingModel,
     routeForTurn(turn: Turn) {

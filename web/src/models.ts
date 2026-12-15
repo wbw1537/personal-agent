@@ -14,6 +14,11 @@ export type Bootstrap = Catalog & {
   a2ui?: { version: '1.0'; catalogId: string };
 };
 
+export function usesPlan(catalog: Catalog | null | undefined, selection: string) {
+  const id = catalog?.presets.find(preset => preset.alias === selection)?.modelId ?? selection;
+  return id.startsWith('chatgpt/');
+}
+
 export function levelsFor(catalog: Catalog, selection: string): ThinkingLevel[] {
   const id = catalog.presets.find(preset => preset.alias === selection)?.modelId ?? selection;
   const supported = id

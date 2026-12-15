@@ -63,6 +63,15 @@ and deterministic scenes can operate independently of the Voice Gateway.
 
 ## Agent state and trust
 
+[ModelPool](src/models.ts) resolves physical IDs and aliases for both Pi
+routers. It builds the public and owner views of the same catalog. A managed
+provider supplies model metadata at startup, refreshes account visibility and
+scopes authorization to a resolved model for one execution. The
+[ChatGPT adapter](src/chatgpt-models.ts) uses the existing account as the
+sole credential writer. The HTTP layer authenticates the owner. Subagent
+dispatch checks role overrides and the scheduler uses the saved alias.
+No subscription is implicitly inherited from a foreground selection.
+
 The Pi SDK owns the model and tool loop, streaming, and persistent JSONL
 sessions. The Agent owns principal resolution, admission, tool exposure and
 the application protocol. Direct MCP declarations freeze after discovery.

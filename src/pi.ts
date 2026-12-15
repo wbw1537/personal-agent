@@ -23,8 +23,8 @@ import { pruneExpiredSpills, resolveSpillDirectory, toolResultSpillExtension } f
 import { archiveLegacySessions, openTimeline } from './episode-files.js';
 import { defaultEpisodeIdleMs, EpisodeManager, episodeWriteTools, formatInbox, formatState, lifecycleMode,
   type BootstrapMetrics } from './episodes.js';
+import { chatGPTProvider } from './chatgpt-models.js';
 import { ChatGPT } from './chatgpt.js';
-import { withSubscription } from './chatgpt-models.js';
 import { loadModelPool, type ResolvedModel, type RouterState } from './models.js';
 import { modelRetryDelaysMs, piModelRetry, type ModelRetryDelays } from './pi-retry.js';
 import { defaultSubagentStallTimeoutMs, piActivity, stallWatchdog } from './stall-watchdog.js';
@@ -286,11 +286,17 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false,
   });
   const chatgpt = env.HOMEVIEW_CHATGPT_DIR ? await ChatGPT.open(env.HOMEVIEW_CHATGPT_DIR) : undefined;
-  const pool = await loadModelPool(env, modelRuntime, chatgpt);
+  const pool = await loadModelPool(env, modelRuntime, chatgpt ? [chatGPTProvider(chatgpt, modelRuntime)] : []);
+  const publicAlias = (alias: string) => pool.hasAlias(alias) && !pool.restrictedId(alias);
   const modelKeys = [...new Set([
     ...pool.aliases.map(alias => pool.resolveAlias(alias).apiKey),
     ...pool.catalog.map(model => pool.select(model.id).apiKey),
   ])].filter(Boolean).sort((a, b) => b.length - a.length);
+
+  function planError(message?: string) {
+    return new AgentTurnError('model_error', /subscription_sharing_.*usage_limit_exceeded/.test(message ?? '')
+      ? 'chatgpt_limit' : 'chatgpt_unavailable');
+  }
 
   function modelTurnError(failure: unknown, assistantErrorMessage?: string) {
     const turnError = failure instanceof AgentTurnError ? failure : undefined;
@@ -388,7 +394,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       const text = res.content.flatMap(item => item.type === 'text' ? [item.text] : []).join('');
       return { output: text, ...(res.details && typeof res.details === 'object' ? res.details : {}) };
     }
-    const autoTool = automationTools(automation, principal, () => combined).find(tool => tool.name === toolName);
+    const autoTool = automationTools(automation, principal, () => combined, undefined, publicAlias).find(tool => tool.name === toolName);
     if (autoTool) {
       if (toolName === 'notify_user') {
         if (typeof record.text !== 'string' || !record.text.trim() || record.text.length > 3000) {
@@ -445,7 +451,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       turnModel,
     });
     // Compaction can run without the user present or after another client joins.
-    return chatgpt && working.provider === 'openai' ? pool.resolveAlias(pool.routes.text) : working;
+    return pool.restrictedId(working.alias) ? pool.resolveAlias(pool.routes.text) : working;
   }
 
   function sessionSettings(contextWindow: number) {
@@ -634,13 +640,17 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
           return { text: 'Subagent capacity reached; wait for an active background task to finish.', isError: true };
         }
         const target = pool.routeForSubagent({ model, isTrigger: false });
+        const modelApproved = current.turn.modelOwner === true && !current.turn.trigger;
+        if (pool.restrictedId(target.alias) && !modelApproved) {
+          return { text: 'This model requires the paired owner.', isError: true };
+        }
         const subagentId = randomUUID();
         const request: SubagentRequest = {
           principalId: principal,
           task,
           source: 'subagent:' + subagentId.slice(0, 8),
           contextBrief,
-          model: target.alias,
+          model: target.alias, modelApproved,
           timezone: current.turn.timezone,
           isTrigger: false,
           notifyOnComplete: notifyOnComplete ?? !wait,
@@ -724,7 +734,8 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
               }),
             };
           }
-          const category = settled.error instanceof AgentTurnError ? settled.error.category : 'model_error';
+          const category = settled.error instanceof AgentTurnError
+            ? (settled.error.detail === 'chatgpt_limit' ? 'chatgpt_limit' : settled.error.category) : 'model_error';
           return {
             text: JSON.stringify({ subagentId, status: 'failed', error: category, model: target.alias }),
             isError: true,
@@ -749,7 +760,8 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         return Boolean(current && !current.turn.trigger);
       }),
       historySearchTool(store, () => Boolean(permitted())),
-      ...automationTools(automation, principal, signal),
+      ...automationTools(automation, principal, signal, undefined, alias =>
+        publicAlias(alias) || (pool.hasAlias(alias) && permitted()?.turn.modelOwner === true)),
       ...extensionTools({
         runtime: extensionRuntime, managed: Boolean(resources),
         automation,
@@ -907,6 +919,8 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       throw new RangeError('contextBrief must be at most 4096 UTF-8 bytes');
     }
     const target = pool.routeForSubagent({ model: request.model, isTrigger: request.isTrigger });
+    const approved = request.modelApproved === true && principal === defaultPrincipal && request.model === target.alias;
+    if (pool.restrictedId(target.alias) && !approved) throw new ModelSelectionError('Unknown model');
     const stalled = new AbortController();
     const signal = AbortSignal.any([shutdown.signal, externalSignal, stalled.signal]);
     const watchdog = stallWatchdog(stalled, stallTimeoutMs);
@@ -919,6 +933,13 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       let outcomeRecorded = false;
       try {
         store = memory.store(principal);
+        // A schedule can start before any Console request or after logout.
+        // Reject an unavailable alias before Pi classifies it as a network retry.
+        const id = pool.restrictedId(target.alias);
+        if (id) {
+          const menu = await pool.ownerCatalog().catch(() => undefined);
+          if (!menu?.models.some(item => item.id === id)) throw planError();
+        }
         let finalText = '';
         let physicalModel: string | undefined = target.modelId;
         let assistantFailed = false;
@@ -943,7 +964,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         const search = bindSearch?.(activeSignal);
         const customTools = [...local, ...(episodes ? [updateStateTool(store, () => false)] : []),
           historySearchTool(store, permitted),
-          ...automationTools(automation, principal, activeSignal, text => { notification = text; }),
+          ...automationTools(automation, principal, activeSignal, text => { notification = text; }, publicAlias),
           ...extensionTools({
             runtime: extensionRuntime, managed: Boolean(resources),
             automation,
@@ -1052,8 +1073,9 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         });
         try {
           if (signal.aborted) throw abortError(signal);
-          await subagentSession.prompt(envelope, { expandPromptTemplates: false,
-            preflightResult: () => { if (signal.aborted) abort(); } });
+          await pool.runSelected(target.alias, approved, () => subagentSession!.prompt(envelope, {
+            expandPromptTemplates: false, preflightResult: () => { if (signal.aborted) abort(); },
+          }));
         } catch (error) {
           failure = error;
         } finally {
@@ -1063,7 +1085,8 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         }
 
         const turnError = signal.aborted ? abortError(signal)
-          : failure || assistantFailed ? modelTurnError(failure, assistantErrorMessage) : undefined;
+          : !failure && !assistantFailed ? undefined
+          : pool.restrictedId(target.alias) ? planError(assistantErrorMessage) : modelTurnError(failure, assistantErrorMessage);
         const errorCategory = turnError?.category;
         try { telemetry?.end({ version: 1, text: finalText }, errorCategory); }
         catch { /* Keep observation errors out of Pi. */ }
@@ -1071,7 +1094,8 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         const trimmed = finalText.trim();
         const notified = notification !== undefined;
         const noop = !errorCategory && Boolean(request.isTrigger) && !notified && (!trimmed || trimmed === '[NOOP]');
-        const summary = trimmed && trimmed !== '[NOOP]' ? trimmed
+        const summary = turnError?.detail === 'chatgpt_limit' ? 'Background task failed (ChatGPT usage limit).'
+          : trimmed && trimmed !== '[NOOP]' ? trimmed
           : errorCategory ? `Background task failed (${errorCategory}).` : 'Background task completed.';
         const recordInbox = !hooks?.isAwaited?.();
         const reportedToMain = !noop && recordBackgroundOutcome(store, request, subagentId,
@@ -1118,8 +1142,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     else if (shutdown.signal.aborted && !current.superseded) error = abortError(shutdown.signal);
     else if (failure || current.assistantFailed) {
       error = current.turn.subscriptionApproved
-        ? new AgentTurnError('model_error', /subscription_sharing_.*usage_limit_exceeded/.test(current.assistantErrorMessage ?? '')
-          ? 'chatgpt_limit' : 'chatgpt_unavailable')
+        ? planError(current.assistantErrorMessage)
         : modelTurnError(failure, current.assistantErrorMessage);
     } else if (!hasDelivery(output)) {
       error = new AgentTurnError('empty_turn');
@@ -1430,19 +1453,24 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     const principal = principalFor(turn);
     if (running.has(principal)) throw new AgentTurnError('capacity');
     const task = () => execute(delivery(turn, signal, principal, onEvent), principal);
-    const pending = (chatgpt && turn.subscriptionApproved && turn.model?.startsWith('openai/') && !turn.trigger
-      ? withSubscription(turn.model, task) : task()).finally(() => running.delete(principal));
+    const pending = pool.runSelected(turn.model ?? '', Boolean(turn.subscriptionApproved && !turn.trigger), task)
+      .finally(() => running.delete(principal));
     running.set(principal, pending);
     return pending;
   };
-  if (chatgpt && pool.subscriptionModels) run.subscription = {
-    account: chatgpt, models: pool.subscriptionModels,
-    async probe() {
-      const target = pool.select('openai/gpt-6.3-astra', 'low');
-      const result = await withSubscription(target.alias, () => modelRuntime.completeSimple(target.model, {
-        messages: [{ role: 'user', content: 'Reply with the single word OK.', timestamp: Date.now() }],
-      }, { reasoning: 'low', signal: AbortSignal.timeout(60_000) }));
-      return result.stopReason === 'stop' && result.content.some(item => item.type === 'text' && item.text.trim() === 'OK');
+  if (chatgpt) run.subscription = {
+    account: chatgpt, catalog: pool.ownerCatalog, restrictedId: pool.restrictedId,
+    async probe(background = false) {
+      const target = background ? pool.resolveAlias('heavy') : pool.select('chatgpt/gpt-6.3-astra', 'low');
+      if (pool.restrictedId(target.alias) !== 'chatgpt/gpt-6.3-astra') return false;
+      const task = 'Reply with the single word OK.';
+      const content = background ? formatSubagentEnvelope({ principalId: 'probe', source: 'subagent:probe',
+        task, modelAlias: target.alias, notifyOnComplete: false, allowedTools: [] }) : task;
+      const result = await pool.runSelected(target.alias, true, () => modelRuntime.completeSimple(
+        background ? pool.backgroundModel : target.model, {
+          messages: [{ role: 'user', content, timestamp: Date.now() }],
+        }, { reasoning: 'low', signal: AbortSignal.timeout(60_000) }));
+      return result.model === target.modelId && result.stopReason === 'stop' && result.content.some(item => item.type === 'text' && item.text.trim() === 'OK');
     },
   };
   run.resources = resources;
@@ -1462,7 +1490,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     if (shutdown.signal.aborted) return Promise.reject(new AgentTurnError('aborted'));
     if (signal.aborted) return Promise.reject(abortError(signal));
     const principal = request.principalId;
-    if (chatgpt && request.model?.startsWith('openai/')) throw new ModelSelectionError('Unknown model');
+    if (pool.restrictedId(request.model)) throw new ModelSelectionError('Unknown model');
     const selected = request.model ? pool.select(request.model, request.thinkingLevel) : undefined;
     if (running.has(principal)) return Promise.reject(new AgentTurnError('capacity'));
     const pending = (async () => {
@@ -1541,7 +1569,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     const principal = principalFor(turn);
     const entry = sessions.get(principal);
     const active = entry?.active;
-    if (turn.runtimeOwner || active?.first.turn.runtimeOwner) return;
+    if (turn.modelOwner || active?.first.turn.modelOwner || turn.runtimeOwner || active?.first.turn.runtimeOwner) return;
     if (turn.subscriptionApproved || active?.first.turn.subscriptionApproved) return;
     if (!entry?.session.isStreaming || !active?.canSteer || active.first.turn.trigger
       || active.steer || active.first.signal.aborted || signal.aborted) return;

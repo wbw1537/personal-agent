@@ -13,7 +13,7 @@ function pairingPage(proof) {
   if (!/^[\w-]{43}$/.test(proof)) throw Error();
   return `<!doctype html><meta charset="utf-8"><title>Personal Agent</title>
     <main lang="zh"><h1>连接 Personal Agent</h1>
-    <p>仅在自己的浏览器上继续。手动选择 ChatGPT 模型时，对话上下文会发送到 OpenAI 并使用你的订阅额度。</p>
+    <p>仅在自己的浏览器上继续。使用 ChatGPT 模型（包括指定该模型的子任务和自动化）时，对话上下文会发送到 OpenAI 并使用你的订阅额度。</p>
     <button>绑定此浏览器并打开控制台</button><p id="status"></p></main>
     <script>
       history.replaceState(null, '', '/');
@@ -37,10 +37,10 @@ function pairingPage(proof) {
 }
 
 async function main() {
-  if (['status', 'test', 'logout'].includes(action)) {
+  if (['status', 'test', 'test-background', 'logout'].includes(action)) {
     const { connected, models, astra, inference, remoteRevoked } = remote(action);
     console.log(JSON.stringify({ connected, models, astra, inference, remoteRevoked }));
-    if (remoteRevoked === false || action === 'test' && !inference) process.exitCode = 1;
+    if (remoteRevoked === false || action.startsWith('test') && !inference) process.exitCode = 1;
     return;
   }
   if (!['login', 'pair'].includes(action)) throw Error();

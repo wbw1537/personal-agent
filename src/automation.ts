@@ -453,7 +453,7 @@ export class AutomationStore {
     }
   }
 
-  upsertSchedule(principal: string, input: ScheduleInput) {
+  upsertSchedule(principal: string, input: ScheduleInput, allowModel?: (alias: string) => boolean) {
     return this.transaction(() => {
       const now = this.now();
       const id = scopedId(principal, input.id ?? uuid());
@@ -481,6 +481,7 @@ export class AutomationStore {
       check(input.model === undefined || modelAliasPattern.test(input.model), 'Invalid model alias.');
       check(input.inboxPolicy === undefined || inboxPolicies.includes(input.inboxPolicy), 'Invalid inboxPolicy.');
       const model = input.model ?? old?.model ?? null;
+      check(!model || !allowModel || allowModel(model), 'Model unavailable for this schedule.');
       const inheritContext = input.inheritContext !== undefined ? Number(input.inheritContext) : (old?.inherit_context ?? null);
       const inboxPolicy = input.inboxPolicy ?? old?.inbox_policy ?? null;
       const row = this.db.prepare(`
@@ -551,7 +552,7 @@ export class AutomationStore {
     }
   }
 
-  private saveRule(principal: string, input: TriggerRuleInput, now: number) {
+  private saveRule(principal: string, input: TriggerRuleInput, now: number, allowModel?: (alias: string) => boolean) {
     const id = scopedId(principal, input.id);
     const old = this.db.prepare('SELECT * FROM trigger_rules WHERE id = ?').get(id) as RuleRow | undefined;
     check(old || !this.db.prepare('SELECT 1 FROM trigger_rules WHERE principal = ? LIMIT 1 OFFSET 63').get(principal),
@@ -564,6 +565,7 @@ export class AutomationStore {
     check(input.inboxPolicy === undefined || inboxPolicies.includes(input.inboxPolicy), 'Invalid inboxPolicy.');
     const handler = validatedHandlerConfig(input, old);
     const model = input.model ?? old?.model ?? null;
+    check(!model || !allowModel || allowModel(model), 'Model unavailable for this rule.');
     const inheritContext = input.inheritContext !== undefined ? Number(input.inheritContext) : (old?.inherit_context ?? null);
     const inboxPolicy = input.inboxPolicy ?? old?.inbox_policy ?? null;
     const row = this.db.prepare(`
@@ -586,7 +588,7 @@ export class AutomationStore {
     return ruleView(row);
   }
 
-  upsertRule(principal: string, input: TriggerRuleInput) {
+  upsertRule(principal: string, input: TriggerRuleInput, allowModel?: (alias: string) => boolean) {
     check(idPattern.test(input.id), 'Invalid trigger rule ID.');
     check(triggerSourcePattern.test(input.source), 'Invalid trigger source.');
     const eventMatch = input.eventMatch.trim();
@@ -596,7 +598,7 @@ export class AutomationStore {
     return this.transaction(() => {
       const now = this.now();
       this.seed(principal, now);
-      return this.saveRule(principal, { ...input, eventMatch }, now);
+      return this.saveRule(principal, { ...input, eventMatch }, now, allowModel);
     });
   }
 
