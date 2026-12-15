@@ -115,6 +115,8 @@ test('owner-only discovery, real Pi Responses stream, optional Astra and unchang
       { headers: { 'Content-Type': 'text/event-stream' } });
   };
   const run = await piRunner({ HOMEVIEW_PI_PROVIDER: 'deepseek', HOMEVIEW_PI_MODEL: 'deepseek-flash',
+    HOMEVIEW_RUNTIME_PROXY:'http://127.0.0.1:1', HOMEVIEW_MCP_EXPOSURE:'codemode', CREDENTIALS_DIRECTORY:root,
+    HOMEVIEW_SANDBOX_URL:'http://127.0.0.1:1', HOMEVIEW_SANDBOX_TOKEN:'fixture-only-sandbox-token-test',
     HOMEVIEW_PI_API_KEY: 'fixture-key', HOMEVIEW_CHATGPT_DIR: dir, HOMEVIEW_PI_SESSION_DIR: join(root, 'sessions'),
     HOMEVIEW_MEMORY_DIR: join(root, 'memory'), HOMEVIEW_DEFAULT_PRINCIPAL: 'owner' });
   const origin = 'https://agent.test';
@@ -142,6 +144,18 @@ test('owner-only discovery, real Pi Responses stream, optional Astra and unchang
   const plain = await bootstrap(ordinary);
   assert.equal(plain.chatgpt, undefined);
   const config = await bootstrap(owner);
+  assert.equal(config.runtimeOwner,true);
+  assert.equal(plain.runtimeOwner,undefined);
+  const endpoint=base+'/v1/console/runtime';
+  const draft=await run.resources!.submit('agents/sample.json',{'agents/sample.json':JSON.stringify({
+    instructions:'Summarize',description:'Reader',allowedTools:[]})},AbortSignal.timeout(5000));
+  const body=JSON.stringify({id:draft.id,digest:draft.digest,action:'approve'});
+  for(const headers of [ordinary,{...common,Authorization:'Bearer '+bearer}]) {
+    assert.equal((await local(endpoint,{headers})).status,403);
+    assert.equal((await local(endpoint,{method:'POST',body,headers})).status,403);
+  }
+  assert.equal((await local(endpoint,{method:'POST',body,headers:owner})).status,200);
+  assert.equal((await local(endpoint,{method:'POST',body,headers:owner})).status,409);
   assert.deepEqual(config.routes, plain.routes);
   assert.deepEqual(config.presets, plain.presets);
   assert.deepEqual(config.models.map((m: any) => m.id), ['deepseek/deepseek-flash', 'openai/' + astra, 'openai/future-model']);

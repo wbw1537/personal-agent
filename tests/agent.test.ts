@@ -1421,3 +1421,39 @@ test('MCP servers validate HOMEVIEW_MCP_<NAME>_MAX_CONCURRENCY and serialize con
   assert.equal(totalCalls, 3);
   assert.equal(maxInFlight, 1);
 });
+
+test('owner resources reload in a live Pi episode, scoped external MCP in codemode and unpaired isolation',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'runtime-pi-'));
+  const requests:ModelRequest[]=[];
+  let calls=0;
+  const model=createServer(async (req,res)=>{
+    const message=await readJson(req) as ModelRequest;
+    requests.push(message);
+    if(message.messages.at(-1)?.role==='user' && latestUser(message).includes('call example')) {
+      return streamReply(res,undefined,[{name:'codemode',args:{code:'return await tools.mcp__demo__read({});'}}]);
+    }
+    return streamReply(res,'OK');
+  });
+  const run=await piRunner({...modelEnv(await listen(model)), HOMEVIEW_DEFAULT_PRINCIPAL:'owner',HOMEVIEW_PI_SESSION_DIR:dir,
+    HOMEVIEW_MCP_EXPOSURE:'codemode',HOMEVIEW_CHATGPT_DIR:join(dir,'chatgpt'), CREDENTIALS_DIRECTORY:dir,
+    HOMEVIEW_RUNTIME_PROXY:'http://127.0.0.1:1',HOMEVIEW_SANDBOX_URL:'http://127.0.0.1:1',HOMEVIEW_SANDBOX_TOKEN:'fixture-only-sandbox-token-test'});
+  t.after(async()=>{model.close();await run.close?.();await rm(dir,{recursive:true});});
+  const resources=run.resources!;
+  t.mock.method(resources.mcp as any,'connect',async()=>({
+    selected:[{name:'read',description:'Read example',inputSchema:{type:'object',properties:{}}}],
+    client:{close:async()=>{},callTool:async()=>{calls++;return {content:[{type:'text',text:'sample'}]};}},
+  }));
+  const ask=(text:string,runtimeOwner:boolean)=>run({...turn,request:'chat',text,runtimeOwner},AbortSignal.timeout(12000));
+  await ask('first',true);
+  assert.ok(requests[0]!.tools.some(t=>t.function.name==='runtime'));
+  const proposal=await resources.submit('mcp.json',{'mcp.json':JSON.stringify({
+    servers:{demo:{url:'https://example.com/mcp',tools:['read']}},
+  })},AbortSignal.timeout(1000));
+  await resources.decide({id:proposal.id,digest:proposal.digest,action:'approve'});
+  await ask('call example',true);
+  assert.equal(calls,1);
+  await ask('ordinary client',false);
+  assert.ok(!requests.at(-1)!.tools.some(t=>t.function.name==='runtime'));
+  const sys=requests.at(-1)!.messages.filter(m=>m.role==='system').map(m=>plainText(m.content)).join('');
+  assert.doesNotMatch(sys,/mcp__demo__read/);
+});

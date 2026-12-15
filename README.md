@@ -499,3 +499,20 @@ The container was pinned to llama.cpp digest
 Its model was [Qwen3-1.7B Q4_K_M](https://huggingface.co/ggml-org/Qwen3-1.7B-GGUF/blob/daeb8e2d528a760970442092f6bf1e55c3b659eb/Qwen3-1.7B-Q4_K_M.gguf)
 with SHA-256 `d2387ca2dbfee2ffabce7120d3770dadca0b293052bc2f0e138fdc940d9bc7b5`.
 The temporary local server used a 4096-token context with reasoning disabled.
+
+## Owner-managed runtime resources
+
+Set `HOMEVIEW_RUNTIME_PROXY` to the site HTTP CONNECT proxy. This opt-in requires codemode, the sandbox, a persistent private memory directory, mounted credentials and the existing ChatGPT owner pairing. The paired HTTPS Console can use any available model. A general bearer, trusted LAN session, trigger or unpaired device cannot approve or use the extra MCP connections. The standard six MCPs keep their deployment settings. Existing shared-principal transcripts and memory remain shared. Use discretion with sensitive tool results.
+
+Ask the main agent to use Bash to edit one draft under `/workspace/.agent/`. The single `runtime` tool takes an action and relative path. Use `status` for the catalog, `read` to get the published files, then `check` and `submit`. Only validated snapshots take effect. The next owner turn refreshes the Pi session against the same episode. A draft can be changed by sandbox jobs and is never live by itself. Publish one resource at a time. A stale request requires resubmission. Use `rollback` to propose the preceding published snapshot and update the draft separately if desired.
+
+| Path | Contents |
+| --- | --- |
+| `mcp.json` | Complete map such as `{"servers":{"docs":{"url":"https://example.org/mcp","tools":["search"],"auth":"bearer"}}}`. Omit auth for public HTTPS. Set enabled false to disconnect. Only named tools are registered in owner codemode. |
+| `skills/report/SKILL.md` | YAML front matter with name matching folder and description, followed by Markdown. The catalog includes metadata. Load instructions on demand with runtime read. |
+| `agents/reader.json` | `{"description":"Read reports","instructions":"Summarize evidence","allowedTools":["history_search"],"skills":["report"]}`. Optional model alias. Call spawn_subagent with agent set to reader. Task restrictions further narrow the role. |
+| `extensions/filter` | manifest.json and handler.js (QuickJS async function body). Use kind tool or handler, description and exact allowedTools. Check and activation run an isolated smoke test with empty input and mocked effects. Existing handlers keep their KV and schedule associations. |
+
+Files are limited to 48,000 serialized bytes per submission. Use lower-case names starting with a letter, then digits, letters or hyphens. Never place secrets or token-bearing URLs in files, tool arguments, prompts or metadata. Enter a new bearer only in the native owner approval dialog. Private files bind it to the name, exact endpoint and tool list. A site binding instead uses a credential name matching the server, no URL, and a private runtime-mcp-NAME.json under CREDENTIALS_DIRECTORY containing the administrator-approved URL, token and maximum tools. Only public HTTPS port 443 via the proxy is supported. No redirects, shell transports or automatic OAuth fallback.
+
+The Console polls /v1/console/runtime. Approval is single use and bound to the snapshot, owner, current revision and 15-minute expiry. The owner may explicitly delegate future timeout-only edits or role/skill description-only edits. Only those changes go to a separate tool-free model call with the narrowed diff. Uncertainty requires manual approval. Revoke in the panel. Changing destinations, permissions, executable code or skill bodies requires owner review. Disabling delegation does not disconnect an active service. The resource journal shares the extension SQLite transaction. Extension mutations through extension_manage are disabled in this mode, including confirmation flags and live tests. Use extension_call for published code. Existing schedules, triggers, history and KV retain their stores.

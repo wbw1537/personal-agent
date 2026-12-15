@@ -1,3 +1,4 @@
+import { RuntimePanel } from './RuntimePanel.tsx';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useA2uiSurfaces } from './a2ui.tsx';
 import { episodePage, HttpError, json, jsonPost, request, type A2uiActionMessage, type Auth, type Episode, type Message, type Proactive } from './api.ts';
@@ -366,6 +367,7 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
   return <div className="console">
     <header className="topbar">
       <Brand />
+      {bootstrap?.runtimeOwner && <RuntimePanel />}
       {bootstrap?.chatgpt && <button type="button" className="plan-refresh" disabled={refreshing || active}
         onClick={refreshModels}>{refreshing ? '正在刷新…' : bootstrap.chatgpt === 'connected'
           ? '刷新 ChatGPT 模型' : 'ChatGPT 不可用 · 重试'}</button>}

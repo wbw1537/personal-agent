@@ -273,10 +273,11 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     const isTurn = req.method === 'POST' && req.url === '/v1/turn';
     const isConsoleAuth = path === '/v1/console/auth';
     const isPair = req.method === 'POST' && path === '/v1/console/chatgpt/pair';
+    const isRuntime = path === '/v1/console/runtime' && (req.method === 'GET' || req.method === 'POST');
     const isBootstrap = req.method === 'GET' && path === '/v1/console/bootstrap';
     const isEpisodes = req.method === 'GET' && path === '/v1/console/episodes';
     const audioPath = isAudioPath(req.url) ? req.url : undefined;
-    if (!isOutbox && !outboxAudioId && !isCompact && !isTurn && !isConsoleAuth && !isPair && !isBootstrap && !isEpisodes
+    if (!isOutbox && !outboxAudioId && !isCompact && !isTurn && !isConsoleAuth && !isPair && !isRuntime && !isBootstrap && !isEpisodes
       && !(audioPath && req.method === 'POST')) {
       try {
         if (await serveConsole(req, res, path)) return;
@@ -356,10 +357,18 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     }
     const planCookie = req.headers.cookie?.match(/(?:^|;\s*)__Host-pa_plan=([\w-]{43})(?:;|$)/)?.[1];
     const owner = secureBrowser && plan?.account.owns(planCookie);
+    const runtimeOwner = Boolean(owner && cookieSession && run.resources);
+    if (isRuntime) {
+      if (!runtimeOwner || !run.resources || (isMutating && !origin)) return json(res,403,{error:'Owner required'});
+      if (!isMutating) return json(res,200,run.resources.status(true));
+      if (req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res,415,{error:'JSON required'});
+      try { return json(res,200,await run.resources.decide(await body(req,true))); }
+      catch { return json(res,409,{error:'Request expired, stale or validation failed'}); }
+    }
     if (isBootstrap) {
       if (!run.console) return json(res, 503, { error: 'Console unavailable' });
       const { timezone, lifecycle, models, presets, routes, a2ui } = run.console.bootstrap;
-      const bootstrap: ConsoleBootstrap = { principalId: defaultPrincipal, timezone, lifecycle,
+      const bootstrap: ConsoleBootstrap = { ...(runtimeOwner && {runtimeOwner:true}), principalId: defaultPrincipal, timezone, lifecycle,
         audioEnabled: Boolean(audio), models, presets, routes, a2ui };
       if (owner && plan) {
         try {
@@ -449,6 +458,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       if (turn.principalId && turn.principalId !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
       turn.principalId = defaultPrincipal;
     }
+    if (runtimeOwner && origin) (turn as Turn).runtimeOwner = true;
     if (plan && turn.model?.startsWith('openai/')) {
       if (!owner || !origin || !cookieSession) return json(res, 403, { error: 'Forbidden' });
       try {

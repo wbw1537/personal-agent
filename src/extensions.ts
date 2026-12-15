@@ -38,7 +38,7 @@ function check(condition: unknown, message: string): asserts condition {
 }
 
 export const forbiddenExtensionTools = new Set([
-  'extension_manage', 'compact_context', 'render_a2ui', 'speak', 'update_state', 'spawn_subagent', 'codemode',
+  'runtime', 'extension_manage', 'compact_context', 'render_a2ui', 'speak', 'update_state', 'spawn_subagent', 'codemode',
 ]);
 
 const safeBuiltinExtensionTools = new Set([
@@ -240,7 +240,7 @@ function validateManifest(raw: ExtensionManifest): { manifest: ExtensionManifest
 }
 
 export class ExtensionStore {
-  private readonly db: DatabaseSync;
+  readonly db: DatabaseSync;
   private closed = false;
 
   constructor(directory?: string, readonly now: () => number = Date.now) {
@@ -321,6 +321,7 @@ export class ExtensionStore {
   }
 
   private transaction<T>(fn: () => T): T {
+    if (this.db.isTransaction) return fn();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const value = fn();
@@ -823,6 +824,7 @@ export type ExtensionToolExecutor = (
   args: unknown,
   signal: AbortSignal,
   depth: number,
+  outerAllowedTools?: readonly string[],
 ) => Promise<unknown>;
 
 export type ExtensionExecutionReport = {
@@ -1092,7 +1094,7 @@ export class ExtensionRuntime {
           return { ok: true, dryRun: true, intercepted: true, tool: toolName };
         }
         const combined = AbortSignal.any([options.signal, callSignal]);
-        return this.executeTool(options.principal, toolName, args, combined, depth + 1);
+        return this.executeTool(options.principal, toolName, args, combined, depth + 1, effectiveAllowed);
       },
     }));
 

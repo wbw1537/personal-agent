@@ -18,6 +18,8 @@ const mutatingActions = new Set<string>(['save', 'activate', 'rollback', 'disabl
 
 export function extensionTools(options: {
   runtime: ExtensionRuntime;
+  managed?: boolean;
+  outerAllowedTools?: readonly string[];
   automation: AutomationStore;
   principal: string;
   signalForTurn: () => AbortSignal | undefined;
@@ -38,7 +40,7 @@ export function extensionTools(options: {
     defineTool({
       name: 'extension_manage',
       label: 'Manage extensions',
-      description: [
+      description: options.managed ? 'Inspect active extensions and run isolated tests. Use runtime for changes.' : [
         'Manage persistent sandboxed JavaScript extensions (QuickJS WASM) with per-extension persistent KV state.',
         'Read actions (list, get, runs, kv_list, test) work in any turn; write actions (save, activate, rollback, disable, enable, delete) are foreground-only.',
         'Extension code is the body of an async function with pre-bound `input`, `meta`, `state` (get/set/delete/cas/incr/list), and `tools` (ONLY tools explicitly listed in manifest.allowedTools).',
@@ -73,6 +75,9 @@ export function extensionTools(options: {
       }),
       async execute(_id, args) {
         return perform(async signal => {
+          if (options.managed && mutatingActions.has(args.action)) {
+            throw new ExtensionInputError('Use runtime to submit a reviewed extension change.');
+          }
           if (mutatingActions.has(args.action) && !canMutate()) {
             throw new ExtensionInputError(`extension_manage action "${args.action}" is foreground-only.`);
           }
@@ -144,8 +149,11 @@ export function extensionTools(options: {
                 input: testInput,
                 signal,
                 version: latest,
-                dryRun: canMutate() ? (args.dryRun ?? true) : true,
-                mockTools: args.mockTools,
+                dryRun: !options.managed && canMutate() ? (args.dryRun ?? true) : true,
+                mockTools: options.managed ? {
+                  ...Object.fromEntries((store.getExtension(principal,args.id,latest,false)?.selected?.manifest.allowedTools ?? []).map(t=>[t,{mock:true}])),
+                  ...args.mockTools,
+                } : args.mockTools,
                 timezone,
               });
             }
@@ -164,7 +172,7 @@ export function extensionTools(options: {
       async execute(_id, { id, input }) {
         return perform(async signal => {
           const report = await runtime.execute({
-            principal, extensionId: id, caller: 'tool', input, signal, timezone,
+            principal, extensionId: id, caller: 'tool', input, signal, timezone, outerAllowedTools: options.outerAllowedTools,
           });
           if (!report.ok) {
             throw new ExtensionInputError(report.error ?? `Extension "${id}" failed (${report.status}).`);
