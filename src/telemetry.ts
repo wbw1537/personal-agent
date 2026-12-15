@@ -126,20 +126,76 @@ const knownArguments: Record<string, readonly string[]> = {
   get_surface_state: [], codemode: ['code'], bash: ['command', 'timeout'], web_search: ['query', 'limit'],
   speak: ['text'], render_a2ui: ['messages'],
   compact_context: ['instructions', 'keepRecentTokens'],
-  spawn_subagent: ['task', 'model', 'contextBrief', 'notifyOnComplete', 'wait', 'waitTimeoutSeconds'],
+  spawn_subagent: ['task', 'model', 'contextBrief', 'notifyOnComplete', 'wait', 'waitTimeoutSeconds', 'allowedTools'],
   update_state: ['action', 'section', 'op', 'match', 'content'],
   history_search: ['query', 'episode_id', 'limit', 'after'],
-  schedule_upsert: ['id', 'name', 'kind', 'runAt', 'delaySeconds', 'cronExpr', 'intervalSeconds', 'timezone', 'prompt', 'priority', 'enabled', 'model', 'inheritContext', 'inboxPolicy'],
+  schedule_upsert: ['id', 'name', 'kind', 'runAt', 'delaySeconds', 'cronExpr', 'intervalSeconds', 'timezone', 'prompt', 'priority', 'enabled', 'model', 'inheritContext', 'inboxPolicy', 'handlerType', 'extensionId', 'extensionInput', 'fallbackPolicy', 'allowedTools'],
   schedule_list: ['includeDisabled'],
   schedule_delete: ['id'],
-  trigger_rule_upsert: ['id', 'source', 'eventMatch', 'mode', 'cooldownSeconds', 'dedupeWindowSeconds', 'priority', 'respectQuietHours', 'instruction', 'model', 'inheritContext', 'inboxPolicy'],
+  trigger_rule_upsert: ['id', 'source', 'eventMatch', 'mode', 'cooldownSeconds', 'dedupeWindowSeconds', 'priority', 'respectQuietHours', 'instruction', 'model', 'inheritContext', 'inboxPolicy', 'handlerType', 'extensionId', 'extensionInput', 'fallbackPolicy', 'allowedTools'],
   trigger_rule_list: [],
   trigger_rule_delete: ['id'],
   trigger_history_list: ['source', 'decision', 'limit'],
   attention_policy_get: [],
   attention_policy_set: ['quietStart', 'quietEnd', 'timezone', 'allowCriticalInQuiet', 'maxNotificationsPerHour', 'defaultSpeak', 'reset'],
   notify_user: ['urgency', 'title', 'text', 'speakText', 'channels', 'dedupeKey', 'dedupeWindowSeconds'],
+  extension_manage: ['action', 'id', 'version', 'code', 'manifest', 'changelog', 'confirmPrivileged', 'includeDisabled', 'includeCode', 'clearKv', 'input', 'replayTriggerEventId', 'dryRun', 'mockTools', 'prefix', 'limit'],
+  extension_call: ['id', 'input'],
 };
+
+export function observeExtensionRun(exporter: TelemetryExporter, info: {
+  principal: string;
+  extensionId: string;
+  caller: 'trigger' | 'schedule';
+  eventId: string;
+  source: string;
+  kind: string;
+}) {
+  const input = JSON.stringify({
+    extensionId: info.extensionId, caller: info.caller, eventId: info.eventId, source: info.source, kind: info.kind,
+  });
+  const root = exporter.start('extension-run', {
+    'user.id': info.principal, 'session.id': info.principal, 'langfuse.user.id': info.principal, 'langfuse.session.id': info.principal,
+    'langfuse.trace.name': 'homeview-extension',
+    'langfuse.trace.tags': ['homeview', 'extension', info.caller],
+    'langfuse.observation.type': 'span',
+    'homeview.extension.id': info.extensionId,
+    'homeview.extension.caller': info.caller,
+    'langfuse.trace.input': input,
+    'langfuse.observation.input': input,
+  });
+  return {
+    finish(outcome: {
+      ok: boolean;
+      status?: string;
+      action?: string;
+      version?: number;
+      durationMs: number;
+      rolledBackTo?: number;
+      circuitOpened?: boolean;
+      error?: string;
+    }) {
+      root.end({
+        'homeview.extension.duration_ms': outcome.durationMs,
+        ...(outcome.version !== undefined && { 'homeview.extension.version': outcome.version }),
+        ...(outcome.action && { 'homeview.extension.action': outcome.action }),
+        ...(outcome.status && { 'homeview.extension.status': outcome.status }),
+        ...(outcome.rolledBackTo !== undefined && { 'homeview.extension.rolled_back_to': outcome.rolledBackTo }),
+        ...(outcome.circuitOpened !== undefined && { 'homeview.extension.circuit_opened': outcome.circuitOpened }),
+        'langfuse.observation.output': JSON.stringify({
+          ok: outcome.ok,
+          ...(outcome.action && { action: outcome.action }),
+          ...(outcome.status && { status: outcome.status }),
+          ...(outcome.version !== undefined && { version: outcome.version }),
+          durationMs: outcome.durationMs,
+          ...(outcome.rolledBackTo !== undefined && { rolledBackTo: outcome.rolledBackTo }),
+          ...(outcome.circuitOpened !== undefined && { circuitOpened: outcome.circuitOpened }),
+          ...(outcome.error && { error: outcome.error }),
+        }),
+      }, !outcome.ok);
+    },
+  };
+}
 
 export function observeReflection(exporter: TelemetryExporter, info: {
   principal: string;

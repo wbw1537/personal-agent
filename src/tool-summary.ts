@@ -54,6 +54,8 @@ export function toolSummary(tool: string, input: unknown): string | undefined {
       ? '[redacted]' : safePreview(args.command);
     case 'web_search': return safePreview(args.query);
     case 'spawn_subagent': return safePreview([args.model, args.task].filter(part => typeof part === 'string').join(' · '));
+    case 'extension_manage': return safePreview([args.action, args.id].filter(part => typeof part === 'string').join(' '));
+    case 'extension_call': return safePreview(args.id);
     default: return tool.startsWith('mcp__ha__') ? safePreview(homeAssistantSummary(args)) : undefined;
   }
 }

@@ -2,7 +2,7 @@ import { defineTool } from '@earendil-works/pi-coding-agent';
 import Type from 'typebox';
 import type { TProperties } from 'typebox';
 import { automationError, type AutomationStore, ruleModes, scheduleKinds } from './automation.js';
-import { inboxPolicies, proactiveChannels, triggerDecisions, urgencies } from './contract.js';
+import { fallbackPolicies, handlerTypes, inboxPolicies, proactiveChannels, triggerDecisions, urgencies } from './contract.js';
 
 const object = <T extends TProperties>(properties: T) =>
   Type.Object(properties, { additionalProperties: false });
@@ -11,6 +11,10 @@ const id = string(160);
 const timezone = string(64);
 const urgency = Type.Union(urgencies.map(value => Type.Literal(value)));
 const inboxPolicy = Type.Union(inboxPolicies.map(value => Type.Literal(value)));
+const handlerType = Type.Union(handlerTypes.map(value => Type.Literal(value)));
+const fallbackPolicy = Type.Union(fallbackPolicies.map(value => Type.Literal(value)));
+const allowedTools = Type.Array(string(129), { maxItems: 64 });
+const extensionInput = Type.Record(Type.String(), Type.Unknown());
 const source = Type.String({ minLength: 1, maxLength: 32, pattern: '^[a-z][a-z0-9_-]{0,31}$' });
 const decision = Type.Union(triggerDecisions.map(value => Type.Literal(value)));
 const result = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data) }], details: {} });
@@ -25,14 +29,19 @@ export function automationTools(store: AutomationStore, principal: string, signa
   }
   return [
     defineTool({
-      name: 'schedule_upsert', label: 'Save schedule', description: 'Create or update a one-shot, interval or cron schedule. Set enabled false to pause it.',
+      name: 'schedule_upsert', label: 'Save schedule', description: 'Create or update a one-shot, interval or cron schedule. Set handlerType="extension" with extensionId to run a saved extension without waking the LLM (optional fallbackPolicy & allowedTools). Set enabled false to pause it.',
       parameters: object({
         id: Type.Optional(id), name: string(160), kind: Type.Union(scheduleKinds.map(value => Type.Literal(value))),
         runAt: Type.Optional(string(64)), delaySeconds: Type.Optional(Type.Integer({ minimum: 10 })),
         cronExpr: Type.Optional(string(256)), intervalSeconds: Type.Optional(Type.Integer({ minimum: 60 })),
-        timezone: Type.Optional(timezone), prompt: string(1000), priority: Type.Optional(urgency), enabled: Type.Optional(Type.Boolean()),
+        timezone: Type.Optional(timezone), prompt: Type.Optional(string(1000, 0)), priority: Type.Optional(urgency), enabled: Type.Optional(Type.Boolean()),
         model: Type.Optional(string(64)), inheritContext: Type.Optional(Type.Boolean({ description: 'Legacy storage field. Schedules run in isolated sessions.' })),
         inboxPolicy: Type.Optional(inboxPolicy),
+        handlerType: Type.Optional(handlerType),
+        extensionId: Type.Optional(string(64)),
+        extensionInput: Type.Optional(extensionInput),
+        fallbackPolicy: Type.Optional(fallbackPolicy),
+        allowedTools: Type.Optional(allowedTools),
       }),
       async execute(_id, input) { return perform(() => store.upsertSchedule(principal, input)); },
     }),
@@ -47,7 +56,7 @@ export function automationTools(store: AutomationStore, principal: string, signa
       async execute(_id, input) { return perform(() => store.deleteSchedule(principal, input.id)); },
     }),
     defineTool({
-      name: 'trigger_rule_upsert', label: 'Save trigger rule', description: 'Configure how to handle an event. Use off to pause, observe to audit, or auto to act.',
+      name: 'trigger_rule_upsert', label: 'Save trigger rule', description: 'Configure how to handle an event. Use off to pause, observe to audit, or auto to act. Set handlerType="extension" with extensionId for deterministic zero-LLM handling with optional escalate, fallbackPolicy, and allowedTools.',
       parameters: object({
         id, source, eventMatch: string(256), mode: Type.Union(ruleModes.map(value => Type.Literal(value))),
         cooldownSeconds: Type.Optional(Type.Integer({ minimum: 0, maximum: 86400 })),
@@ -55,6 +64,11 @@ export function automationTools(store: AutomationStore, principal: string, signa
         priority: Type.Optional(urgency), respectQuietHours: Type.Optional(Type.Boolean()), instruction: Type.Optional(string(1000, 0)),
         model: Type.Optional(string(64)), inheritContext: Type.Optional(Type.Boolean({ description: 'Legacy storage field. Triggers run in isolated sessions.' })),
         inboxPolicy: Type.Optional(inboxPolicy),
+        handlerType: Type.Optional(handlerType),
+        extensionId: Type.Optional(string(64)),
+        extensionInput: Type.Optional(extensionInput),
+        fallbackPolicy: Type.Optional(fallbackPolicy),
+        allowedTools: Type.Optional(allowedTools),
       }),
       async execute(_id, input) { return perform(() => store.upsertRule(principal, input)); },
     }),

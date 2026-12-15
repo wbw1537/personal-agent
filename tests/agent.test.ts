@@ -24,7 +24,8 @@ import { loadMcpConfigFromEnv } from '../src/mcp.js';
 import { webSearchToolFromEnv } from '../src/web-search.js';
 import type { Runner, TurnStreamEvent } from '../src/contract.js';
 
-const staticTools = ['attention_policy_get', 'attention_policy_set', 'compact_context', 'get_surface_state',
+const staticTools = ['attention_policy_get', 'attention_policy_set', 'compact_context', 'extension_call',
+  'extension_manage', 'get_surface_state',
   'history_search', 'notify_user',
   'render_a2ui', 'schedule_delete', 'schedule_list', 'schedule_upsert', 'spawn_subagent', 'speak',
   'trigger_history_list', 'trigger_rule_delete', 'trigger_rule_list', 'trigger_rule_upsert', 'update_state'];

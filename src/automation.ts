@@ -4,8 +4,10 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import type { AudioProxy } from './audio.js';
-import { inboxPolicies, modelAliasPattern, principalPattern, triggerSourcePattern, type InboxPolicy, type ProactiveChannel, type ProactiveEvent,
+import { fallbackPolicies, handlerTypes, inboxPolicies, modelAliasPattern, principalPattern, triggerSourcePattern,
+  type FallbackPolicy, type HandlerType, type InboxPolicy, type ProactiveChannel, type ProactiveEvent,
   type TriggerDecision, type TriggerResponse, type TriggerSource, type Urgency } from './contract.js';
+import { extensionIdPattern, toolPatternRegex } from './extensions.js';
 import { defaultTimezone, localTimeFormatter, localTimeParts, nextCronOccurrence } from './cron.js';
 import { initializeFile } from './private-storage.js';
 
@@ -32,9 +34,11 @@ export const scheduleKinds = ['once', 'interval', 'cron'] as const;
 type ScheduleKind = typeof scheduleKinds[number];
 export type ScheduleInput = {
   id?: string; name: string; kind: ScheduleKind; runAt?: string; delaySeconds?: number;
-  cronExpr?: string; intervalSeconds?: number; timezone?: string; prompt: string;
+  cronExpr?: string; intervalSeconds?: number; timezone?: string; prompt?: string;
   priority?: Urgency; enabled?: boolean; model?: string; inheritContext?: boolean;
   inboxPolicy?: InboxPolicy;
+  handlerType?: HandlerType; extensionId?: string; extensionInput?: Record<string, unknown>;
+  fallbackPolicy?: FallbackPolicy; allowedTools?: string[];
 };
 type ScheduleRow = {
   id: string; principal: string; name: string; kind: ScheduleKind; run_at_ms: number;
@@ -42,6 +46,8 @@ type ScheduleRow = {
   priority: Urgency; enabled: number; last_fired_at_ms: number | null; fire_count: number;
   created_at_ms: number; updated_at_ms: number; model: string | null; inherit_context: number | null;
   inbox_policy: InboxPolicy | null;
+  handler_type: HandlerType; extension_id: string | null; extension_input_json: string | null;
+  fallback_policy: FallbackPolicy; allowed_tools_json: string | null;
 };
 
 function scheduleView(row: ScheduleRow) {
@@ -53,6 +59,11 @@ function scheduleView(row: ScheduleRow) {
     ...(row.model !== null && { model: row.model }),
     ...(row.inherit_context !== null && { inheritContext: Boolean(row.inherit_context) }),
     ...(row.inbox_policy !== null && { inboxPolicy: row.inbox_policy }),
+    ...(row.handler_type !== 'agent' && { handlerType: row.handler_type }),
+    ...(row.extension_id !== null && { extensionId: row.extension_id }),
+    ...(row.extension_input_json !== null && { extensionInput: JSON.parse(row.extension_input_json) }),
+    ...(row.fallback_policy !== 'none' && { fallbackPolicy: row.fallback_policy }),
+    ...(row.allowed_tools_json !== null && { allowedTools: JSON.parse(row.allowed_tools_json) as string[] }),
     ...(row.last_fired_at_ms !== null && { lastFiredAt: iso(row.last_fired_at_ms) }),
     fireCount: row.fire_count, createdAt: iso(row.created_at_ms), updatedAt: iso(row.updated_at_ms),
   };
@@ -64,12 +75,16 @@ export type TriggerRuleInput = {
   cooldownSeconds?: number; dedupeWindowSeconds?: number; priority?: Urgency;
   respectQuietHours?: boolean; instruction?: string; model?: string; inheritContext?: boolean;
   inboxPolicy?: InboxPolicy;
+  handlerType?: HandlerType; extensionId?: string; extensionInput?: Record<string, unknown>;
+  fallbackPolicy?: FallbackPolicy; allowedTools?: string[];
 };
 type RuleRow = {
   id: string; principal: string; source: TriggerSource; event_match: string; mode: TriggerRuleInput['mode'];
   cooldown_seconds: number; dedupe_window_seconds: number; priority: Urgency; respect_quiet_hours: number;
   instruction: string; last_fired_at_ms: number | null; created_at_ms: number; updated_at_ms: number;
   model: string | null; inherit_context: number | null; inbox_policy: InboxPolicy | null;
+  handler_type: HandlerType; extension_id: string | null; extension_input_json: string | null;
+  fallback_policy: FallbackPolicy; allowed_tools_json: string | null;
 };
 const bootstrapRules: TriggerRuleInput[] = [
   { id: 'codex.ticket_terminal', source: 'codex', eventMatch: 'ticket.*', mode: 'auto',
@@ -88,6 +103,11 @@ function ruleView(row: RuleRow) {
     ...(row.model !== null && { model: row.model }),
     ...(row.inherit_context !== null && { inheritContext: Boolean(row.inherit_context) }),
     ...(row.inbox_policy !== null && { inboxPolicy: row.inbox_policy }),
+    ...(row.handler_type !== 'agent' && { handlerType: row.handler_type }),
+    ...(row.extension_id !== null && { extensionId: row.extension_id }),
+    ...(row.extension_input_json !== null && { extensionInput: JSON.parse(row.extension_input_json) }),
+    ...(row.fallback_policy !== 'none' && { fallbackPolicy: row.fallback_policy }),
+    ...(row.allowed_tools_json !== null && { allowedTools: JSON.parse(row.allowed_tools_json) as string[] }),
     ...(row.last_fired_at_ms !== null && { lastFiredAt: iso(row.last_fired_at_ms) }),
     createdAt: iso(row.created_at_ms), updatedAt: iso(row.updated_at_ms),
   };
@@ -104,6 +124,8 @@ type EventRow = {
 export type TriggerJob = {
   event: EventInput; eventId: string; ruleId?: string; instruction?: string; schedulePrompt?: string; timezone?: string;
   priority: Urgency; respectQuietHours: boolean; model?: string; inboxPolicy?: InboxPolicy;
+  handlerType?: HandlerType; extensionId?: string; extensionInput?: Record<string, unknown>;
+  fallbackPolicy?: FallbackPolicy; allowedTools?: string[];
 };
 type Admission = { response: TriggerResponse; job?: TriggerJob };
 
@@ -152,6 +174,45 @@ function outboxView(row: OutboxRow): ProactiveEvent {
     ...(row.audio_mime !== null && row.audio_data !== null && { audio: { mime: row.audio_mime, data: row.audio_data } }),
     channels: JSON.parse(row.channels_json), quietDowngraded: Boolean(row.quiet_downgraded), createdAt: iso(row.created_at_ms),
   };
+}
+
+function validatedHandlerConfig(input: {
+  handlerType?: HandlerType; extensionId?: string; extensionInput?: Record<string, unknown>;
+  fallbackPolicy?: FallbackPolicy; allowedTools?: string[];
+}, old?: {
+  handler_type: HandlerType; extension_id: string | null; extension_input_json: string | null;
+  fallback_policy: FallbackPolicy; allowed_tools_json: string | null;
+}) {
+  const handlerType = input.handlerType ?? old?.handler_type ?? 'agent';
+  check(handlerTypes.includes(handlerType), 'Invalid handlerType.');
+  const fallbackPolicy = input.fallbackPolicy ?? old?.fallback_policy ?? 'none';
+  check(fallbackPolicies.includes(fallbackPolicy), 'Invalid fallbackPolicy.');
+  const extensionId = handlerType === 'extension'
+    ? (input.extensionId ?? old?.extension_id ?? null)
+    : (input.extensionId !== undefined ? null : (handlerType === 'agent' ? null : old?.extension_id ?? null));
+  if (handlerType === 'extension') {
+    check(extensionId !== null && extensionIdPattern.test(extensionId), 'handlerType "extension" requires a valid extensionId.');
+  }
+  let extensionInputJson: string | null;
+  if (input.extensionInput !== undefined) {
+    const serialized = JSON.stringify(input.extensionInput);
+    check(serialized && Buffer.byteLength(serialized) <= 4096, 'extensionInput must be at most 4096 UTF-8 bytes.');
+    extensionInputJson = serialized;
+  } else {
+    extensionInputJson = handlerType === 'extension' ? (old?.extension_input_json ?? null) : null;
+  }
+  let allowedToolsJson: string | null;
+  if (input.allowedTools !== undefined) {
+    check(Array.isArray(input.allowedTools) && input.allowedTools.length <= 64, 'allowedTools must contain at most 64 entries.');
+    const cleaned = [...new Set(input.allowedTools)];
+    for (const tool of cleaned) {
+      check(typeof tool === 'string' && toolPatternRegex.test(tool), `Invalid tool pattern "${tool}" in allowedTools.`);
+    }
+    allowedToolsJson = cleaned.length ? JSON.stringify(cleaned) : null;
+  } else {
+    allowedToolsJson = old?.allowed_tools_json ?? null;
+  }
+  return { handlerType, extensionId, extensionInputJson, fallbackPolicy, allowedToolsJson };
 }
 
 function validatedTimezone(timezone: string) {
@@ -290,6 +351,16 @@ export class AutomationStore {
       if (!scheduleCols.has('inbox_policy')) {
         this.db.exec("ALTER TABLE schedules ADD COLUMN inbox_policy TEXT CHECK(inbox_policy IN ('always','on_failure','never'))");
       }
+      if (!scheduleCols.has('handler_type')) {
+        this.db.exec("ALTER TABLE schedules ADD COLUMN handler_type TEXT NOT NULL DEFAULT 'agent' CHECK(handler_type IN ('agent','extension'))");
+      }
+      if (!scheduleCols.has('extension_id')) this.db.exec('ALTER TABLE schedules ADD COLUMN extension_id TEXT');
+      if (!scheduleCols.has('extension_input_json')) this.db.exec('ALTER TABLE schedules ADD COLUMN extension_input_json TEXT');
+      if (!scheduleCols.has('fallback_policy')) {
+        this.db.exec("ALTER TABLE schedules ADD COLUMN fallback_policy TEXT NOT NULL DEFAULT 'none' CHECK(fallback_policy IN ('none','escalate_agent','notify_template'))");
+      }
+      if (!scheduleCols.has('allowed_tools_json')) this.db.exec('ALTER TABLE schedules ADD COLUMN allowed_tools_json TEXT');
+
       const ruleCols = columns('trigger_rules');
       if (!ruleCols.has('model')) this.db.exec('ALTER TABLE trigger_rules ADD COLUMN model TEXT');
       if (!ruleCols.has('inherit_context')) {
@@ -298,6 +369,15 @@ export class AutomationStore {
       if (!ruleCols.has('inbox_policy')) {
         this.db.exec("ALTER TABLE trigger_rules ADD COLUMN inbox_policy TEXT CHECK(inbox_policy IN ('always','on_failure','never'))");
       }
+      if (!ruleCols.has('handler_type')) {
+        this.db.exec("ALTER TABLE trigger_rules ADD COLUMN handler_type TEXT NOT NULL DEFAULT 'agent' CHECK(handler_type IN ('agent','extension'))");
+      }
+      if (!ruleCols.has('extension_id')) this.db.exec('ALTER TABLE trigger_rules ADD COLUMN extension_id TEXT');
+      if (!ruleCols.has('extension_input_json')) this.db.exec('ALTER TABLE trigger_rules ADD COLUMN extension_input_json TEXT');
+      if (!ruleCols.has('fallback_policy')) {
+        this.db.exec("ALTER TABLE trigger_rules ADD COLUMN fallback_policy TEXT NOT NULL DEFAULT 'none' CHECK(fallback_policy IN ('none','escalate_agent','notify_template'))");
+      }
+      if (!ruleCols.has('allowed_tools_json')) this.db.exec('ALTER TABLE trigger_rules ADD COLUMN allowed_tools_json TEXT');
       const ruleTableSql = (this.db.prepare(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'trigger_rules'",
       ).get() as { sql?: string } | undefined)?.sql ?? '';
@@ -315,16 +395,20 @@ export class AutomationStore {
               instruction TEXT NOT NULL CHECK(length(instruction) <= 1000), last_fired_at_ms INTEGER,
               created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
               model TEXT, inherit_context INTEGER CHECK(inherit_context IN (0,1)),
-              inbox_policy TEXT CHECK(inbox_policy IN ('always','on_failure','never'))
+              inbox_policy TEXT CHECK(inbox_policy IN ('always','on_failure','never')),
+              handler_type TEXT NOT NULL DEFAULT 'agent' CHECK(handler_type IN ('agent','extension')),
+              extension_id TEXT, extension_input_json TEXT,
+              fallback_policy TEXT NOT NULL DEFAULT 'none' CHECK(fallback_policy IN ('none','escalate_agent','notify_template')),
+              allowed_tools_json TEXT
             ) STRICT;
             INSERT INTO trigger_rules_migrated (
               id, principal, source, event_match, mode, cooldown_seconds, dedupe_window_seconds,
               priority, respect_quiet_hours, instruction, last_fired_at_ms, created_at_ms, updated_at_ms,
-              model, inherit_context, inbox_policy
+              model, inherit_context, inbox_policy, handler_type, extension_id, extension_input_json, fallback_policy, allowed_tools_json
             ) SELECT
               id, principal, source, event_match, mode, cooldown_seconds, dedupe_window_seconds,
               priority, respect_quiet_hours, instruction, last_fired_at_ms, created_at_ms, updated_at_ms,
-              model, inherit_context, inbox_policy
+              model, inherit_context, inbox_policy, handler_type, extension_id, extension_input_json, fallback_policy, allowed_tools_json
             FROM trigger_rules;
             DROP TABLE trigger_rules;
             ALTER TABLE trigger_rules_migrated RENAME TO trigger_rules;
@@ -375,10 +459,16 @@ export class AutomationStore {
       const id = scopedId(principal, input.id ?? uuid());
       check(input.id === undefined || idPattern.test(input.id), 'Invalid schedule ID.');
       check(input.name.trim().length > 0 && input.name.length <= 160, 'Schedule name must contain 1 to 160 characters.');
-      check(input.prompt.trim().length > 0 && input.prompt.length <= 1000, 'Schedule prompt must contain 1 to 1000 characters.');
       const old = this.db.prepare('SELECT * FROM schedules WHERE id = ?').get(id) as ScheduleRow | undefined;
       check(old || !this.db.prepare('SELECT 1 FROM schedules WHERE principal = ? LIMIT 1 OFFSET 127').get(principal),
         'Schedule limit reached (128).');
+      const handler = validatedHandlerConfig(input, old);
+      const prompt = input.prompt ?? old?.prompt ?? '';
+      if (handler.handlerType === 'agent') {
+        check(prompt.trim().length > 0 && prompt.length <= 1000, 'Schedule prompt must contain 1 to 1000 characters.');
+      } else {
+        check(prompt.length <= 1000, 'Schedule prompt must be at most 1000 characters.');
+      }
       const timezone = validatedTimezone(input.timezone ?? old?.timezone ?? defaultTimezone);
       const cronExpr = input.kind === 'cron' ? input.cronExpr ?? old?.cron_expr ?? null : null;
       const intervalSeconds = input.kind === 'interval' ? input.intervalSeconds ?? old?.interval_seconds ?? null : null;
@@ -395,14 +485,20 @@ export class AutomationStore {
       const inboxPolicy = input.inboxPolicy ?? old?.inbox_policy ?? null;
       const row = this.db.prepare(`
         INSERT INTO schedules (id, principal, name, kind, run_at_ms, cron_expr, interval_seconds, timezone, prompt, priority,
-          enabled, created_at_ms, updated_at_ms, model, inherit_context, inbox_policy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          enabled, created_at_ms, updated_at_ms, model, inherit_context, inbox_policy,
+          handler_type, extension_id, extension_input_json, fallback_policy, allowed_tools_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, run_at_ms=excluded.run_at_ms, cron_expr=excluded.cron_expr,
           interval_seconds=excluded.interval_seconds, timezone=excluded.timezone, prompt=excluded.prompt,
           priority=excluded.priority, enabled=excluded.enabled, updated_at_ms=excluded.updated_at_ms,
-          model=excluded.model, inherit_context=excluded.inherit_context, inbox_policy=excluded.inbox_policy RETURNING *
-      `).get(id, principal, input.name, input.kind, runAt, cronExpr, intervalSeconds, timezone, input.prompt,
+          model=excluded.model, inherit_context=excluded.inherit_context, inbox_policy=excluded.inbox_policy,
+          handler_type=excluded.handler_type, extension_id=excluded.extension_id,
+          extension_input_json=excluded.extension_input_json, fallback_policy=excluded.fallback_policy,
+          allowed_tools_json=excluded.allowed_tools_json RETURNING *
+      `).get(id, principal, input.name, input.kind, runAt, cronExpr, intervalSeconds, timezone, prompt,
         input.priority ?? old?.priority ?? 'normal', Number(input.enabled ?? (old ? Boolean(old.enabled) : true)),
-        now, now, model, inheritContext, inboxPolicy) as ScheduleRow;
+        now, now, model, inheritContext, inboxPolicy,
+        handler.handlerType, handler.extensionId, handler.extensionInputJson, handler.fallbackPolicy, handler.allowedToolsJson) as ScheduleRow;
       return scheduleView(row);
     });
   }
@@ -438,7 +534,13 @@ export class AutomationStore {
       return this.recordAdmission({
         principal: schedule.principal, source: 'schedule', kind: 'schedule.fired', priority: schedule.priority,
         summary: schedule.name, payload: { scheduleId: externalId(id), name: schedule.name, runAt: iso(schedule.run_at_ms) },
-      }, now, schedule.prompt, schedule.timezone, schedule.model ?? undefined, schedule.inbox_policy ?? undefined);
+      }, now, schedule.prompt, schedule.timezone, schedule.model ?? undefined, schedule.inbox_policy ?? undefined, {
+        handlerType: schedule.handler_type,
+        extensionId: schedule.extension_id ?? undefined,
+        extensionInput: schedule.extension_input_json ? JSON.parse(schedule.extension_input_json) : undefined,
+        fallbackPolicy: schedule.fallback_policy,
+        allowedTools: schedule.allowed_tools_json ? JSON.parse(schedule.allowed_tools_json) : undefined,
+      });
     });
   }
 
@@ -460,21 +562,27 @@ export class AutomationStore {
     check(Number.isInteger(dedupe) && dedupe >= 0 && dedupe <= 86400, 'Dedupe window must be 0 to 86400 seconds.');
     check(input.model === undefined || modelAliasPattern.test(input.model), 'Invalid model alias.');
     check(input.inboxPolicy === undefined || inboxPolicies.includes(input.inboxPolicy), 'Invalid inboxPolicy.');
+    const handler = validatedHandlerConfig(input, old);
     const model = input.model ?? old?.model ?? null;
     const inheritContext = input.inheritContext !== undefined ? Number(input.inheritContext) : (old?.inherit_context ?? null);
     const inboxPolicy = input.inboxPolicy ?? old?.inbox_policy ?? null;
     const row = this.db.prepare(`
       INSERT INTO trigger_rules (id, principal, source, event_match, mode, cooldown_seconds, dedupe_window_seconds,
-        priority, respect_quiet_hours, instruction, created_at_ms, updated_at_ms, model, inherit_context, inbox_policy)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        priority, respect_quiet_hours, instruction, created_at_ms, updated_at_ms, model, inherit_context, inbox_policy,
+        handler_type, extension_id, extension_input_json, fallback_policy, allowed_tools_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET source=excluded.source, event_match=excluded.event_match, mode=excluded.mode,
         cooldown_seconds=excluded.cooldown_seconds, dedupe_window_seconds=excluded.dedupe_window_seconds, priority=excluded.priority,
         respect_quiet_hours=excluded.respect_quiet_hours, instruction=excluded.instruction, updated_at_ms=excluded.updated_at_ms,
-        model=excluded.model, inherit_context=excluded.inherit_context, inbox_policy=excluded.inbox_policy
+        model=excluded.model, inherit_context=excluded.inherit_context, inbox_policy=excluded.inbox_policy,
+        handler_type=excluded.handler_type, extension_id=excluded.extension_id,
+        extension_input_json=excluded.extension_input_json, fallback_policy=excluded.fallback_policy,
+        allowed_tools_json=excluded.allowed_tools_json
       RETURNING *
     `).get(id, principal, input.source, input.eventMatch, input.mode, cooldown, dedupe, input.priority ?? old?.priority ?? 'normal',
       Number(input.respectQuietHours ?? (old ? Boolean(old.respect_quiet_hours) : true)),
-      input.instruction ?? old?.instruction ?? '', now, now, model, inheritContext, inboxPolicy) as RuleRow;
+      input.instruction ?? old?.instruction ?? '', now, now, model, inheritContext, inboxPolicy,
+      handler.handlerType, handler.extensionId, handler.extensionInputJson, handler.fallbackPolicy, handler.allowedToolsJson) as RuleRow;
     return ruleView(row);
   }
 
@@ -512,7 +620,10 @@ export class AutomationStore {
   }
 
   private recordAdmission(event: EventInput, now: number, schedulePrompt?: string, timezone?: string,
-    scheduleModel?: string, scheduleInboxPolicy?: InboxPolicy): Admission {
+    scheduleModel?: string, scheduleInboxPolicy?: InboxPolicy, scheduleHandler?: {
+      handlerType?: HandlerType; extensionId?: string; extensionInput?: Record<string, unknown>;
+      fallbackPolicy?: FallbackPolicy; allowedTools?: string[];
+    }): Admission {
     this.seed(event.principal, now);
     const rules = this.db.prepare('SELECT * FROM trigger_rules WHERE principal = ? AND source = ? ORDER BY id')
       .all(event.principal, event.source) as RuleRow[];
@@ -551,12 +662,35 @@ export class AutomationStore {
     const accepted = decision === 'queued_auto';
     const model = scheduleModel ?? rule?.model ?? undefined;
     const inboxPolicy = scheduleInboxPolicy ?? rule?.inbox_policy ?? undefined;
+    const handlerType = scheduleHandler?.handlerType ?? rule?.handler_type ?? 'agent';
+    const extensionId = scheduleHandler?.extensionId ?? rule?.extension_id ?? undefined;
+    const extensionInput = scheduleHandler?.extensionInput
+      ?? (rule?.extension_input_json ? JSON.parse(rule.extension_input_json) as Record<string, unknown> : undefined);
+    const fallbackPolicy = scheduleHandler?.fallbackPolicy ?? rule?.fallback_policy ?? 'none';
+    const allowedTools = scheduleHandler?.allowedTools
+      ?? (rule?.allowed_tools_json ? JSON.parse(rule.allowed_tools_json) as string[] : undefined);
     return {
       response: { accepted, decision, ruleId, eventId },
       ...(accepted && { job: { event, eventId, ruleId, schedulePrompt, timezone, instruction: rule?.instruction,
         priority: event.priority ?? rule?.priority ?? 'normal', respectQuietHours: !rule || Boolean(rule.respect_quiet_hours),
         ...(model !== undefined && { model }),
-        ...(inboxPolicy !== undefined && { inboxPolicy }) } }),
+        ...(inboxPolicy !== undefined && { inboxPolicy }),
+        ...(handlerType !== 'agent' && { handlerType }),
+        ...(extensionId !== undefined && { extensionId }),
+        ...(extensionInput !== undefined && { extensionInput }),
+        ...(fallbackPolicy !== 'none' && { fallbackPolicy }),
+        ...(allowedTools !== undefined && { allowedTools }) } }),
+    };
+  }
+
+  getEvent(principal: string, eventId: string) {
+    const row = this.db.prepare('SELECT * FROM trigger_events WHERE principal = ? AND id = ?')
+      .get(principal, eventId) as EventRow | undefined;
+    if (!row) return undefined;
+    return {
+      id: row.id, ruleId: row.rule_id === null ? undefined : externalId(row.rule_id), source: row.source, kind: row.kind,
+      dedupeKey: row.dedupe_key ?? undefined, decision: row.decision, summary: row.summary ?? undefined,
+      payload: row.payload_json === null ? undefined : JSON.parse(row.payload_json), createdAt: iso(row.created_at_ms),
     };
   }
 

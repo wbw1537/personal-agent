@@ -67,6 +67,10 @@ export const triggerDecisions = ['ignored_off', 'observed', 'deduped', 'cooldown
 export type TriggerDecision = typeof triggerDecisions[number];
 export const inboxPolicies = ['always', 'on_failure', 'never'] as const;
 export type InboxPolicy = typeof inboxPolicies[number];
+export const handlerTypes = ['agent', 'extension'] as const;
+export type HandlerType = typeof handlerTypes[number];
+export const fallbackPolicies = ['none', 'escalate_agent', 'notify_template'] as const;
+export type FallbackPolicy = typeof fallbackPolicies[number];
 
 export const triggerInput = z.object({
   source: z.string().regex(triggerSourcePattern).refine(value => value !== 'schedule', 'Reserved trigger source'),
@@ -111,8 +115,59 @@ export type SubagentRequest = {
   isTrigger?: boolean;
   notifyOnComplete?: boolean;
   inboxPolicy?: InboxPolicy;
+  allowedTools?: readonly string[];
   trigger?: Turn['trigger'];
 };
+export type ExtensionHandlerJob = {
+  principalId: string;
+  extensionId: string;
+  caller: 'trigger' | 'schedule';
+  eventId: string;
+  source: string;
+  kind: string;
+  ruleId?: string;
+  input: Record<string, unknown>;
+  timezone?: string;
+  allowedTools?: readonly string[];
+  inboxPolicy?: InboxPolicy;
+};
+export type ExtensionHandlerDecision =
+  | { ok: true; action: 'noop'; summary?: string; version: number; durationMs: number }
+  | { ok: true; action: 'complete'; summary?: string; inbox?: boolean; version: number; durationMs: number }
+  | {
+    ok: true;
+    action: 'notify';
+    urgency?: Urgency;
+    title?: string;
+    text: string;
+    speakText?: string;
+    channels?: ProactiveChannel[];
+    dedupeKey?: string;
+    dedupeWindowSeconds?: number;
+    inbox?: boolean;
+    summary?: string;
+    version: number;
+    durationMs: number;
+  }
+  | {
+    ok: true;
+    action: 'escalate';
+    context: unknown;
+    instruction?: string;
+    model?: string;
+    allowedTools?: string[];
+    version: number;
+    durationMs: number;
+  }
+  | {
+    ok: false;
+    error: string;
+    status: 'error' | 'timeout' | 'aborted' | 'circuit_open';
+    rolledBackTo?: number;
+    circuitOpened?: boolean;
+    version?: number;
+    durationMs: number;
+  };
 export type SubagentResult = {
   subagentId: string;
   modelAlias: string;
@@ -190,6 +245,11 @@ export type Runner = ((turn: Turn, signal: AbortSignal, onEvent?: TurnEventListe
   steer?: (turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output> | undefined;
   compact?: (request: CompactRequest, signal: AbortSignal) => Promise<CompactResult>;
   runSubagent?: (request: SubagentRequest, signal: AbortSignal, stallTimeoutMs?: number) => Promise<SubagentResult>;
+  runExtension?: (job: ExtensionHandlerJob, signal: AbortSignal) => Promise<ExtensionHandlerDecision>;
+  recordExtensionOutcome?: (input: {
+    principalId: string; id: string; source: string; status: 'completed' | 'failed';
+    notified: boolean; summary: string; inboxPolicy?: InboxPolicy; recordInbox?: boolean;
+  }) => void;
   hasModelAlias?: (alias: string) => boolean;
   console?: ConsoleReader;
   close?: () => Promise<void>;

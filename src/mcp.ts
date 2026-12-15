@@ -1,5 +1,7 @@
 import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createCodemodeExtension, createMcpExtension } from '@earendil-works/pi-coding-agent';
 import type { ExtensionFactory, LoadedMcpConfig, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { codemodeSection } from '@earendil-works/pi-codemode/discovery';
@@ -34,8 +36,18 @@ const startupWaitMs = 4000;
 type Exposure = 'hybrid' | 'direct' | 'codemode';
 
 export type McpConcurrencyLimits = Readonly<Record<string, number>>;
+export type McpLimiter = <T>(signal: AbortSignal | undefined, fn: () => Promise<T> | T) => Promise<T>;
+export type McpLimiterMap = ReadonlyMap<string, McpLimiter>;
 
-function createSemaphore(limit: number) {
+export function createMcpLimiters(concurrency: McpConcurrencyLimits): McpLimiterMap {
+  const map = new Map<string, McpLimiter>();
+  for (const [name, limit] of Object.entries(concurrency)) {
+    if (Number.isInteger(limit) && limit >= 1) map.set(name, createSemaphore(limit));
+  }
+  return map;
+}
+
+function createSemaphore(limit: number): McpLimiter {
   let active = 0;
   const queue: Array<() => void> = [];
   async function acquire(signal?: AbortSignal) {
@@ -142,12 +154,18 @@ function describeCodemodeTools(catalog: readonly ToolMetadata[]) {
   }, 2400);
 }
 
-export function homeviewMcpExtension(config: LoadedMcpConfig, codemode: boolean, concurrency: McpConcurrencyLimits = {}) {
+export function homeviewMcpExtension(
+  config: LoadedMcpConfig,
+  codemode: boolean,
+  concurrency: McpConcurrencyLimits = {},
+  sharedLimiters?: McpLimiterMap,
+) {
+  const limiters = sharedLimiters ?? createMcpLimiters(concurrency);
   const allowed = config.servers.map(server => ({
     name: server.name,
     prefix: 'mcp__' + server.name + '__',
     exposure: server.config.exposure,
-    limit: concurrency[server.name] ? createSemaphore(concurrency[server.name]!) : undefined,
+    limit: limiters.get(server.name),
   }));
   let startupTools: Map<string, ToolMetadata> | undefined = new Map();
   let startup: Promise<void> | undefined;
@@ -244,4 +262,103 @@ export function homeviewMcpExtension(config: LoadedMcpConfig, codemode: boolean,
       else delete sections.mcp_servers;
     });
   };
+}
+
+type HeadlessServerSpec = {
+  name: string;
+  url: string;
+  headers: Record<string, string>;
+  timeoutMs: number;
+  limit?: McpLimiter;
+};
+
+type CachedClient = { client: Client; transport: StreamableHTTPClientTransport };
+
+export class McpInvoker {
+  private readonly specs = new Map<string, HeadlessServerSpec>();
+  private readonly clients = new Map<string, Promise<CachedClient>>();
+  private closed = false;
+
+  constructor(config: LoadedMcpConfig, limiters: McpLimiterMap = new Map()) {
+    for (const server of config.servers) {
+      if (server.config.type !== 'http' || !server.config.url) continue;
+      const rawHeaders = server.config.headers ?? {};
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawHeaders)) {
+        // Undo the $$ escaping added for Pi's native header interpolation.
+        headers[k] = typeof v === 'string' ? v.replaceAll('$$', '$') : String(v);
+      }
+      this.specs.set(server.name, {
+        name: server.name,
+        url: server.config.url,
+        headers,
+        timeoutMs: (server.config.timeout ?? 30) * 1000,
+        limit: limiters.get(server.name),
+      });
+    }
+  }
+
+  hasServer(name: string) { return this.specs.has(name); }
+
+  private connect(spec: HeadlessServerSpec): Promise<CachedClient> {
+    let pending = this.clients.get(spec.name);
+    if (!pending) {
+      pending = (async () => {
+        const client = new Client({ name: 'homeview-agent-extensions', version: '0.1.0' });
+        const transport = new StreamableHTTPClientTransport(new URL(spec.url), {
+          requestInit: { headers: spec.headers },
+        });
+        await client.connect(transport);
+        return { client, transport };
+      })().catch(error => {
+        if (this.clients.get(spec.name) === pending) this.clients.delete(spec.name);
+        throw error;
+      });
+      this.clients.set(spec.name, pending);
+    }
+    return pending;
+  }
+
+  private async drop(name: string, target?: Promise<CachedClient>) {
+    const current = this.clients.get(name);
+    if (!current || (target && current !== target)) return;
+    this.clients.delete(name);
+    try {
+      const { client, transport } = await current;
+      await Promise.allSettled([client.close(), transport.close()]);
+    } catch { /* Ignore close errors on broken transport. */ }
+  }
+
+  async call(toolName: string, args: unknown, signal: AbortSignal): Promise<unknown> {
+    if (this.closed) throw new Error('MCP invoker is closed');
+    const match = /^mcp__([a-z0-9_-]+)__([a-zA-Z0-9_-]+)$/.exec(toolName);
+    if (!match) throw new Error(`Invalid MCP tool name "${toolName}"`);
+    const [, serverName, remoteTool] = match;
+    const spec = this.specs.get(serverName!);
+    if (!spec) throw new Error(`MCP server "${serverName}" is not configured`);
+    const callSignal = AbortSignal.any([signal, AbortSignal.timeout(spec.timeoutMs)]);
+    const runOnce = async () => {
+      const handle = this.connect(spec);
+      try {
+        const { client } = await handle;
+        const raw = await client.callTool(
+          { name: remoteTool!, arguments: (args && typeof args === 'object' && !Array.isArray(args) ? args : {}) as Record<string, unknown> },
+          undefined,
+          { signal: callSignal, timeout: spec.timeoutMs },
+        );
+        const { _meta: _ignored, ...rest } = raw as Record<string, unknown>;
+        return rest;
+      } catch (error) {
+        if (!signal.aborted) await this.drop(spec.name, handle);
+        throw error;
+      }
+    };
+    return spec.limit ? spec.limit(callSignal, runOnce) : runOnce();
+  }
+
+  async close() {
+    this.closed = true;
+    const names = [...this.clients.keys()];
+    await Promise.allSettled(names.map(name => this.drop(name)));
+  }
 }

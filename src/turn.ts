@@ -103,6 +103,7 @@ export function formatSubagentEnvelope(options: {
   synchronous?: boolean;
   timezone?: string;
   defaultTimezone?: string;
+  allowedTools?: readonly string[];
   trigger?: Turn['trigger'];
 }, now = new Date()) {
   const format = (options.timezone && formatter(options.timezone))
@@ -127,6 +128,9 @@ export function formatSubagentEnvelope(options: {
     'input_mode: text',
     'reply_modes: text',
     'model_alias: ' + options.modelAlias,
+    ...(options.allowedTools !== undefined
+      ? ['allowed_tools: ' + (options.allowedTools.length ? options.allowedTools.join(',') : 'none')]
+      : []),
     '</turn_meta>',
   ];
   if (options.contextBrief) {

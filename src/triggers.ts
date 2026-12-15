@@ -1,6 +1,7 @@
 import type { z } from 'zod';
 import { quietHoursActive, type AutomationStore, type TriggerJob } from './automation.js';
 import { principalPattern, type Runner, type triggerInput, type Turn } from './contract.js';
+import { intersectAllowedTools } from './extensions.js';
 import type { PrincipalMailbox } from './mailbox.js';
 import { defaultSubagentStallTimeoutMs, stallWatchdog } from './stall-watchdog.js';
 import { AgentTurnError } from './turn.js';
@@ -13,40 +14,89 @@ export function normalizeTrigger(input: z.infer<typeof triggerInput>, defaultPri
 
 const framedJson = (value: unknown) => JSON.stringify(value).replace(/[<>]/g, char => char === '<' ? '\\u003c' : '\\u003e');
 
+function fallbackNoticeText(job: TriggerJob, reason: string) {
+  const head = job.event.summary?.trim() || `${job.event.source}:${job.event.kind}`;
+  const cleanReason = reason.replace(/\s+/gu, ' ').trim().slice(0, 160);
+  return `[Fallback alert] ${head} (event ${job.eventId}; automated handler unavailable: ${cleanReason})`.slice(0, 3000);
+}
+
 export function startTriggers(
   store: AutomationStore,
   mailbox: PrincipalMailbox,
   tickMs: number,
   runSubagent?: Runner['runSubagent'],
   subagentTimeoutMs?: number,
+  runExtension?: Runner['runExtension'],
+  recordExtensionOutcome?: Runner['recordExtensionOutcome'],
 ) {
   const shutdown = new AbortController();
   const signal = AbortSignal.any([shutdown.signal, store.signal]);
 
-  async function dispatch(run: () => Promise<unknown>, eventId: string) {
-    try { await run(); }
-    catch (error) {
-      if (!signal.aborted) console.warn(JSON.stringify({ event: 'background_trigger_failed', eventId,
-        category: error instanceof AgentTurnError ? error.category : 'model_error' }));
+  async function sendTemplateFallback(job: TriggerJob, reason: string) {
+    if (signal.aborted) return;
+    try {
+      const text = fallbackNoticeText(job, reason);
+      const receipt = await store.notify(job.event.principal, {
+        urgency: job.priority,
+        title: (job.event.summary || `${job.event.source}:${job.event.kind}`).slice(0, 160),
+        text,
+        dedupeKey: job.event.dedupeKey ?? `fallback:${job.eventId}`,
+        dedupeWindowSeconds: 3600,
+      }, signal);
+      recordExtensionOutcome?.({
+        principalId: job.event.principal,
+        id: job.eventId,
+        source: `trigger:${job.event.source}:${job.event.kind}`,
+        status: 'failed',
+        notified: !receipt.deduped,
+        summary: text,
+        inboxPolicy: job.inboxPolicy,
+        recordInbox: true,
+      });
+    } catch {
+      if (!signal.aborted) console.warn(JSON.stringify({ event: 'trigger_fallback_notify_failed', eventId: job.eventId }));
     }
   }
 
-  function enqueue(job: TriggerJob) {
-    if (signal.aborted) return;
+  async function dispatch(run: () => Promise<unknown>, job: TriggerJob) {
+    try { await run(); }
+    catch (error) {
+      if (signal.aborted) return;
+      const reason = error instanceof AgentTurnError ? error.category : 'model_error';
+      console.warn(JSON.stringify({ event: 'background_trigger_failed', eventId: job.eventId, category: reason }));
+      if (job.fallbackPolicy === 'notify_template') await sendTemplateFallback(job, reason);
+    }
+  }
+
+  function dispatchAgent(job: TriggerJob, quietHours: boolean, policyTimezone: string, options?: {
+    extensionContext?: unknown;
+    overrideInstruction?: string;
+    overrideModel?: string;
+    narrowAllowedTools?: readonly string[];
+    extensionFailureNote?: string;
+  }) {
     const { event, eventId, ruleId, instruction, schedulePrompt, priority, respectQuietHours, model, inboxPolicy } = job;
-    const policy = store.getPolicy(event.principal);
-    const quietHours = quietHoursActive(policy, store.now());
-    const text = [
+    const effectiveModel = options?.overrideModel ?? model;
+    const effectiveInstruction = options?.overrideInstruction ?? instruction;
+    const effectiveAllowed = intersectAllowedTools(job.allowedTools, options?.narrowAllowedTools);
+    const parts = [
       '<automation_settings>',
-      framedJson({ instruction, schedulePrompt, priority, respectQuietHours }),
+      framedJson({
+        instruction: effectiveInstruction, schedulePrompt, priority, respectQuietHours,
+        ...(options?.extensionFailureNote && { extensionFallbackReason: options.extensionFailureNote }),
+      }),
       '</automation_settings>',
+      ...(options?.extensionContext !== undefined
+        ? ['<extension_context>', framedJson(options.extensionContext), '</extension_context>']
+        : []),
       '<untrusted_trigger_event>',
       framedJson({ eventId, summary: event.summary, timestamp: event.timestamp, payload: event.payload }),
       '</untrusted_trigger_event>',
-    ].join('\n');
+    ];
+    const text = parts.join('\n');
     const triggerMeta: NonNullable<Turn['trigger']> = {
       source: event.source, kind: event.kind, ruleId, quietHours, eventId,
-      ...(model !== undefined && { model }),
+      ...(effectiveModel !== undefined && { model: effectiveModel }),
       ...(inboxPolicy !== undefined && { inboxPolicy }),
     };
     if (runSubagent) {
@@ -55,19 +105,20 @@ export function startTriggers(
         task: text,
         source: `trigger:${event.source}:${event.kind}`,
         inheritContext: false,
-        model,
-        timezone: job.timezone ?? policy.timezone,
+        model: effectiveModel,
+        timezone: job.timezone ?? policyTimezone,
         isTrigger: true,
         notifyOnComplete: true,
         ...(inboxPolicy !== undefined && { inboxPolicy }),
+        ...(effectiveAllowed !== undefined && { allowedTools: effectiveAllowed }),
         trigger: triggerMeta,
-      }, signal, subagentTimeoutMs), eventId);
+      }, signal, subagentTimeoutMs), job);
       return;
     }
     const turn: Turn = {
-      version: 1, sessionId: 'automation', principalId: event.principal, timezone: job.timezone ?? policy.timezone,
+      version: 1, sessionId: 'automation', principalId: event.principal, timezone: job.timezone ?? policyTimezone,
       request: 'chat', replyModes: ['text'], state: {},
-      ...(model !== undefined && { model }),
+      ...(effectiveModel !== undefined && { model: effectiveModel }),
       trigger: triggerMeta,
       text,
     };
@@ -75,7 +126,120 @@ export function startTriggers(
     const watchdog = stallWatchdog(stalled, subagentTimeoutMs ?? defaultSubagentStallTimeoutMs);
     void dispatch(() => mailbox.submit(turn, AbortSignal.any([signal, stalled.signal]), 'background', event => {
       watchdog.progress(event.type === 'activity' ? event.waitMs : 0);
-    }), eventId).finally(watchdog.stop);
+    }), job).finally(watchdog.stop);
+  }
+
+  async function executeExtensionJob(job: TriggerJob, quietHours: boolean, policyTimezone: string) {
+    const source = `trigger:${job.event.source}:${job.event.kind}`;
+    const decision = await runExtension!({
+      principalId: job.event.principal,
+      extensionId: job.extensionId!,
+      caller: job.event.source === 'schedule' ? 'schedule' : 'trigger',
+      eventId: job.eventId,
+      source: job.event.source,
+      kind: job.event.kind,
+      ruleId: job.ruleId,
+      timezone: job.timezone ?? policyTimezone,
+      allowedTools: job.allowedTools,
+      inboxPolicy: job.inboxPolicy,
+      input: {
+        eventId: job.eventId,
+        source: job.event.source,
+        kind: job.event.kind,
+        ruleId: job.ruleId,
+        dedupeKey: job.event.dedupeKey,
+        priority: job.priority,
+        quietHours,
+        summary: job.event.summary,
+        timestamp: job.event.timestamp,
+        payload: job.event.payload,
+        ...(job.extensionInput !== undefined && { config: job.extensionInput }),
+      },
+    }, signal);
+
+    if (signal.aborted) return;
+    if (!decision.ok) {
+      console.warn(JSON.stringify({
+        event: 'extension_trigger_failed', eventId: job.eventId, extensionId: job.extensionId,
+        status: decision.status, rolledBackTo: decision.rolledBackTo, circuitOpened: decision.circuitOpened,
+      }));
+      if (job.fallbackPolicy === 'escalate_agent') {
+        dispatchAgent(job, quietHours, policyTimezone, { extensionFailureNote: decision.error });
+        return;
+      }
+      if (job.fallbackPolicy === 'notify_template') {
+        await sendTemplateFallback(job, decision.error);
+        return;
+      }
+      recordExtensionOutcome?.({
+        principalId: job.event.principal, id: job.eventId, source, status: 'failed', notified: false,
+        summary: `Extension ${job.extensionId} failed (${decision.status}): ${decision.error}`,
+        inboxPolicy: job.inboxPolicy, recordInbox: true,
+      });
+      return;
+    }
+
+    if (decision.action === 'noop') return;
+    if (decision.action === 'complete') {
+      if (decision.summary || decision.inbox) {
+        recordExtensionOutcome?.({
+          principalId: job.event.principal, id: job.eventId, source, status: 'completed', notified: false,
+          summary: decision.summary ?? `Extension ${job.extensionId} completed.`,
+          inboxPolicy: job.inboxPolicy, recordInbox: Boolean(decision.inbox),
+        });
+      }
+      return;
+    }
+    if (decision.action === 'notify') {
+      try {
+        const receipt = await store.notify(job.event.principal, {
+          urgency: decision.urgency ?? job.priority,
+          title: decision.title,
+          text: decision.text,
+          speakText: decision.speakText,
+          channels: decision.channels,
+          dedupeKey: decision.dedupeKey,
+          dedupeWindowSeconds: decision.dedupeWindowSeconds,
+        }, signal);
+        recordExtensionOutcome?.({
+          principalId: job.event.principal, id: job.eventId, source, status: 'completed',
+          notified: !receipt.deduped,
+          summary: decision.summary ?? decision.text,
+          inboxPolicy: job.inboxPolicy,
+          recordInbox: decision.inbox ?? !receipt.deduped,
+        });
+      } catch (error) {
+        if (!signal.aborted) {
+          console.warn(JSON.stringify({ event: 'extension_notify_failed', eventId: job.eventId, extensionId: job.extensionId }));
+          recordExtensionOutcome?.({
+            principalId: job.event.principal, id: job.eventId, source, status: 'failed', notified: false,
+            summary: `Extension ${job.extensionId} notify failed: ${error instanceof Error ? error.message : 'unavailable'}`,
+            inboxPolicy: job.inboxPolicy, recordInbox: true,
+          });
+        }
+      }
+      return;
+    }
+    // action === 'escalate'
+    dispatchAgent(job, quietHours, policyTimezone, {
+      extensionContext: decision.context,
+      overrideInstruction: decision.instruction,
+      overrideModel: decision.model,
+      narrowAllowedTools: decision.allowedTools,
+    });
+  }
+
+  function enqueue(job: TriggerJob) {
+    if (signal.aborted) return;
+    const policy = store.getPolicy(job.event.principal);
+    const quietHours = quietHoursActive(policy, store.now());
+    if (job.handlerType === 'extension' && job.extensionId && runExtension) {
+      void executeExtensionJob(job, quietHours, policy.timezone).catch(() => {
+        if (!signal.aborted) console.warn(JSON.stringify({ event: 'extension_trigger_dispatch_error', eventId: job.eventId }));
+      });
+      return;
+    }
+    dispatchAgent(job, quietHours, policy.timezone);
   }
 
   function tick() {

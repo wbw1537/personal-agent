@@ -488,7 +488,10 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     }
   });
   server.once('listening', () => {
-    if (!store.signal.aborted) triggers = startTriggers(store, mailbox, schedulerTickMs, run.runSubagent, subagentTimeoutMs);
+    if (!store.signal.aborted) {
+      triggers = startTriggers(store, mailbox, schedulerTickMs, run.runSubagent, subagentTimeoutMs,
+        run.runExtension, run.recordExtensionOutcome);
+    }
   });
   const stopAutomationTransport = () => {
     triggers?.stop();
