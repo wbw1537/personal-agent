@@ -33,7 +33,7 @@ export function startTriggers(
 
   function enqueue(job: TriggerJob) {
     if (signal.aborted) return;
-    const { event, eventId, ruleId, instruction, schedulePrompt, priority, respectQuietHours, model } = job;
+    const { event, eventId, ruleId, instruction, schedulePrompt, priority, respectQuietHours, model, inboxPolicy } = job;
     const policy = store.getPolicy(event.principal);
     const quietHours = quietHoursActive(policy, store.now());
     const text = [
@@ -47,6 +47,7 @@ export function startTriggers(
     const triggerMeta: NonNullable<Turn['trigger']> = {
       source: event.source, kind: event.kind, ruleId, quietHours, eventId,
       ...(model !== undefined && { model }),
+      ...(inboxPolicy !== undefined && { inboxPolicy }),
     };
     if (runSubagent) {
       void dispatch(() => runSubagent({
@@ -58,6 +59,7 @@ export function startTriggers(
         timezone: job.timezone ?? policy.timezone,
         isTrigger: true,
         notifyOnComplete: true,
+        ...(inboxPolicy !== undefined && { inboxPolicy }),
         trigger: triggerMeta,
       }, signal, subagentTimeoutMs), eventId);
       return;

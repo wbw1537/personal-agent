@@ -825,3 +825,59 @@ test('pruneExpiredAudio clears old audio blobs while retaining text, and Cloudfl
   assert.equal(isCloudflareTransientError({ stopReason: 'error', errorMessage: '400 Bad Request' }), false);
   assert.equal(isCloudflareTransientError({ stopReason: 'error', errorMessage: '522 insufficient_quota' }), false);
 });
+
+test('trigger rules migrate cooldown to 0..86400, admit back-to-back distinct events at cooldown 0, and honor inboxPolicy', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'homeview-cooldown0-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'automation.sqlite3');
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(`
+    CREATE TABLE schedules (
+      id TEXT PRIMARY KEY, principal TEXT NOT NULL, name TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK(kind IN ('once','interval','cron')), run_at_ms INTEGER NOT NULL,
+      cron_expr TEXT, interval_seconds INTEGER CHECK(interval_seconds >= 60),
+      timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai', prompt TEXT NOT NULL CHECK(length(prompt) <= 1000),
+      priority TEXT NOT NULL CHECK(priority IN ('low','normal','critical')), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+      last_fired_at_ms INTEGER, fire_count INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE trigger_rules (
+      id TEXT PRIMARY KEY, principal TEXT NOT NULL,
+      source TEXT NOT NULL CHECK(length(source) BETWEEN 1 AND 32), event_match TEXT NOT NULL,
+      mode TEXT NOT NULL CHECK(mode IN ('off','observe','auto')),
+      cooldown_seconds INTEGER NOT NULL DEFAULT 300 CHECK(cooldown_seconds BETWEEN 5 AND 86400),
+      dedupe_window_seconds INTEGER NOT NULL DEFAULT 60 CHECK(dedupe_window_seconds BETWEEN 0 AND 86400),
+      priority TEXT NOT NULL CHECK(priority IN ('low','normal','critical')),
+      respect_quiet_hours INTEGER NOT NULL DEFAULT 1 CHECK(respect_quiet_hours IN (0,1)),
+      instruction TEXT NOT NULL CHECK(length(instruction) <= 1000), last_fired_at_ms INTEGER,
+      created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+      model TEXT, inherit_context INTEGER CHECK(inherit_context IN (0,1))
+    ) STRICT;
+    INSERT INTO trigger_rules VALUES ('wbw1537:mail.important', 'wbw1537', 'windmill', 'mail.important', 'auto', 10, 300, 'normal', 1, 'old rule', NULL, 1, 1, 'text', 0);
+  `);
+  legacy.close();
+
+  let clock = date('2026-12-15T02:00:00Z');
+  const store = new AutomationStore(dir, () => clock);
+  t.after(() => store.close());
+  const updated = store.upsertRule(principal, {
+    id: 'mail.important', source: 'windmill', eventMatch: 'mail.important', mode: 'auto',
+    cooldownSeconds: 0, dedupeWindowSeconds: 300, inboxPolicy: 'on_failure', instruction: 'Handle important mail.',
+  });
+  assert.equal(updated.cooldownSeconds, 0);
+  assert.equal(updated.inboxPolicy, 'on_failure');
+  const first = store.admit({ principal, source: 'windmill', kind: 'mail.important', dedupeKey: 'msg-1' });
+  const duplicate = store.admit({ principal, source: 'windmill', kind: 'mail.important', dedupeKey: 'msg-1' });
+  const secondDistinct = store.admit({ principal, source: 'windmill', kind: 'mail.important', dedupeKey: 'msg-2' });
+  assert.equal(first.response.decision, 'queued_auto');
+  assert.equal(duplicate.response.decision, 'deduped');
+  assert.equal(secondDistinct.response.decision, 'queued_auto');
+  assert.equal(secondDistinct.job?.inboxPolicy, 'on_failure');
+
+  const sched = store.upsertSchedule(principal, {
+    name: 'Morning brief', kind: 'once', delaySeconds: 10, prompt: 'Send brief.', inboxPolicy: 'never',
+  });
+  assert.equal(sched.inboxPolicy, 'never');
+  clock += 10_000;
+  const claimed = store.claimSchedule(`${principal}:${sched.id}`, clock);
+  assert.equal(claimed?.job?.inboxPolicy, 'never');
+});

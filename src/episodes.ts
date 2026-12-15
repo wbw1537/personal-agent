@@ -24,6 +24,20 @@ export const episodeWriteTools = new Set([
   'trigger_rule_upsert', 'trigger_rule_delete',
 ]);
 
+export const maxInboxBootstrapBytes = 2048;
+export const maxInboxItemSummaryChars = 280;
+export const maxRecentEpisodesBytes = 500;
+
+export type BootstrapMetrics = {
+  coreMemoryBytes: number;
+  workingStateBytes: number;
+  unseenInboxBytes: number;
+  recentTailBytes: number;
+  recentEpisodesBytes: number;
+  totalBytes: number;
+  inboxCount: number;
+};
+
 export const escapeContext = (text: string) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
 export function formatState({ memoryMd, workingMd }: Pick<ReflectionState, 'memoryMd' | 'workingMd'>) {
@@ -33,10 +47,64 @@ export function formatState({ memoryMd, workingMd }: Pick<ReflectionState, 'memo
   ].join('\n');
 }
 
+function conciseSummary(text: string, limit: number) {
+  const collapsed = text.replace(/\s+/gu, ' ').trim();
+  const chars = [...collapsed];
+  return chars.length > limit ? chars.slice(0, Math.max(1, limit - 1)).join('').trimEnd() + '…' : collapsed;
+}
+
 export function formatInbox(events: readonly InboxEvent[]) {
-  const summaries = events.map(({ id, source, kind, status, notified_user, summary }) =>
-    ({ id, source: shortText(source, 240), kind, status, notified_user: Boolean(notified_user), summary }));
-  return '<unseen_inbox>\n' + escapeContext(JSON.stringify(summaries)) + '\n</unseen_inbox>';
+  const normalized = events.map(({ id, source, kind, status, notified_user, summary }) => ({
+    id, source: shortText(source, 160), kind, status, notified_user: Boolean(notified_user),
+    summary: conciseSummary(summary, maxInboxItemSummaryChars),
+    detail_ref: 'subagent:' + id,
+  }));
+  // Keep newest entries within the UTF-8 byte budget so backlog never bloats bootstrap context.
+  const selected: typeof normalized = [];
+  for (let i = normalized.length - 1; i >= 0; i--) {
+    const candidate = [normalized[i]!, ...selected];
+    const encoded = escapeContext(JSON.stringify(candidate));
+    if (Buffer.byteLength(encoded) <= maxInboxBootstrapBytes) {
+      selected.unshift(normalized[i]!);
+    } else if (selected.length === 0) {
+      const trimmed = { ...normalized[i]!, summary: conciseSummary(normalized[i]!.summary, 120) };
+      selected.push(trimmed);
+      break;
+    } else {
+      break;
+    }
+  }
+  return '<unseen_inbox>\n' + escapeContext(JSON.stringify(selected)) + '\n</unseen_inbox>';
+}
+
+function localDate(timestamp: number, timezone: string) {
+  try {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+    }).formatToParts(new Date(timestamp)).map(({ type, value }) => [type, value]));
+    return `${parts.year}-${parts.month}-${parts.day}`;
+  } catch {
+    return new Date(timestamp).toISOString().slice(0, 10);
+  }
+}
+
+export function formatRecentEpisodes(
+  episodes: readonly Pick<Episode, 'episode_id' | 'closed_at' | 'updated_at' | 'summary'>[],
+  timezone = 'Asia/Shanghai',
+) {
+  if (!episodes.length) return '';
+  const lines: string[] = [];
+  let bytes = Buffer.byteLength('<recent_episodes>\n\n</recent_episodes>');
+  for (const episode of episodes) {
+    const firstLine = episode.summary.split(/\r?\n/)[0] ?? episode.summary;
+    const line = `- [${localDate(episode.closed_at ?? episode.updated_at, timezone)}] (${episode.episode_id.slice(0, 8)}) ${conciseSummary(firstLine, 90)}`;
+    const escaped = escapeContext(line);
+    const lineBytes = Buffer.byteLength(escaped) + (lines.length ? 1 : 0);
+    if (bytes + lineBytes > maxRecentEpisodesBytes) break;
+    lines.push(escaped);
+    bytes += lineBytes;
+  }
+  return lines.length ? '<recent_episodes>\n' + lines.join('\n') + '\n</recent_episodes>' : '';
 }
 
 function shortText(text: string, limit: number) {
@@ -97,6 +165,7 @@ type ManagerOptions = {
   directory?: string;
   archive?: string;
   idleMs: number;
+  timezone?: string;
   reflectionRetryDelaysMs?: readonly number[];
   getStore: (principal: string) => MemoryStore;
   target: CompactionTarget;
@@ -187,10 +256,30 @@ export class EpisodeManager {
     const session = await createEpisodeSession(cwd, path, id);
     const unseen = store.listUnseenInbox(principal, 8);
     const state = store.state();
-    session.appendCustomMessageEntry(episodeBootstrapType, [
-      '<episode_bootstrap>', formatState(state), formatInbox(unseen),
-      '<recent_tail>', escapeContext(tail ?? ''), '</recent_tail>', '</episode_bootstrap>',
-    ].join('\n'), false, { ids: unseen.map(event => event.id) });
+    const timezone = this.options.timezone ?? 'Asia/Shanghai';
+    const coreMemoryBlock = `<core_memory bytes="${Buffer.byteLength(state.memoryMd)}" limit="${memoryBytes}">\n${escapeContext(state.memoryMd.trimEnd())}\n</core_memory>`;
+    const workingStateBlock = `<working_state>\n${escapeContext(state.workingMd)}\n</working_state>`;
+    const inboxBlock = formatInbox(unseen);
+    const recentTailBlock = `<recent_tail>\n${escapeContext(tail ?? '')}\n</recent_tail>`;
+    const recentEpisodesBlock = formatRecentEpisodes(store.recentClosedEpisodeSummaries(5), timezone);
+    const bootstrapText = [
+      '<episode_bootstrap>', coreMemoryBlock, workingStateBlock, inboxBlock, recentTailBlock,
+      ...(recentEpisodesBlock ? [recentEpisodesBlock] : []),
+      '</episode_bootstrap>',
+    ].join('\n');
+    const metrics: BootstrapMetrics = {
+      coreMemoryBytes: Buffer.byteLength(coreMemoryBlock),
+      workingStateBytes: Buffer.byteLength(workingStateBlock),
+      unseenInboxBytes: Buffer.byteLength(inboxBlock),
+      recentTailBytes: Buffer.byteLength(recentTailBlock),
+      recentEpisodesBytes: Buffer.byteLength(recentEpisodesBlock),
+      totalBytes: Buffer.byteLength(bootstrapText),
+      inboxCount: unseen.length,
+    };
+    session.appendCustomMessageEntry(episodeBootstrapType, bootstrapText, false, {
+      ids: unseen.map(event => event.id),
+      metrics,
+    });
     store.startManagedEpisode(id, path);
     if (!path) this.ephemeral.set(principal, session);
     return session;
@@ -285,7 +374,7 @@ export class EpisodeManager {
     });
     let closed = false;
     try {
-      const changes = await abortable(signal, () => reflectEpisode(this.options.target, episode, state, messages, signal));
+      const changes = await abortable(signal, () => reflectEpisode(this.options.target, episode, state, messages, signal, this.options.timezone));
       signal.throwIfAborted();
       trace?.finish({
         ok: true, usage: changes.usage, summaryChars: changes.episodeSummary.length,
@@ -350,7 +439,7 @@ export class EpisodeManager {
       principal, episodeId: id, model: this.options.target.model.id, kind: 'catchup', attempt: 1,
     });
     try {
-      const changes = await abortable(signal, () => reflectEpisode(this.options.target, episode, state, messages, signal));
+      const changes = await abortable(signal, () => reflectEpisode(this.options.target, episode, state, messages, signal, this.options.timezone));
       signal.throwIfAborted();
       trace?.finish({
         ok: true, usage: changes.usage, summaryChars: changes.episodeSummary.length,

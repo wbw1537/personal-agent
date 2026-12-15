@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -1361,4 +1362,61 @@ test('Pi spills oversized history tool text before provider and JSONL delivery i
   const jsonl = await readFile(join(directory, 'test-spill.jsonl'), 'utf8');
   assert.match(jsonl, /Tool output truncated/);
   assert.doesNotMatch(jsonl, /MIDDLE-SENTINEL/);
+});
+
+test('MCP servers validate HOMEVIEW_MCP_<NAME>_MAX_CONCURRENCY and serialize concurrent codemode calls', async t => {
+  for (const invalid of ['0', '-1', '33', '1.5', 'abc']) {
+    await assert.rejects(loadMcpConfigFromEnv({
+      HOMEVIEW_MCP_EMAIL_URL: 'http://email-mcp:8080/mcp',
+      HOMEVIEW_MCP_EMAIL_TOKEN: 'fixture-email-token',
+      HOMEVIEW_MCP_EMAIL_MAX_CONCURRENCY: invalid,
+    }), /Invalid HOMEVIEW_MCP_EMAIL_MAX_CONCURRENCY, expected integer from 1 to 32/);
+  }
+  const { concurrency } = await loadMcpConfigFromEnv({
+    HOMEVIEW_MCP_EMAIL_URL: 'http://email-mcp:8080/mcp',
+    HOMEVIEW_MCP_EMAIL_TOKEN: 'fixture-email-token',
+    HOMEVIEW_MCP_EMAIL_MAX_CONCURRENCY: '1',
+  });
+  assert.equal(concurrency.email, 1);
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let totalCalls = 0;
+  const email = await mcpFixture(t, 'email', server => {
+    server.registerTool('messages', { inputSchema: { tag: z.string() } }, async ({ tag }) => {
+      inFlight++;
+      totalCalls++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      try {
+        await delay(40);
+        return mcpText('ok:' + tag);
+      } finally {
+        inFlight--;
+      }
+    });
+  });
+  let toolOutput = '';
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    if (request.messages.at(-1)?.role !== 'user') {
+      toolOutput = plainText(request.messages.at(-1)!.content);
+      return streamReply(res, 'Serialized OK');
+    }
+    streamReply(res, undefined, [{
+      name: 'codemode',
+      args: { code: 'return await Promise.all([tools.mcp__email__messages({tag:"a"}), tools.mcp__email__messages({tag:"b"}), tools.mcp__email__messages({tag:"c"})]);' },
+    }]);
+  });
+  t.after(() => { model.closeAllConnections(); model.close(); });
+  const run = await piRunner({
+    ...modelEnv(await listen(model)),
+    ...email.env,
+    HOMEVIEW_MCP_EMAIL_MAX_CONCURRENCY: '1',
+  });
+  t.after(() => run.close?.());
+  const out = await run({ ...turn, request: 'chat', text: 'check 3 mailboxes' }, AbortSignal.timeout(10_000));
+  assert.equal(out.text, 'Serialized OK');
+  assert.match(toolOutput, /ok:a[\s\S]*ok:b[\s\S]*ok:c/);
+  assert.equal(totalCalls, 3);
+  assert.equal(maxInFlight, 1);
 });

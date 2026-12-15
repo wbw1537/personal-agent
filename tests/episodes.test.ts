@@ -417,3 +417,63 @@ test('reflection logs error reasons, caps retries, and falls back to closing wit
   assert.ok(warnings.some(w => w.includes('episode_reflection_failed') && w.includes('"reason"')));
   assert.ok(warnings.some(w => w.includes('episode_reflection_exhausted') && w.includes('"attempts":3')));
 });
+
+test('bootstrap bounds inbox size, appends compact recent_episodes, passes currentTime to reflection, and reports telemetry metrics', async t => {
+  const { formatInbox, maxInboxBootstrapBytes, maxRecentEpisodesBytes } = await import('../src/episodes.js');
+  const hugeEvents = Array.from({ length: 12 }, (_, i) => ({
+    id: `evt-${String(i).padStart(2, '0')}`, principal, source: 'trigger:schedule:schedule.fired',
+    kind: 'trigger' as const, subagent_id: `evt-${i}`, status: 'completed' as const, notified_user: 1 as const,
+    summary: `Briefing ${i}: ` + '新闻'.repeat(300), created_at: 1000 + i, consumed_at: null, consumed_episode_id: null,
+  }));
+  const formatted = formatInbox(hugeEvents);
+  const inner = formatted.replace(/^<unseen_inbox>\n|\n<\/unseen_inbox>$/g, '');
+  assert.ok(Buffer.byteLength(inner) <= maxInboxBootstrapBytes);
+  const parsed = JSON.parse(inner) as Array<{ id: string; detail_ref: string; summary: string }>;
+  assert.equal(parsed.at(-1)?.id, 'evt-11');
+  assert.equal(parsed.at(-1)?.detail_ref, 'subagent:evt-11');
+  assert.ok([...parsed.at(-1)!.summary].length <= 280);
+
+  const otlpSpans: Array<{ name: string; attributes: Array<{ key: string; value: Record<string, unknown> }> }> = [];
+  const collector = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    for (const rs of payload.resourceSpans ?? []) {
+      for (const ss of rs.scopeSpans ?? []) otlpSpans.push(...(ss.spans ?? []));
+    }
+    res.writeHead(200).end('{}');
+  });
+  const collectorUrl = await listen(t, collector);
+
+  let reflectionCurrentTime: string | undefined;
+  const f = await fixture(t, (body, res) => {
+    if (isReflection(body)) {
+      const payload = JSON.parse(latest(body));
+      reflectionCurrentTime = payload.currentTime;
+      return reply(res, JSON.stringify({ episodeSummary: '[AC Analysis] Reviewed living room temperature curve.' }));
+    }
+    return reply(res, 'Substantive reply ' + 'X'.repeat(6000));
+  }, 150);
+  const env = { ...f.env, HOMEVIEW_TIMEZONE: 'Asia/Shanghai', HOMEVIEW_LANGFUSE_URL: collectorUrl, HOMEVIEW_LANGFUSE_AUTH: 'user:pass' };
+  const run = await start(t, env);
+  await ask(run, 'First substantive topic ' + 'Q'.repeat(6000));
+  const first = f.store.managedEpisodes('active')[0]!;
+  await waitFor(() => closed(f.store, first.episode_id));
+  assert.match(reflectionCurrentTime ?? '', /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} Asia\/Shanghai$/);
+
+  await ask(run, 'Second episode checking recent topics');
+  const secondReq = f.requests.filter(request => !isReflection(request)).at(-1)!;
+  const ctx = all(secondReq);
+  const recentMatch = /<recent_episodes>\n([\s\S]*?)\n<\/recent_episodes>/.exec(ctx);
+  assert.ok(recentMatch && recentMatch[1]!.includes('[AC Analysis]'));
+  assert.ok(Buffer.byteLength(recentMatch[0]) <= maxRecentEpisodesBytes);
+  assert.ok(ctx.indexOf('</recent_tail>') < ctx.indexOf('<recent_episodes>'));
+  assert.match(all(secondReq), /use api\(\.\.\.\) to discover tools/);
+
+  await waitFor(() => otlpSpans.some(span => span.name === 'turn'
+    && span.attributes.some(attr => attr.key === 'homeview.bootstrap.total_bytes')));
+  const rootSpan = otlpSpans.find(span => span.name === 'turn'
+    && span.attributes.some(attr => attr.key === 'homeview.bootstrap.recent_episodes_bytes'));
+  assert.ok(rootSpan);
+  await run.close?.();
+});

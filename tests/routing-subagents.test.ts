@@ -1195,3 +1195,72 @@ test('synchronous subagent heartbeats keep parent SSE watchdog alive and parent 
   await cancelChildAborted.promise;
   await abortedTurn;
 });
+
+test('trigger inboxPolicy suppresses routine briefings, records on_failure crashes, and stores single concise handoffs', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'homeview-inbox-policy-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const server = createServer(async (req, res) => {
+    const body = await readJson(req);
+    const last = body.messages.at(-1);
+    const prompt = plain(last.content);
+    if (last.role === 'tool') return sseReply(res, body.model, 'Long verbose outcome explanation ' + 'Z'.repeat(500));
+    if (prompt.includes('fail-on-failure')) {
+      res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: { message: 'bad_request' } }));
+      return;
+    }
+    return sseReply(res, body.model, undefined, [{
+      name: 'notify_user', args: { urgency: 'normal', text: 'Concise user alert: ' + 'W'.repeat(400), speakText: '' },
+    }]);
+  });
+  const modelUrl = await listen(t, server);
+  const run = await piRunner({
+    HOMEVIEW_PI_MODELS: JSON.stringify({
+      text: { provider: 'mock', model: 'flash-fixture', baseUrl: modelUrl + '/v1', apiKeyEnv: 'K' },
+    }),
+    HOMEVIEW_MEMORY_DIR: dir, K: 'fixture-key', HOMEVIEW_DEFAULT_PRINCIPAL: 'wbw1537',
+  }, [1, 2, 3]);
+  t.after(() => run.close?.());
+
+  // 1. Default policy: notifies user, stores ONE concise handoff (<= 280 chars, no Notification/Outcome duplication).
+  const normal = await run.runSubagent!({
+    principalId: 'wbw1537', task: 'normal alert', source: 'trigger:windmill:alert',
+    isTrigger: true, trigger: { source: 'windmill', kind: 'alert', quietHours: false },
+  }, AbortSignal.timeout(5000));
+  assert.equal(normal.notified, true);
+  assert.equal(normal.reportedToMain, true);
+
+  // 2. inboxPolicy='never': notifies user, but skips unseen_inbox completely.
+  const silentInbox = await run.runSubagent!({
+    principalId: 'wbw1537', task: 'routine morning brief', source: 'trigger:schedule:schedule.fired',
+    isTrigger: true, inboxPolicy: 'never',
+    trigger: { source: 'schedule', kind: 'schedule.fired', quietHours: false, inboxPolicy: 'never' },
+  }, AbortSignal.timeout(5000));
+  assert.equal(silentInbox.notified, true);
+  assert.equal(silentInbox.reportedToMain, false);
+
+  // 3. inboxPolicy='on_failure': skips inbox on success, records unnotified failure on crash.
+  const okOnFailure = await run.runSubagent!({
+    principalId: 'wbw1537', task: 'ok with on_failure', source: 'trigger:windmill:ok',
+    isTrigger: true, inboxPolicy: 'on_failure',
+    trigger: { source: 'windmill', kind: 'ok', quietHours: false, inboxPolicy: 'on_failure' },
+  }, AbortSignal.timeout(5000));
+  assert.equal(okOnFailure.notified, true);
+  assert.equal(okOnFailure.reportedToMain, false);
+
+  await assert.rejects(run.runSubagent!({
+    principalId: 'wbw1537', task: 'fail-on-failure', source: 'trigger:windmill:broken',
+    isTrigger: true, inboxPolicy: 'on_failure',
+    trigger: { source: 'windmill', kind: 'broken', quietHours: false, inboxPolicy: 'on_failure' },
+  }, AbortSignal.timeout(5000)), { category: 'model_error' });
+
+  const state = await MemoryManager.open({ HOMEVIEW_MEMORY_DIR: dir });
+  t.after(() => state.close());
+  const unseen = state.store('wbw1537').listUnseenInbox('wbw1537', 20);
+  assert.equal(unseen.length, 2);
+  assert.equal(unseen[0]!.source, 'trigger:windmill:alert');
+  assert.ok([...unseen[0]!.summary].length <= 280);
+  assert.doesNotMatch(unseen[0]!.summary, /Notification:|Outcome:/);
+  assert.equal(unseen[1]!.source, 'trigger:windmill:broken');
+  assert.equal(unseen[1]!.status, 'failed');
+  assert.equal(unseen[1]!.notified_user, 0);
+});

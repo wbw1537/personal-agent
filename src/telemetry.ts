@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent';
+import type { BootstrapMetrics } from './episodes.js';
 import type { Output, Turn } from './contract.js';
 import type { TurnErrorCategory } from './turn.js';
 import { credential } from './credentials.js';
@@ -128,10 +129,10 @@ const knownArguments: Record<string, readonly string[]> = {
   spawn_subagent: ['task', 'model', 'contextBrief', 'notifyOnComplete', 'wait', 'waitTimeoutSeconds'],
   update_state: ['action', 'section', 'op', 'match', 'content'],
   history_search: ['query', 'episode_id', 'limit', 'after'],
-  schedule_upsert: ['id', 'name', 'kind', 'runAt', 'delaySeconds', 'cronExpr', 'intervalSeconds', 'timezone', 'prompt', 'priority', 'enabled', 'model', 'inheritContext'],
+  schedule_upsert: ['id', 'name', 'kind', 'runAt', 'delaySeconds', 'cronExpr', 'intervalSeconds', 'timezone', 'prompt', 'priority', 'enabled', 'model', 'inheritContext', 'inboxPolicy'],
   schedule_list: ['includeDisabled'],
   schedule_delete: ['id'],
-  trigger_rule_upsert: ['id', 'source', 'eventMatch', 'mode', 'cooldownSeconds', 'dedupeWindowSeconds', 'priority', 'respectQuietHours', 'instruction', 'model', 'inheritContext'],
+  trigger_rule_upsert: ['id', 'source', 'eventMatch', 'mode', 'cooldownSeconds', 'dedupeWindowSeconds', 'priority', 'respectQuietHours', 'instruction', 'model', 'inheritContext', 'inboxPolicy'],
   trigger_rule_list: [],
   trigger_rule_delete: ['id'],
   trigger_history_list: ['source', 'decision', 'limit'],
@@ -207,9 +208,13 @@ export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: 
   let generationStarted = 0;
   let firstToken: number | undefined;
   let compaction: TelemetrySpan | undefined;
+  let bootstrap: BootstrapMetrics | undefined;
   const tools = new Map<string, { span: TelemetrySpan; started: number }>();
 
   return {
+    setBootstrapMetrics(metrics: BootstrapMetrics) {
+      bootstrap = metrics;
+    },
     event(event: AgentSessionEvent, cycleStarted: number) {
       switch (event.type) {
         case 'message_start':
@@ -284,6 +289,15 @@ export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: 
       for (const { span } of tools.values()) span.end({ isError: true }, true);
       const metadata = JSON.stringify({ characters: output.text.length, speech: !!output.speech, a2uiMessages: output.a2ui?.length ?? 0 });
       root.end({ 'langfuse.trace.output': metadata, 'langfuse.observation.output': metadata,
+        ...(bootstrap && {
+          'homeview.bootstrap.core_memory_bytes': bootstrap.coreMemoryBytes,
+          'homeview.bootstrap.working_state_bytes': bootstrap.workingStateBytes,
+          'homeview.bootstrap.unseen_inbox_bytes': bootstrap.unseenInboxBytes,
+          'homeview.bootstrap.recent_tail_bytes': bootstrap.recentTailBytes,
+          'homeview.bootstrap.recent_episodes_bytes': bootstrap.recentEpisodesBytes,
+          'homeview.bootstrap.total_bytes': bootstrap.totalBytes,
+          'homeview.bootstrap.inbox_count': bootstrap.inboxCount,
+        }),
         ...(error && { 'error.type': error }) }, !!error);
     },
   };

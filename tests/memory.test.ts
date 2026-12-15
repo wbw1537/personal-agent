@@ -230,3 +230,51 @@ test('inbox admits only notifications and foreground delegations and consumes on
   store.markInboxConsumed(principal, ['notified'], 'episode', 3);
   assert.deepEqual(store.listUnseenInbox(principal).map(row => row.id), ['failed']);
 });
+
+test('inbox prioritizes newest entries, archives older backlog on consume, and migrates failed-trigger check', async t => {
+  const path = await directory(t);
+  const dbPath = join(path, principal + '.sqlite3');
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(`
+    CREATE TABLE inbox_events (
+      id TEXT PRIMARY KEY, principal TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL,
+      subagent_id TEXT, status TEXT NOT NULL CHECK (status IN ('completed', 'failed')),
+      notified_user INTEGER NOT NULL CHECK (notified_user IN (0, 1)), summary TEXT NOT NULL,
+      created_at INTEGER NOT NULL, consumed_at INTEGER, consumed_episode_id TEXT,
+      CHECK (kind='subagent' OR (kind='trigger' AND notified_user=1))
+    );
+  `);
+  legacy.close();
+
+  const store = new MemoryStore(principal, path, now);
+  t.after(() => store.close());
+  for (let i = 1; i <= 10; i++) {
+    store.recordInboxEvent({ id: `ev-${String(i).padStart(2, '0')}`, source: 'subagent:test', isTrigger: false,
+      notified: true, status: 'completed', summary: `Event ${i}`, createdAt: 1000 + i });
+  }
+  const latest4 = store.listUnseenInbox(principal, 4);
+  assert.deepEqual(latest4.map(row => row.id), ['ev-07', 'ev-08', 'ev-09', 'ev-10']);
+  // A newer event arriving after bootstrap must remain unseen when ev-07..10 are consumed with archiveOlder=true.
+  store.recordInboxEvent({ id: 'ev-11', source: 'subagent:test', isTrigger: false, notified: true,
+    status: 'completed', summary: 'Event 11', createdAt: 1011 });
+  store.markInboxConsumed(principal, latest4.map(row => row.id), 'ep-1', 2000, true);
+  assert.deepEqual(store.listUnseenInbox(principal, 20).map(row => row.id), ['ev-11']);
+
+  // Migrated CHECK allows unnotified failed trigger when allowUnnotifiedFailure is explicitly enabled.
+  assert.equal(store.recordInboxEvent({
+    id: 'trig-fail', source: 'trigger:windmill:mail', isTrigger: true, notified: false,
+    status: 'failed', summary: 'Trigger crashed', createdAt: 1012, allowUnnotifiedFailure: true,
+  }), true);
+  assert.equal(store.recordInboxEvent({
+    id: 'trig-ok', source: 'trigger:windmill:mail', isTrigger: true, notified: false,
+    status: 'completed', summary: 'Silent ok', createdAt: 1013, allowUnnotifiedFailure: true,
+  }), false);
+
+  store.ensureEpisode('ep-old', 10);
+  store.finishEpisode('ep-old', '[Topic A] Older summary', 20);
+  store.ensureEpisode('ep-empty', 30);
+  store.finishEpisode('ep-empty', '   ', 40);
+  store.ensureEpisode('ep-new', 50);
+  store.finishEpisode('ep-new', '[Topic B] Newer summary', 60);
+  assert.deepEqual(store.recentClosedEpisodeSummaries(5).map(e => e.episode_id), ['ep-new', 'ep-old']);
+});

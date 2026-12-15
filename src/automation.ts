@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import type { AudioProxy } from './audio.js';
-import { modelAliasPattern, principalPattern, triggerSourcePattern, type ProactiveChannel, type ProactiveEvent, type TriggerDecision,
-  type TriggerResponse, type TriggerSource, type Urgency } from './contract.js';
+import { inboxPolicies, modelAliasPattern, principalPattern, triggerSourcePattern, type InboxPolicy, type ProactiveChannel, type ProactiveEvent,
+  type TriggerDecision, type TriggerResponse, type TriggerSource, type Urgency } from './contract.js';
 import { defaultTimezone, localTimeFormatter, localTimeParts, nextCronOccurrence } from './cron.js';
 import { initializeFile } from './private-storage.js';
 
@@ -34,12 +34,14 @@ export type ScheduleInput = {
   id?: string; name: string; kind: ScheduleKind; runAt?: string; delaySeconds?: number;
   cronExpr?: string; intervalSeconds?: number; timezone?: string; prompt: string;
   priority?: Urgency; enabled?: boolean; model?: string; inheritContext?: boolean;
+  inboxPolicy?: InboxPolicy;
 };
 type ScheduleRow = {
   id: string; principal: string; name: string; kind: ScheduleKind; run_at_ms: number;
   cron_expr: string | null; interval_seconds: number | null; timezone: string; prompt: string;
   priority: Urgency; enabled: number; last_fired_at_ms: number | null; fire_count: number;
   created_at_ms: number; updated_at_ms: number; model: string | null; inherit_context: number | null;
+  inbox_policy: InboxPolicy | null;
 };
 
 function scheduleView(row: ScheduleRow) {
@@ -50,6 +52,7 @@ function scheduleView(row: ScheduleRow) {
     timezone: row.timezone, prompt: row.prompt, priority: row.priority, enabled: Boolean(row.enabled),
     ...(row.model !== null && { model: row.model }),
     ...(row.inherit_context !== null && { inheritContext: Boolean(row.inherit_context) }),
+    ...(row.inbox_policy !== null && { inboxPolicy: row.inbox_policy }),
     ...(row.last_fired_at_ms !== null && { lastFiredAt: iso(row.last_fired_at_ms) }),
     fireCount: row.fire_count, createdAt: iso(row.created_at_ms), updatedAt: iso(row.updated_at_ms),
   };
@@ -60,12 +63,13 @@ export type TriggerRuleInput = {
   id: string; source: TriggerSource; eventMatch: string; mode: typeof ruleModes[number];
   cooldownSeconds?: number; dedupeWindowSeconds?: number; priority?: Urgency;
   respectQuietHours?: boolean; instruction?: string; model?: string; inheritContext?: boolean;
+  inboxPolicy?: InboxPolicy;
 };
 type RuleRow = {
   id: string; principal: string; source: TriggerSource; event_match: string; mode: TriggerRuleInput['mode'];
   cooldown_seconds: number; dedupe_window_seconds: number; priority: Urgency; respect_quiet_hours: number;
   instruction: string; last_fired_at_ms: number | null; created_at_ms: number; updated_at_ms: number;
-  model: string | null; inherit_context: number | null;
+  model: string | null; inherit_context: number | null; inbox_policy: InboxPolicy | null;
 };
 const bootstrapRules: TriggerRuleInput[] = [
   { id: 'codex.ticket_terminal', source: 'codex', eventMatch: 'ticket.*', mode: 'auto',
@@ -83,6 +87,7 @@ function ruleView(row: RuleRow) {
     priority: row.priority, respectQuietHours: Boolean(row.respect_quiet_hours), instruction: row.instruction,
     ...(row.model !== null && { model: row.model }),
     ...(row.inherit_context !== null && { inheritContext: Boolean(row.inherit_context) }),
+    ...(row.inbox_policy !== null && { inboxPolicy: row.inbox_policy }),
     ...(row.last_fired_at_ms !== null && { lastFiredAt: iso(row.last_fired_at_ms) }),
     createdAt: iso(row.created_at_ms), updatedAt: iso(row.updated_at_ms),
   };
@@ -98,7 +103,7 @@ type EventRow = {
 };
 export type TriggerJob = {
   event: EventInput; eventId: string; ruleId?: string; instruction?: string; schedulePrompt?: string; timezone?: string;
-  priority: Urgency; respectQuietHours: boolean; model?: string;
+  priority: Urgency; respectQuietHours: boolean; model?: string; inboxPolicy?: InboxPolicy;
 };
 type Admission = { response: TriggerResponse; job?: TriggerJob };
 
@@ -234,13 +239,14 @@ export class AutomationStore {
           id TEXT PRIMARY KEY, principal TEXT NOT NULL,
           source TEXT NOT NULL CHECK(length(source) BETWEEN 1 AND 32), event_match TEXT NOT NULL,
           mode TEXT NOT NULL CHECK(mode IN ('off','observe','auto')),
-          cooldown_seconds INTEGER NOT NULL DEFAULT 300 CHECK(cooldown_seconds BETWEEN 5 AND 86400),
+          cooldown_seconds INTEGER NOT NULL DEFAULT 300 CHECK(cooldown_seconds BETWEEN 0 AND 86400),
           dedupe_window_seconds INTEGER NOT NULL DEFAULT 60 CHECK(dedupe_window_seconds BETWEEN 0 AND 86400),
           priority TEXT NOT NULL CHECK(priority IN ('low','normal','critical')),
           respect_quiet_hours INTEGER NOT NULL DEFAULT 1 CHECK(respect_quiet_hours IN (0,1)),
           instruction TEXT NOT NULL CHECK(length(instruction) <= 1000), last_fired_at_ms INTEGER,
           created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
-          model TEXT, inherit_context INTEGER CHECK(inherit_context IN (0,1))
+          model TEXT, inherit_context INTEGER CHECK(inherit_context IN (0,1)),
+          inbox_policy TEXT CHECK(inbox_policy IN ('always','on_failure','never'))
         ) STRICT;
         CREATE INDEX IF NOT EXISTS rule_principal_source ON trigger_rules(principal, source);
         CREATE TABLE IF NOT EXISTS trigger_events (
@@ -281,37 +287,44 @@ export class AutomationStore {
       if (!scheduleCols.has('inherit_context')) {
         this.db.exec('ALTER TABLE schedules ADD COLUMN inherit_context INTEGER CHECK(inherit_context IN (0,1))');
       }
+      if (!scheduleCols.has('inbox_policy')) {
+        this.db.exec("ALTER TABLE schedules ADD COLUMN inbox_policy TEXT CHECK(inbox_policy IN ('always','on_failure','never'))");
+      }
       const ruleCols = columns('trigger_rules');
       if (!ruleCols.has('model')) this.db.exec('ALTER TABLE trigger_rules ADD COLUMN model TEXT');
       if (!ruleCols.has('inherit_context')) {
         this.db.exec('ALTER TABLE trigger_rules ADD COLUMN inherit_context INTEGER CHECK(inherit_context IN (0,1))');
       }
+      if (!ruleCols.has('inbox_policy')) {
+        this.db.exec("ALTER TABLE trigger_rules ADD COLUMN inbox_policy TEXT CHECK(inbox_policy IN ('always','on_failure','never'))");
+      }
       const ruleTableSql = (this.db.prepare(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'trigger_rules'",
       ).get() as { sql?: string } | undefined)?.sql ?? '';
-      if (ruleTableSql.includes('CHECK(source IN (')) {
+      if (ruleTableSql.includes('CHECK(source IN (') || ruleTableSql.includes('BETWEEN 5 AND 86400')) {
         this.transaction(() => {
           this.db.exec(`
             CREATE TABLE trigger_rules_migrated (
               id TEXT PRIMARY KEY, principal TEXT NOT NULL,
               source TEXT NOT NULL CHECK(length(source) BETWEEN 1 AND 32), event_match TEXT NOT NULL,
               mode TEXT NOT NULL CHECK(mode IN ('off','observe','auto')),
-              cooldown_seconds INTEGER NOT NULL DEFAULT 300 CHECK(cooldown_seconds BETWEEN 5 AND 86400),
+              cooldown_seconds INTEGER NOT NULL DEFAULT 300 CHECK(cooldown_seconds BETWEEN 0 AND 86400),
               dedupe_window_seconds INTEGER NOT NULL DEFAULT 60 CHECK(dedupe_window_seconds BETWEEN 0 AND 86400),
               priority TEXT NOT NULL CHECK(priority IN ('low','normal','critical')),
               respect_quiet_hours INTEGER NOT NULL DEFAULT 1 CHECK(respect_quiet_hours IN (0,1)),
               instruction TEXT NOT NULL CHECK(length(instruction) <= 1000), last_fired_at_ms INTEGER,
               created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
-              model TEXT, inherit_context INTEGER CHECK(inherit_context IN (0,1))
+              model TEXT, inherit_context INTEGER CHECK(inherit_context IN (0,1)),
+              inbox_policy TEXT CHECK(inbox_policy IN ('always','on_failure','never'))
             ) STRICT;
             INSERT INTO trigger_rules_migrated (
               id, principal, source, event_match, mode, cooldown_seconds, dedupe_window_seconds,
               priority, respect_quiet_hours, instruction, last_fired_at_ms, created_at_ms, updated_at_ms,
-              model, inherit_context
+              model, inherit_context, inbox_policy
             ) SELECT
               id, principal, source, event_match, mode, cooldown_seconds, dedupe_window_seconds,
               priority, respect_quiet_hours, instruction, last_fired_at_ms, created_at_ms, updated_at_ms,
-              model, inherit_context
+              model, inherit_context, inbox_policy
             FROM trigger_rules;
             DROP TABLE trigger_rules;
             ALTER TABLE trigger_rules_migrated RENAME TO trigger_rules;
@@ -376,18 +389,20 @@ export class AutomationStore {
       check(Number.isSafeInteger(runAt) && Math.abs(runAt) <= 8.64e15 &&
         (intervalSeconds === null || intervalSeconds * 1000 <= 8.64e15 - Math.max(now, runAt)), 'Schedule time is out of range.');
       check(input.model === undefined || modelAliasPattern.test(input.model), 'Invalid model alias.');
+      check(input.inboxPolicy === undefined || inboxPolicies.includes(input.inboxPolicy), 'Invalid inboxPolicy.');
       const model = input.model ?? old?.model ?? null;
       const inheritContext = input.inheritContext !== undefined ? Number(input.inheritContext) : (old?.inherit_context ?? null);
+      const inboxPolicy = input.inboxPolicy ?? old?.inbox_policy ?? null;
       const row = this.db.prepare(`
         INSERT INTO schedules (id, principal, name, kind, run_at_ms, cron_expr, interval_seconds, timezone, prompt, priority,
-          enabled, created_at_ms, updated_at_ms, model, inherit_context) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          enabled, created_at_ms, updated_at_ms, model, inherit_context, inbox_policy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, run_at_ms=excluded.run_at_ms, cron_expr=excluded.cron_expr,
           interval_seconds=excluded.interval_seconds, timezone=excluded.timezone, prompt=excluded.prompt,
           priority=excluded.priority, enabled=excluded.enabled, updated_at_ms=excluded.updated_at_ms,
-          model=excluded.model, inherit_context=excluded.inherit_context RETURNING *
+          model=excluded.model, inherit_context=excluded.inherit_context, inbox_policy=excluded.inbox_policy RETURNING *
       `).get(id, principal, input.name, input.kind, runAt, cronExpr, intervalSeconds, timezone, input.prompt,
         input.priority ?? old?.priority ?? 'normal', Number(input.enabled ?? (old ? Boolean(old.enabled) : true)),
-        now, now, model, inheritContext) as ScheduleRow;
+        now, now, model, inheritContext, inboxPolicy) as ScheduleRow;
       return scheduleView(row);
     });
   }
@@ -423,7 +438,7 @@ export class AutomationStore {
       return this.recordAdmission({
         principal: schedule.principal, source: 'schedule', kind: 'schedule.fired', priority: schedule.priority,
         summary: schedule.name, payload: { scheduleId: externalId(id), name: schedule.name, runAt: iso(schedule.run_at_ms) },
-      }, now, schedule.prompt, schedule.timezone, schedule.model ?? undefined);
+      }, now, schedule.prompt, schedule.timezone, schedule.model ?? undefined, schedule.inbox_policy ?? undefined);
     });
   }
 
@@ -441,23 +456,25 @@ export class AutomationStore {
       'Trigger rule limit reached (64).');
     const cooldown = input.cooldownSeconds ?? old?.cooldown_seconds ?? 300;
     const dedupe = input.dedupeWindowSeconds ?? old?.dedupe_window_seconds ?? 60;
-    check(Number.isInteger(cooldown) && cooldown >= 5 && cooldown <= 86400, 'Cooldown must be 5 to 86400 seconds.');
+    check(Number.isInteger(cooldown) && cooldown >= 0 && cooldown <= 86400, 'Cooldown must be 0 to 86400 seconds.');
     check(Number.isInteger(dedupe) && dedupe >= 0 && dedupe <= 86400, 'Dedupe window must be 0 to 86400 seconds.');
     check(input.model === undefined || modelAliasPattern.test(input.model), 'Invalid model alias.');
+    check(input.inboxPolicy === undefined || inboxPolicies.includes(input.inboxPolicy), 'Invalid inboxPolicy.');
     const model = input.model ?? old?.model ?? null;
     const inheritContext = input.inheritContext !== undefined ? Number(input.inheritContext) : (old?.inherit_context ?? null);
+    const inboxPolicy = input.inboxPolicy ?? old?.inbox_policy ?? null;
     const row = this.db.prepare(`
       INSERT INTO trigger_rules (id, principal, source, event_match, mode, cooldown_seconds, dedupe_window_seconds,
-        priority, respect_quiet_hours, instruction, created_at_ms, updated_at_ms, model, inherit_context)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        priority, respect_quiet_hours, instruction, created_at_ms, updated_at_ms, model, inherit_context, inbox_policy)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET source=excluded.source, event_match=excluded.event_match, mode=excluded.mode,
         cooldown_seconds=excluded.cooldown_seconds, dedupe_window_seconds=excluded.dedupe_window_seconds, priority=excluded.priority,
         respect_quiet_hours=excluded.respect_quiet_hours, instruction=excluded.instruction, updated_at_ms=excluded.updated_at_ms,
-        model=excluded.model, inherit_context=excluded.inherit_context
+        model=excluded.model, inherit_context=excluded.inherit_context, inbox_policy=excluded.inbox_policy
       RETURNING *
     `).get(id, principal, input.source, input.eventMatch, input.mode, cooldown, dedupe, input.priority ?? old?.priority ?? 'normal',
       Number(input.respectQuietHours ?? (old ? Boolean(old.respect_quiet_hours) : true)),
-      input.instruction ?? old?.instruction ?? '', now, now, model, inheritContext) as RuleRow;
+      input.instruction ?? old?.instruction ?? '', now, now, model, inheritContext, inboxPolicy) as RuleRow;
     return ruleView(row);
   }
 
@@ -495,7 +512,7 @@ export class AutomationStore {
   }
 
   private recordAdmission(event: EventInput, now: number, schedulePrompt?: string, timezone?: string,
-    scheduleModel?: string): Admission {
+    scheduleModel?: string, scheduleInboxPolicy?: InboxPolicy): Admission {
     this.seed(event.principal, now);
     const rules = this.db.prepare('SELECT * FROM trigger_rules WHERE principal = ? AND source = ? ORDER BY id')
       .all(event.principal, event.source) as RuleRow[];
@@ -515,7 +532,7 @@ export class AutomationStore {
       SELECT 1 FROM trigger_events WHERE principal = ? AND rule_id = ? AND source = ? AND dedupe_key = ?
         AND decision IN ('observed', 'cooldown', 'queued_auto') AND created_at_ms > ? LIMIT 1
     `).get(event.principal, rule.id, event.source, event.dedupeKey, now - rule.dedupe_window_seconds * 1000)) decision = 'deduped';
-    else if (rule.last_fired_at_ms !== null && now - rule.last_fired_at_ms < rule.cooldown_seconds * 1000) decision = 'cooldown';
+    else if (rule.cooldown_seconds > 0 && rule.last_fired_at_ms !== null && now - rule.last_fired_at_ms < rule.cooldown_seconds * 1000) decision = 'cooldown';
     else {
       decision = rule.mode === 'observe' ? 'observed' : 'queued_auto';
       this.db.prepare('UPDATE trigger_rules SET last_fired_at_ms = ? WHERE id = ?').run(now, rule.id);
@@ -533,11 +550,13 @@ export class AutomationStore {
     const ruleId = rule && externalId(rule.id);
     const accepted = decision === 'queued_auto';
     const model = scheduleModel ?? rule?.model ?? undefined;
+    const inboxPolicy = scheduleInboxPolicy ?? rule?.inbox_policy ?? undefined;
     return {
       response: { accepted, decision, ruleId, eventId },
       ...(accepted && { job: { event, eventId, ruleId, schedulePrompt, timezone, instruction: rule?.instruction,
         priority: event.priority ?? rule?.priority ?? 'normal', respectQuietHours: !rule || Boolean(rule.respect_quiet_hours),
-        ...(model !== undefined && { model }) } }),
+        ...(model !== undefined && { model }),
+        ...(inboxPolicy !== undefined && { inboxPolicy }) } }),
     };
   }
 

@@ -65,6 +65,8 @@ export const triggerSources = [...webhookSources, 'schedule'] as const;
 export type TriggerSource = string;
 export const triggerDecisions = ['ignored_off', 'observed', 'deduped', 'cooldown', 'queued_auto', 'unmatched'] as const;
 export type TriggerDecision = typeof triggerDecisions[number];
+export const inboxPolicies = ['always', 'on_failure', 'never'] as const;
+export type InboxPolicy = typeof inboxPolicies[number];
 
 export const triggerInput = z.object({
   source: z.string().regex(triggerSourcePattern).refine(value => value !== 'schedule', 'Reserved trigger source'),
@@ -94,7 +96,7 @@ export type Turn = z.infer<typeof turnInput> & {
   subscriptionApproved?: boolean;
   trigger?: {
     source: TriggerSource; kind: string; ruleId?: string; quietHours: boolean;
-    model?: string; eventId?: string;
+    model?: string; eventId?: string; inboxPolicy?: InboxPolicy;
   };
 };
 export type SubagentRequest = {
@@ -108,6 +110,7 @@ export type SubagentRequest = {
   timezone?: string;
   isTrigger?: boolean;
   notifyOnComplete?: boolean;
+  inboxPolicy?: InboxPolicy;
   trigger?: Turn['trigger'];
 };
 export type SubagentResult = {

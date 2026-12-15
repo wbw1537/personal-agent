@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createCodemodeExtension, createMcpExtension } from '@earendil-works/pi-coding-agent';
 import type { ExtensionFactory, LoadedMcpConfig, ToolDefinition } from '@earendil-works/pi-coding-agent';
@@ -6,29 +7,75 @@ import { credential } from './credentials.js';
 
 const servers: readonly {
   name: string; url: string; token: string; file: string; timeoutEnv: string; defaultTimeout: number;
+  maxConcurrencyEnv: string;
 }[] = [
   { name: 'ha', url: 'HOMEVIEW_MCP_HA_URL', token: 'HOMEVIEW_MCP_HA_TOKEN', file: 'homeview-mcp-ha-token',
-    timeoutEnv: 'HOMEVIEW_MCP_HA_TIMEOUT_SECONDS', defaultTimeout: 30 },
+    timeoutEnv: 'HOMEVIEW_MCP_HA_TIMEOUT_SECONDS', defaultTimeout: 30,
+    maxConcurrencyEnv: 'HOMEVIEW_MCP_HA_MAX_CONCURRENCY' },
   { name: 'windmill', url: 'HOMEVIEW_MCP_WINDMILL_URL', token: 'HOMEVIEW_MCP_WINDMILL_TOKEN', file: 'homeview-mcp-windmill-token',
-    timeoutEnv: 'HOMEVIEW_MCP_WINDMILL_TIMEOUT_SECONDS', defaultTimeout: 60 },
+    timeoutEnv: 'HOMEVIEW_MCP_WINDMILL_TIMEOUT_SECONDS', defaultTimeout: 60,
+    maxConcurrencyEnv: 'HOMEVIEW_MCP_WINDMILL_MAX_CONCURRENCY' },
   { name: 'codex', url: 'HOMEVIEW_MCP_CODEX_URL', token: 'HOMEVIEW_MCP_CODEX_TOKEN', file: 'homeview-mcp-codex-token',
-    timeoutEnv: 'HOMEVIEW_MCP_CODEX_TIMEOUT_SECONDS', defaultTimeout: 60 },
+    timeoutEnv: 'HOMEVIEW_MCP_CODEX_TIMEOUT_SECONDS', defaultTimeout: 60,
+    maxConcurrencyEnv: 'HOMEVIEW_MCP_CODEX_MAX_CONCURRENCY' },
   { name: 'colab', url: 'HOMEVIEW_MCP_COLAB_URL', token: 'HOMEVIEW_MCP_COLAB_TOKEN', file: 'homeview-mcp-colab-token',
-    timeoutEnv: 'HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS', defaultTimeout: 120 },
+    timeoutEnv: 'HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS', defaultTimeout: 120,
+    maxConcurrencyEnv: 'HOMEVIEW_MCP_COLAB_MAX_CONCURRENCY' },
   { name: 'knowledge', url: 'HOMEVIEW_MCP_KNOWLEDGE_URL', token: 'HOMEVIEW_MCP_KNOWLEDGE_TOKEN', file: 'homeview-mcp-knowledge-token',
-    timeoutEnv: 'HOMEVIEW_MCP_KNOWLEDGE_TIMEOUT_SECONDS', defaultTimeout: 30 },
+    timeoutEnv: 'HOMEVIEW_MCP_KNOWLEDGE_TIMEOUT_SECONDS', defaultTimeout: 30,
+    maxConcurrencyEnv: 'HOMEVIEW_MCP_KNOWLEDGE_MAX_CONCURRENCY' },
   { name: 'email', url: 'HOMEVIEW_MCP_EMAIL_URL', token: 'HOMEVIEW_MCP_EMAIL_TOKEN', file: 'homeview-mcp-email-token',
-    timeoutEnv: 'HOMEVIEW_MCP_EMAIL_TIMEOUT_SECONDS', defaultTimeout: 30 },
+    timeoutEnv: 'HOMEVIEW_MCP_EMAIL_TIMEOUT_SECONDS', defaultTimeout: 30,
+    maxConcurrencyEnv: 'HOMEVIEW_MCP_EMAIL_MAX_CONCURRENCY' },
 ];
 
 const startupWaitMs = 4000;
 
 type Exposure = 'hybrid' | 'direct' | 'codemode';
 
-export async function loadMcpConfigFromEnv(env: NodeJS.ProcessEnv): Promise<{ config: LoadedMcpConfig; exposure: Exposure }> {
+export type McpConcurrencyLimits = Readonly<Record<string, number>>;
+
+function createSemaphore(limit: number) {
+  let active = 0;
+  const queue: Array<() => void> = [];
+  async function acquire(signal?: AbortSignal) {
+    if (signal?.aborted) throw new Error('Tool execution aborted while waiting for concurrency slot');
+    if (active < limit) {
+      active++;
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const grant = () => {
+        listener?.[Symbol.dispose]();
+        active++;
+        resolve();
+      };
+      const listener = signal ? addAbortListener(signal, () => {
+        const index = queue.indexOf(grant);
+        if (index >= 0) queue.splice(index, 1);
+        reject(new Error('Tool execution aborted while waiting for concurrency slot'));
+      }) : undefined;
+      queue.push(grant);
+    });
+  }
+  function release() {
+    active--;
+    queue.shift()?.();
+  }
+  return async <T>(signal: AbortSignal | undefined, fn: () => Promise<T> | T): Promise<T> => {
+    await acquire(signal);
+    try { return await fn(); }
+    finally { release(); }
+  };
+}
+
+export async function loadMcpConfigFromEnv(env: NodeJS.ProcessEnv): Promise<{
+  config: LoadedMcpConfig; exposure: Exposure; concurrency: McpConcurrencyLimits;
+}> {
   const exposure = env.HOMEVIEW_MCP_EXPOSURE || 'hybrid';
   if (exposure !== 'hybrid' && exposure !== 'direct' && exposure !== 'codemode') throw new Error('Invalid HOMEVIEW_MCP_EXPOSURE');
   const config: LoadedMcpConfig = { servers: [], errors: [] };
+  const concurrency: Record<string, number> = {};
   for (const server of servers) {
     const value = env[server.url];
     if (!value) continue;
@@ -41,6 +88,14 @@ export async function loadMcpConfigFromEnv(env: NodeJS.ProcessEnv): Promise<{ co
     if (timeoutValue !== undefined && (!/^\d+$/.test(timeoutValue) || timeout < 5 || timeout > 300)) {
       throw new Error('Invalid ' + server.timeoutEnv + ', expected integer seconds from 5 to 300');
     }
+    const concurrencyValue = env[server.maxConcurrencyEnv];
+    if (concurrencyValue !== undefined && concurrencyValue !== '') {
+      const parsed = Number(concurrencyValue);
+      if (!/^\d+$/.test(concurrencyValue) || !Number.isInteger(parsed) || parsed < 1 || parsed > 32) {
+        throw new Error('Invalid ' + server.maxConcurrencyEnv + ', expected integer from 1 to 32');
+      }
+      concurrency[server.name] = parsed;
+    }
     const token = await credential(env, server.token, server.file);
     if (!token) continue;
     // Pi expands dollar references in configured headers. Double them to pass a literal bearer value.
@@ -49,7 +104,7 @@ export async function loadMcpConfigFromEnv(env: NodeJS.ProcessEnv): Promise<{ co
       config: { type: 'http', url: url.href, exposure: serverExposure, timeout,
         headers: { Authorization: 'Bearer ' + token.replaceAll('$', () => '$$') } } });
   }
-  return { config, exposure };
+  return { config, exposure, concurrency };
 }
 
 type ToolMetadata = Omit<ToolDefinition, 'execute'>;
@@ -87,9 +142,12 @@ function describeCodemodeTools(catalog: readonly ToolMetadata[]) {
   }, 2400);
 }
 
-export function homeviewMcpExtension(config: LoadedMcpConfig, codemode: boolean) {
+export function homeviewMcpExtension(config: LoadedMcpConfig, codemode: boolean, concurrency: McpConcurrencyLimits = {}) {
   const allowed = config.servers.map(server => ({
-    prefix: 'mcp__' + server.name + '__', exposure: server.config.exposure,
+    name: server.name,
+    prefix: 'mcp__' + server.name + '__',
+    exposure: server.config.exposure,
+    limit: concurrency[server.name] ? createSemaphore(concurrency[server.name]!) : undefined,
   }));
   let startupTools: Map<string, ToolMetadata> | undefined = new Map();
   let startup: Promise<void> | undefined;
@@ -157,8 +215,9 @@ export function homeviewMcpExtension(config: LoadedMcpConfig, codemode: boolean)
         const guarded: ToolDefinition = { ...metadata, execute: (...args) => {
           const turn = activeSignal();
           if (!turn || turn.aborted) throw new Error('Tool unavailable for this turn');
-          args[2] = args[2] ? AbortSignal.any([args[2], turn]) : turn;
-          return execute(...args);
+          const combined = args[2] ? AbortSignal.any([args[2], turn]) : turn;
+          args[2] = combined;
+          return server.limit ? server.limit(combined, () => execute(...args)) : execute(...args);
         } };
         if (server.exposure === 'codemode') pi.registerTool(guarded);
         else if (tool.exposure === 'direct') direct.set(tool.name, guarded);

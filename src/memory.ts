@@ -80,11 +80,27 @@ function setupSchema(db: DatabaseSync) {
       subagent_id TEXT, status TEXT NOT NULL CHECK (status IN ('completed', 'failed')),
       notified_user INTEGER NOT NULL CHECK (notified_user IN (0, 1)), summary TEXT NOT NULL,
       created_at INTEGER NOT NULL, consumed_at INTEGER, consumed_episode_id TEXT,
-      CHECK (kind='subagent' OR (kind='trigger' AND notified_user=1))
+      CHECK (kind='subagent' OR (kind='trigger' AND (notified_user=1 OR status='failed')))
     );
     CREATE INDEX IF NOT EXISTS episodes_recent ON episodes (principal, updated_at DESC);
     CREATE INDEX IF NOT EXISTS inbox_unseen ON inbox_events (principal, created_at, id) WHERE consumed_at IS NULL;
   `);
+  const inboxSql = (db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='inbox_events'").get() as { sql?: string } | undefined)?.sql ?? '';
+  if (inboxSql.includes("kind='trigger' AND notified_user=1")) {
+    db.exec(`
+      CREATE TABLE inbox_events_migrated (
+        id TEXT PRIMARY KEY, principal TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL,
+        subagent_id TEXT, status TEXT NOT NULL CHECK (status IN ('completed', 'failed')),
+        notified_user INTEGER NOT NULL CHECK (notified_user IN (0, 1)), summary TEXT NOT NULL,
+        created_at INTEGER NOT NULL, consumed_at INTEGER, consumed_episode_id TEXT,
+        CHECK (kind='subagent' OR (kind='trigger' AND (notified_user=1 OR status='failed')))
+      );
+      INSERT INTO inbox_events_migrated SELECT * FROM inbox_events;
+      DROP TABLE inbox_events;
+      ALTER TABLE inbox_events_migrated RENAME TO inbox_events;
+      CREATE INDEX IF NOT EXISTS inbox_unseen ON inbox_events (principal, created_at, id) WHERE consumed_at IS NULL;
+    `);
+  }
   const columns = db.prepare('PRAGMA table_info(transcripts)').all();
   if (!columns.some(column => column.name === 'episode_id')) db.exec('ALTER TABLE transcripts ADD COLUMN episode_id TEXT');
   db.exec('CREATE INDEX IF NOT EXISTS transcripts_episode ON transcripts (principal, episode_id, timestamp)');
@@ -300,6 +316,14 @@ export class MemoryStore {
     return episodePage(this.db, this.principal, limit, before);
   }
 
+  recentClosedEpisodeSummaries(limit = 5): Array<Pick<Episode, 'episode_id' | 'closed_at' | 'updated_at' | 'summary'>> {
+    return this.db.prepare(`
+      SELECT episode_id, closed_at, updated_at, summary FROM episodes
+      WHERE principal=? AND status='closed' AND episode_id NOT GLOB 'legacy-memory-*' AND trim(summary)<>''
+      ORDER BY COALESCE(closed_at, updated_at) DESC, rowid DESC LIMIT ?
+    `).all(this.principal, Math.max(1, Math.min(20, limit))) as Array<Pick<Episode, 'episode_id' | 'closed_at' | 'updated_at' | 'summary'>>;
+  }
+
   commitEpisode(id: string, summary: string, tail: string, expectedStatus: 'open' | 'reflecting' | 'closing',
     proposal?: { state: ReflectionState; changes: ReflectionChanges }, now = Date.now()) {
     const closed = transaction(this.db, () => {
@@ -397,8 +421,9 @@ export class MemoryStore {
   recordInboxEvent(input: {
     id: string; source: string; isTrigger: boolean; notified: boolean;
     status: InboxEvent['status']; summary: string; createdAt?: number;
+    allowUnnotifiedFailure?: boolean;
   }) {
-    if (input.isTrigger && !input.notified) return false;
+    if (input.isTrigger && !input.notified && !(input.allowUnnotifiedFailure && input.status === 'failed')) return false;
     return Boolean(this.db.prepare(`
       INSERT OR IGNORE INTO inbox_events (id, principal, source, kind, subagent_id, status, notified_user, summary, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -408,17 +433,38 @@ export class MemoryStore {
 
   listUnseenInbox(principal: string, limit = 20): InboxEvent[] {
     if (principal !== this.principal) return [];
-    return this.db.prepare(`
-      SELECT * FROM inbox_events WHERE principal=? AND consumed_at IS NULL ORDER BY created_at, id LIMIT ?
+    const rows = this.db.prepare(`
+      SELECT * FROM inbox_events WHERE principal=? AND consumed_at IS NULL ORDER BY created_at DESC, id DESC LIMIT ?
     `).all(principal, limit) as InboxEvent[];
+    return rows.reverse();
   }
 
-  markInboxConsumed(principal: string, ids: readonly string[], episodeId: string, now = Date.now()) {
+  markInboxConsumed(principal: string, ids: readonly string[], episodeId: string, now = Date.now(), archiveOlder = false) {
     if (principal !== this.principal || !ids.length) return;
     const update = this.db.prepare(`
       UPDATE inbox_events SET consumed_at=?, consumed_episode_id=? WHERE principal=? AND id=? AND consumed_at IS NULL
     `);
-    transaction(this.db, () => { for (const id of ids) update.run(now, episodeId, principal, id); });
+    const findBounds = this.db.prepare(`
+      SELECT created_at, id FROM inbox_events WHERE principal=? AND id=?
+    `);
+    const archive = this.db.prepare(`
+      UPDATE inbox_events SET consumed_at=?, consumed_episode_id=?
+      WHERE principal=? AND consumed_at IS NULL AND (created_at < ? OR (created_at = ? AND id < ?))
+    `);
+    transaction(this.db, () => {
+      let oldest: { created_at: number; id: string } | undefined;
+      if (archiveOlder) {
+        for (const id of ids) {
+          const row = findBounds.get(principal, id) as { created_at: number; id: string } | undefined;
+          if (!row) continue;
+          if (!oldest || row.created_at < oldest.created_at || (row.created_at === oldest.created_at && row.id < oldest.id)) {
+            oldest = row;
+          }
+        }
+      }
+      for (const id of ids) update.run(now, episodeId, principal, id);
+      if (oldest) archive.run(now, episodeId, principal, oldest.created_at, oldest.created_at, oldest.id);
+    });
   }
 
   close() { this.db.close(); }
