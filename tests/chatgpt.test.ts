@@ -85,6 +85,8 @@ test('shared model discovery, owner-only resources, Pi Responses stream and heav
   let requests = 0;
   let visible = true;
   let renew = false;
+  let inspectRuntime = false;
+  let observed = false;
   const schedule = { id: 'renew', name: 'renew', kind: 'once' as const, model: 'heavy', prompt: 'test' };
   const runAt = new Date(Date.now() + 3_600_000).toISOString();
   const local = globalThis.fetch;
@@ -111,10 +113,15 @@ test('shared model discovery, owner-only resources, Pi Responses stream and heav
     assert.ok(!('max_output_tokens' in payload || 'temperature' in payload || 'previous_response_id' in payload));
     if (requests > 0 && requests < 6) assert.ok(payload.input.some((i: any) => i.type === 'additional_tools'));
     requests++;
-    if (renew) {
-      renew = false;
-      const item = { id: 'fc_1', call_id: 'call_1', type: 'function_call', name: 'schedule_upsert',
-        arguments: JSON.stringify({ ...schedule, runAt, enabled: true }) };
+    if (requests === 11) {
+      const output = payload.input.find((item: any) => item.type === 'function_call_output');
+      const text = typeof output?.output === 'string' ? output.output : output?.output?.[0]?.text;
+      observed = Boolean(text && JSON.parse(text).current?.model === 'chatgpt/' + astra);
+    }
+    if (renew || inspectRuntime) {
+      const item = { id: 'fc_1', call_id: 'call_1', type: 'function_call', name: inspectRuntime ? 'runtime' : 'schedule_upsert',
+        arguments: JSON.stringify(inspectRuntime ? { action: 'status' } : { ...schedule, runAt, enabled: true }) };
+      renew = inspectRuntime = false;
       const events = [
         { type: 'response.output_item.added', output_index: 0, item: { ...item, arguments: '' } },
         { type: 'response.function_call_arguments.delta', output_index: 0, delta: item.arguments },
@@ -234,13 +241,16 @@ test('shared model discovery, owner-only resources, Pi Responses stream and heav
   assert.ok(run.automation!.deleteSchedule('other', schedule.id).deleted);
   assert.equal(await run.subscription!.probe(true), true);
   await assert.rejects(run.runSubagent!(request, signal), { detail: 'chatgpt_limit' });
+  inspectRuntime = true;
+  assert.equal((await send(owner)).status, 200);
+  assert.ok(observed, 'Runtime reports the subscription catalog ID even on the OpenAI transport');
   visible = false;
   assert.deepEqual((await bootstrap(ordinary)).models.map((m: any) => m.id), ['deepseek/deepseek-flash']);
   assert.equal((await send(owner)).status, 400);
   assert.equal((await send(owner, 'heavy')).status, 400);
   assert.deepEqual((await bootstrap(owner)).presets.map((p: any) => p.alias), ['text']);
   await assert.rejects(run.runSubagent!(request, signal), { detail: 'chatgpt_unavailable' });
-  assert.equal(requests, 9);
+  assert.equal(requests, 11);
 });
 
 test('API-key OpenAI and OAuth can share a slug on cold start with separate credentials', async t => {

@@ -439,16 +439,20 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     },
   }) : undefined;
 
-  function resolveSessionCompactionModel(session: AgentSession, turnModel?: ResolvedModel, foreground = true) {
+  function workingModel(session: AgentSession, turnModel?: ResolvedModel, foreground = true) {
     const branch = session.sessionManager.getBranch();
     const router = foreground ? pool.virtualModel : pool.backgroundModel;
-    const working = pool.resolveWorkingModel({
+    return pool.resolveWorkingModel({
       state: latestRoutedState(branch, router.provider, router.id),
       model: session.routedModel?.model ?? latestAssistantPhysicalModel(branch),
       messages: convertToLlm(branch.flatMap(entry =>
         entry.type === 'message' && entry.message.role === 'user' ? [entry.message] : [])),
       turnModel,
     });
+  }
+
+  function resolveSessionCompactionModel(session: AgentSession, turnModel?: ResolvedModel, foreground = true) {
+    const working = workingModel(session, turnModel, foreground);
     // Keep the existing automatic compaction route for ChatGPT turns.
     return working.provider === 'chatgpt' ? pool.maintenance : working;
   }
@@ -766,10 +770,12 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     const currentModel = () => {
       const requested = permitted()?.model;
       if (!requested) return;
-      const actual = entry?.session.routedModel;
+      // The transport identifies ChatGPT as openai. Pi's router state retains
+      // the configured provider and any retry choice.
+      const actual = entry ? workingModel(entry.session, requested) : requested;
       return {
-        model: actual ? actual.model.provider + '/' + actual.model.id : requested.provider + '/' + requested.modelId,
-        thinking: actual?.thinkingLevel ?? requested.thinkingLevel,
+        model: actual.provider + '/' + actual.modelId,
+        thinking: actual.thinkingLevel,
         selected: requested.alias, selection: requested.selection,
       };
     };
