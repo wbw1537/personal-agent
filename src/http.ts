@@ -184,7 +184,7 @@ function outboxStream(store: AutomationStore) {
 }
 
 type AutomationOptions = {
-  ownerToken?: string; triggerToken?: string; defaultPrincipal?: string; schedulerTickMs?: number; automation?: AutomationStore;
+  triggerToken?: string; defaultPrincipal?: string; schedulerTickMs?: number; automation?: AutomationStore;
   sseTurnTimeoutMs?: number; jsonTurnTimeoutMs?: number; subagentTimeoutMs?: number;
   allowedOrigins?: string; consoleDir?: string; consoleAuthMode?: ConsoleAuthMode;
 };
@@ -220,10 +220,6 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
   if (triggerToken !== undefined && (triggerToken.length < 24 || !/^[!-~]+$/.test(triggerToken))) {
     throw new Error('A dedicated Trigger token of at least 24 characters is required');
   }
-  const { ownerToken } = options;
-  if (ownerToken !== undefined && (ownerToken.length < 24 || !/^[!-~]+$/.test(ownerToken)
-      || ownerToken === token || ownerToken === triggerToken)) throw Error('Use a distinct owner token of at least 24 characters');
-  const ownerBearer = ownerToken && hash('Bearer ' + ownerToken);
   const triggerBearer = triggerToken && hash('Bearer ' + triggerToken);
   const defaultPrincipal = options.defaultPrincipal?.trim() || run.console?.defaultPrincipal || defaultAgentPrincipal;
   if (!principalPattern.test(defaultPrincipal)) throw new Error('Invalid default Agent principal');
@@ -291,9 +287,12 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       }
       return json(res, 404, { error: 'Unavailable' });
     }
-    const ownerTurn = Boolean(isTurn && ownerBearer && bearerMatches(req.headers.authorization, ownerBearer));
-    const authorized = ownerTurn || bearerMatches(req.headers.authorization, bearer);
-    if (isTurn && req.headers.authorization && !authorized) return json(res, 401, { error: 'Unauthorized' });
+    const authorized = bearerMatches(req.headers.authorization, bearer);
+    // A failed bearer request must never fall through to trusted LAN access.
+    if (req.headers.authorization !== undefined && !authorized) {
+      if (audioPath) return audioError(res, 401, 'Unauthorized');
+      return json(res, 401, { error: 'Unauthorized' });
+    }
     const cookie = consoleCookie(req.headers, httpsOrigin);
     const fetchSite = req.headers['sec-fetch-site'];
     const crossSite = fetchSite === 'cross-site' || fetchSite === 'same-site';
@@ -304,27 +303,24 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       if (!authorized && (crossSite || (cookieForbidden && req.method !== 'POST'))) return json(res, 403, { error: 'Forbidden' });
       if (req.method === 'POST') {
         let verified = authorized;
-        let owner = false;
         if (!verified && req.headers['content-type']?.split(';')[0] === 'application/json') {
           try {
             const input = await body(req, true) as { token?: unknown } | null;
             if (typeof input?.token === 'string') {
               const presented = 'Bearer ' + input.token;
-              owner = Boolean(ownerBearer && bearerMatches(presented, ownerBearer));
-              verified = owner || bearerMatches(presented, bearer);
+              verified = bearerMatches(presented, bearer);
             }
           } catch { /* Invalid JSON cannot verify a token. */ }
         }
         if (!verified) return json(res, 401, { error: 'Unauthorized' });
-        if (owner && !origin) return json(res, 403, { error: 'Forbidden' });
         sessions.revoke(cookie.id);
-        const session = sessions.issue(owner);
+        const session = sessions.issue();
         res.setHeader('Set-Cookie', cookie.set(session.id));
         return json(res, 200, session.status);
       }
       if (req.method === 'GET' || req.method === 'DELETE') {
         const session = sessions.authenticate(cookie.id, !cookieForbidden && req.method === 'GET');
-        if (trustedLan && req.method === 'GET' && !session?.owner) {
+        if (trustedLan && req.method === 'GET') {
           if (!authorized && !session) res.setHeader('Set-Cookie', cookie.set(sessions.issue().id));
           return json(res, 200, { authenticated: true, principalId: defaultPrincipal, authMode: 'trusted-lan' });
         }
@@ -338,8 +334,8 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     const cookieSession = authorized ? undefined : sessions.authenticate(cookie.id, !cookieForbidden);
     const trustedLanAuth = !authorized && trustedLan && !crossSite
       && (isMutating ? origin !== undefined : (fetchSite === 'same-origin' || origin !== undefined || Boolean(cookieSession)));
-    const browserAuth = Boolean(cookieSession || trustedLanAuth);
-    if (!authorized && !browserAuth) {
+    const defaultPrincipalAuth = Boolean(cookieSession || trustedLanAuth);
+    if (!authorized && !defaultPrincipalAuth) {
       if (!authorized && trustedLan && crossSite) {
         if (audioPath) return audioError(res, 403, 'Forbidden');
         return json(res, 403, { error: 'Forbidden' });
@@ -347,12 +343,13 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       if (audioPath) return audioError(res, 401, 'Unauthorized');
       return json(res, 401, { error: 'Unauthorized' });
     }
-    if (browserAuth && cookieForbidden) return json(res, 403, { error: 'Forbidden' });
+    if (defaultPrincipalAuth && cookieForbidden) return json(res, 403, { error: 'Forbidden' });
     const plan = run.subscription;
-    // Both transports authenticate the same owner. A principal supplied by a client is never proof.
-    const runtimeOwner = Boolean(run.resources && (ownerTurn || cookieSession?.owner));
+    // The trusted LAN admits both the Console and sender-checked QQ turns.
+    // Identity comes from the ingress, never from a client-supplied principal or surface.
+    const runtimeAccess = Boolean(run.resources && trustedLanAuth);
     if (isCredential) {
-      if (!runtimeOwner || !run.resources || !origin) return json(res, 403, { error: 'Owner required' });
+      if (!runtimeAccess || !run.resources || !origin) return json(res, 403, { error: 'Trusted LAN required' });
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'JSON required' });
       try {
         run.resources.mcp.setCredential(await body(req, true));
@@ -365,7 +362,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       if (!run.console) return json(res, 503, { error: 'Console unavailable' });
       const { timezone, lifecycle, models, presets, routes, a2ui } = run.console.bootstrap;
       const bootstrap: ConsoleBootstrap = {
-        ...(ownerBearer && run.resources && { ownerLogin: true }), ...(runtimeOwner && { runtimeOwner: true }),
+        ...(runtimeAccess && { runtimeAccess: true }),
         principalId: defaultPrincipal, timezone, lifecycle,
         audioEnabled: Boolean(audio), models, presets, routes, a2ui };
       if (plan) {
@@ -390,7 +387,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     if (isOutbox || outboxAudioId) {
       const params = new URLSearchParams(query);
       const principal = params.get('principal') ?? defaultPrincipal;
-      if (browserAuth && principal !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
+      if (defaultPrincipalAuth && principal !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
       if (outboxAudioId) {
         const notificationAudio = !store.signal.aborted && store.outboxAudio(principal, outboxAudioId);
         return notificationAudio ? json(res, 200, notificationAudio) : json(res, 404, { error: 'Notification audio unavailable' });
@@ -412,8 +409,8 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       } catch {
         return json(res, 400, { error: 'Invalid compact request' });
       }
-      if (browserAuth && input.principalId && input.principalId !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
-      const principalId = browserAuth ? defaultPrincipal : input.principalId
+      if (defaultPrincipalAuth && input.principalId && input.principalId !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
+      const principalId = defaultPrincipalAuth ? defaultPrincipal : input.principalId
         ?? (input.sessionId
           ? mailbox.principalId({ version: 1, sessionId: input.sessionId, text: 'compact', request: 'chat', state: {} })
           : defaultPrincipal);
@@ -452,11 +449,11 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     let turn: Turn;
     try { turn = turnInput.parse(await body(req)); }
     catch { return json(res, 400, { error: 'Invalid turn' }); }
-    if (browserAuth || ownerTurn) {
+    if (defaultPrincipalAuth) {
       if (turn.principalId && turn.principalId !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
       turn.principalId = defaultPrincipal;
     }
-    if (runtimeOwner) turn.runtimeOwner = true;
+    if (runtimeAccess) turn.runtimeAccess = true;
     try { await run.validateTurn?.(turn); }
     catch (error) {
       if (error instanceof ModelSelectionError) return json(res, 400, { error: error.message });
@@ -529,12 +526,11 @@ export async function startAgent(run: Runner, mode: string) {
     console.warn('Voice Gateway unavailable. Check the private endpoint and service credential.');
     return undefined;
   });
-  const ownerToken = await credential(process.env, 'HOMEVIEW_OWNER_TOKEN', 'homeview-owner-token');
   const triggerToken = await credential(process.env, 'HOMEVIEW_TRIGGER_TOKEN', 'homeview-trigger-token');
   const memoryDir = process.env.HOMEVIEW_MEMORY_DIR;
   const automation = !run.automation && memoryDir ? new AutomationStore(await privateMemoryDirectory(memoryDir)) : undefined;
   const server = agentServer(run, token, audio, {
-    ownerToken, triggerToken, automation, defaultPrincipal: process.env.HOMEVIEW_DEFAULT_PRINCIPAL,
+    triggerToken, automation, defaultPrincipal: process.env.HOMEVIEW_DEFAULT_PRINCIPAL,
     sseTurnTimeoutMs, jsonTurnTimeoutMs, subagentTimeoutMs,
   });
   let stopping = false;

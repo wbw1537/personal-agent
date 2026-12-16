@@ -347,9 +347,7 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
   return <div className="console">
     <header className="topbar">
       <Brand />
-      {bootstrap?.ownerLogin && !bootstrap.runtimeOwner &&
-        <button className="credential-open" type="button" onClick={locked}>主人登录</button>}
-      {bootstrap?.runtimeOwner && <McpCredential />}
+      {bootstrap?.runtimeAccess && <McpCredential />}
       {bootstrap?.chatgpt && <button type="button" className="plan-refresh" disabled={refreshing || active}
         onClick={refreshModels}>{refreshing ? '正在刷新…' : bootstrap.chatgpt === 'connected'
           ? '刷新 ChatGPT 模型' : 'ChatGPT 不可用 · 重试'}</button>}

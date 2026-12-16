@@ -105,7 +105,7 @@ export type ProactiveEvent = {
 
 export type Turn = z.infer<typeof turnInput> & {
   // Internal-only metadata. The strict HTTP turn schema never accepts this field.
-  runtimeOwner?: boolean;
+  runtimeAccess?: boolean;
   trigger?: {
     source: TriggerSource; kind: string; ruleId?: string; quietHours: boolean;
     model?: string; eventId?: string; inboxPolicy?: InboxPolicy;
@@ -204,7 +204,7 @@ export type TurnStreamEvent =
   | { type: 'speech_cancel' }
   | { type: 'superseded'; output: Output };
 export type ConsoleBootstrap = Pick<ModelPool, 'presets' | 'routes'> & {
-  principalId: string; audioEnabled: boolean; ownerLogin?: boolean; runtimeOwner?: boolean;
+  principalId: string; audioEnabled: boolean; runtimeAccess?: boolean;
   timezone: string; lifecycle: 'episode' | 'timeline'; models: ModelPool['catalog'];
   a2ui: { version: typeof A2UI_PROTOCOL_VERSION; catalogId: string };
 };

@@ -765,7 +765,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     const search = bindSearch?.(signal);
     const ownerSignal = () => {
       const c = permitted();
-      return c?.turn.runtimeOwner && !c.turn.trigger ? c.signal : undefined;
+      return c?.turn.runtimeAccess && !c.turn.trigger ? c.signal : undefined;
     };
     const currentModel = () => {
       const requested = permitted()?.model;
@@ -865,8 +865,12 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     }
   }
 
-  async function acquireSession(principal: string, owner=false) {
-    const revision = owner && principal===defaultPrincipal ? resources?.revision() : undefined;
+  function resourceRevision(principal: string, turn?: Turn) {
+    return turn?.runtimeAccess && !turn.trigger && principal === defaultPrincipal ? resources?.revision() : undefined;
+  }
+
+  async function acquireSession(principal: string, turn?: Turn) {
+    const revision = resourceRevision(principal, turn);
     let entry = sessions.get(principal);
     if (entry && entry.resourceRevision !== revision) {
       removeSession(principal);
@@ -1182,7 +1186,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     try {
       if (signal.aborted) throw abortError(signal);
       await episodes?.interrupt(principal);
-      entry = await acquireSession(principal,first.turn.runtimeOwner && !first.turn.trigger);
+      entry = await acquireSession(principal, first.turn);
       if (signal.aborted) {
         episodes?.settled(principal, entry.session.sessionManager);
         throw abortError(signal);
@@ -1597,7 +1601,8 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     const principal = principalFor(turn);
     const entry = sessions.get(principal);
     const active = entry?.active;
-    if (turn.runtimeOwner || active?.first.turn.runtimeOwner) return;
+    // Interrupt in place only when the incoming turn has the same live tool set.
+    if (entry?.resourceRevision !== resourceRevision(principal, turn)) return;
     if (!entry?.session.isStreaming || !active?.canSteer || active.first.turn.trigger
       || active.steer || active.first.signal.aborted || signal.aborted) return;
     let next: Delivery;

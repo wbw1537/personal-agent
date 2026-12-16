@@ -75,9 +75,10 @@ and deterministic scenes can operate independently of the Voice Gateway.
 routers. Authenticated channels share one catalog. The
 [ChatGPT adapter](src/chatgpt-models.ts) checks provider availability
 and the existing OAuth account remains the sole credential writer.
-[HTTP admission](src/http.ts) verifies an owner bearer from a trusted sender
-adapter or the corresponding Console session. Both use the default principal
-and the same tools. The provider login has no role in owner authentication.
+[HTTP admission](src/http.ts) maps trusted LAN turns to the default
+principal. The Console and the sender-checked AstrBot bridge use this same
+private origin. Network reachability grants foreground Runtime access.
+Provider login remains independent.
 [Runtime](src/runtime.ts) publishes validated snapshots and restores previous
 versions directly. The Console handles private MCP credential entry separately.
 The [execution boundary](docs/agent-design.md#publish-directly-and-enforce-limits-where-actions-run)
@@ -111,9 +112,9 @@ so a crash in that interval can lose the run. Clients retain ownership of
 presentation and playback.
 
 Service API clients use Bearer authentication. The Web Console uses its
-same-origin session and Origin checks. Its default token mode accepts a
-service or owner token. An opt-in trusted-LAN mode admits same-origin browser
-requests as the configured default principal. A channel adapter authenticates
+same-origin session and Origin checks. Its default token mode accepts the
+service token for ordinary access. Opt-in trusted LAN gives full foreground
+access to clients on the private network without a login. A channel adapter authenticates
 its caller and selects the principal server-side. Deploy a single Agent writer
 per session volume. Sessions, state documents and tool spill files are
 private application data. When enabled, telemetry receives usage, timing and

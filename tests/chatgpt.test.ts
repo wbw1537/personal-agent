@@ -151,8 +151,7 @@ test('shared model discovery, owner-only resources, Pi Responses stream and heav
     HOMEVIEW_MEMORY_DIR: join(root, 'memory'), HOMEVIEW_DEFAULT_PRINCIPAL: 'owner' });
   const origin = 'https://agent.test';
   const bearer = 'artificial-local-test-bearer';
-  const ownerToken = 'fixture-private-owner-token-001';
-  const server = agentServer(run, bearer, undefined, { ownerToken, consoleAuthMode: 'trusted-lan', allowedOrigins: origin });
+  const server = agentServer(run, bearer, undefined, { consoleAuthMode: 'trusted-lan', allowedOrigins: origin });
   t.after(async () => { server.close(); await run.close?.(); });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -160,32 +159,31 @@ test('shared model discovery, owner-only resources, Pi Responses stream and heav
   const base = 'http://127.0.0.1:' + address.port;
   const common = { origin, 'x-forwarded-proto': 'https', 'Content-Type': 'application/json' };
   const session = await local(base + '/v1/console/auth', { headers: common });
-  const ordinary = { ...common, cookie: session.headers.get('set-cookie')!.split(';')[0]! };
-  assert.equal((await local(base + '/v1/console/chatgpt/pair', { method: 'POST', headers: ordinary })).status, 404);
-  const login = await local(base + '/v1/console/auth', { method:'POST', headers: common, body: JSON.stringify({ token: ownerToken }) });
-  assert.equal(login.status, 200);
-  const owner = { ...common, cookie: login.headers.get('set-cookie')!.split(';')[0] };
+  const owner = { ...common, cookie: session.headers.get('set-cookie')!.split(';')[0]! };
+  assert.equal((await session.json()).authMode, 'trusted-lan');
+  assert.equal((await local(base + '/v1/console/chatgpt/pair', { method: 'POST', headers: owner })).status, 404);
+  const ordinary = { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' };
   const bootstrap = async (headers: HeadersInit) =>
     (await local(base + '/v1/console/bootstrap?refresh=1', { headers })).json();
-  const plain = await bootstrap({ ...ordinary, cookie: ordinary.cookie + '; __Host-pa_plan=obsolete' });
+  const plain = await bootstrap(ordinary);
   assert.equal(plain.chatgpt, 'connected');
   const config = await bootstrap(owner);
-  assert.equal(config.runtimeOwner,true);
-  assert.equal(plain.runtimeOwner,undefined);
+  assert.equal(config.runtimeAccess, true);
+  assert.equal('ownerLogin' in config, false);
+  assert.equal(plain.runtimeAccess, undefined);
   const retired = base + '/v1/console/runtime';
   assert.equal((await local(retired, { headers: owner })).status, 404);
   assert.equal((await local(retired, { method: 'POST', headers: owner, body: '{}' })).status, 404);
   const endpoint = base + '/v1/console/mcp-credentials';
   const credential = { id: 'docs', url: 'https://example.org/mcp', tools: ['read'], token: 'temporary-fixture-only-value' };
   const body = JSON.stringify(credential);
-  const bridge = { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' };
-  // AstrBot supplies a configured principal and a hashed session, neither is an owner proof.
-  const forged = await local(base + '/v1/turn', { method: 'POST', headers: bridge, body: JSON.stringify({
+  // A claimed principal and a hashed session cannot grant Runtime access.
+  const forged = await local(base + '/v1/turn', { method: 'POST', headers: ordinary, body: JSON.stringify({
     version: 1, sessionId: 'astrbot-' + 'a'.repeat(64), principalId: 'owner', originSurfaceId: 'astrbot-qq',
-    request: 'chat', text: '/approve 1', runtimeOwner: true,
+    request: 'chat', text: 'test', runtimeAccess: true,
   }) });
   assert.equal(forged.status, 400);
-  for (const headers of [bridge, ordinary, { ...common, Authorization: 'Bearer ' + bearer }]) {
+  for (const headers of [{ ...common, 'sec-fetch-site': 'cross-site' }, ordinary, { ...common, Authorization: 'Bearer ' + bearer }]) {
     assert.equal((await local(endpoint, { method: 'POST', body, headers })).status, 403);
   }
   const save = (data: object) => local(endpoint, { method: 'POST', headers: owner, body: JSON.stringify(data) });

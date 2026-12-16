@@ -22,15 +22,21 @@ export function McpCredential() {
       await json('/v1/console/mcp-credentials', body);
       setNotice('凭据已保存。新服务还需通过 runtime 发布配置。');
     } catch {
-      setNotice('未能保存凭据，请检查服务信息和登录状态。');
+      setNotice('未能保存凭据，请检查服务信息和网络连接。');
     } finally {
       setBusy(false);
     }
   }
 
   return <>
-    <button className="credential-open" type="button" aria-haspopup="dialog" disabled={busy}
-      onClick={() => { setNotice(''); dialog.current?.showModal(); }}>MCP 凭据</button>
+    <button className="icon-button credential-open" type="button" aria-label="MCP 凭据" title="MCP 凭据" aria-haspopup="dialog" disabled={busy}
+      onClick={() => { setNotice(''); dialog.current?.showModal(); }}>
+      <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none"
+        stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M14 14a6 6 0 1 0-4-4L3 17v4h4v-3h3v-2z" />
+        <circle cx="16.5" cy="7.5" r="1" />
+      </svg>
+    </button>
     <dialog ref={dialog} className="credential" aria-label="MCP 凭据" onClose={e => e.currentTarget.querySelector("form")?.reset()}>
       <form onSubmit={save} autoComplete="off">
         <h2>MCP 凭据</h2>

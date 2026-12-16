@@ -53,11 +53,12 @@ npm run build:web
 
 The Console build writes `dist/web`. Set
 `HOMEVIEW_ALLOWED_ORIGINS=http://127.0.0.1:4180` for local same-origin Console
-requests. In the default `token` mode, use the service token for ordinary
-access or the [owner token](#owner-managed-runtime-resources) for Runtime access.
-A trusted private deployment can opt into
-`HOMEVIEW_CONSOLE_AUTH_MODE=trusted-lan` with an explicit allowed origin. That
-mode uses the configured default principal.
+requests. The default `token` mode uses the service token for ordinary
+access. A private single-user installation can enable
+`HOMEVIEW_CONSOLE_AUTH_MODE=trusted-lan` with an explicit allowed origin.
+This opens the Console directly as the default principal with
+[Runtime access](#owner-managed-runtime-resources) when Runtime is enabled.
+Restrict the listener and all proxies to trusted devices first.
 
 Export a dedicated `HOMEVIEW_AGENT_TOKEN` of at least 24 printable characters
 and pass the same secret to the Surface Runtime. The Agent serves
@@ -521,28 +522,28 @@ The temporary local server used a 4096-token context with reasoning disabled.
 Set `HOMEVIEW_RUNTIME_PROXY` to the site HTTP CONNECT proxy. Enable the
 sandbox and codemode, set `HOMEVIEW_DEFAULT_PRINCIPAL`, mount
 `CREDENTIALS_DIRECTORY` and use a persistent private memory directory.
-ChatGPT is optional. Create a random owner secret of at least 24 printable
-ASCII characters without spaces, distinct from service and trigger tokens.
-Supply it as `HOMEVIEW_OWNER_TOKEN` or `$CREDENTIALS_DIRECTORY/homeview-owner-token`.
-Keep it outside both chat and the sandbox workspace.
+ChatGPT is optional. The private Console and QQ share one admission policy.
 
-- **Console** — use the owner secret on the unlock screen over HTTPS. An
-  ordinary session, including trusted LAN, can open **主人登录**. The server
-  exchanges the secret for a revocable session cookie.
-- **QQ** — in the [AstrBot bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge),
-  set `owner_qq_sender_id` to the exact QQ Official sender ID and
-  `owner_token_file` to a private copy of the owner secret. Use the same
-  default principal and verified HTTPS. Owner mode forwards only that sender's
-  private turns and skips groups, quotes and forwarded messages. Keep the
-  ordinary service token for audio and proactive subscriptions.
+- **Console** — configure `trusted-lan` and the exact private HTTPS origin in
+  `HOMEVIEW_ALLOWED_ORIGINS`. Opening the Console gives immediate access to
+  foreground tools, profiles, skills, external MCP and Runtime publication.
+- **QQ** — configure `owner_qq_sender_id` in the
+  [AstrBot bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge).
+  Use the exact QQ Official sender ID, the Agent's default principal and the
+  same private origin. AstrBot verifies private sender and persona before
+  forwarding. Groups, other senders, quotes and forwards are skipped.
+  Keep the service token for audio and proactive subscriptions.
 
-Both entry points authorize the same foreground tools and share the episode.
-The owner bearer is accepted directly on `POST /v1/turn` and is bound to the
-default principal. The old pairing endpoint and CLI command have been removed.
-Without an owner secret, even an old paired browser has no owner access.
-Ordinary service and trusted LAN access still allow chat and shared history.
-Protect those credentials and networks accordingly. Triggers and subagents
-cannot publish resources or use owner-only MCP connections.
+**Network reachability is the trust boundary.** Any client that can reach
+this private ingress can supply the allowed Origin and access the default
+principal's full foreground tools. Origin and Fetch Metadata protect browser
+requests against cross-site use. Never expose this mode to untrusted clients.
+Ordinary service bearer requests and token-mode Console sessions remain
+outside Runtime. Triggers and children retain their own tool restrictions.
+
+Upgrade both programs together. Retire the old owner token files and
+`owner_token_file` setting. The Console has no second login. ChatGPT OAuth
+only connects the provider. Keep external MCP credentials out of chat.
 
 The owner can ask the foreground agent to edit a draft under `/workspace/.agent/`.
 The `runtime` tool takes an action and relative path. Use `status` to list published
@@ -563,7 +564,7 @@ version directly. Neither action rewrites the draft.
 
 Each submission is limited to 48,000 serialized bytes. Keep secrets and token-bearing
 URLs out of files, tool arguments, prompts and metadata. For a new bearer, use
-**MCP 凭据** in an owner Console session. Enter the server name, exact public HTTPS URL,
+the **MCP 凭据** key icon in the trusted Console. Enter the server name, exact public HTTPS URL,
 comma-separated tool names in configuration order and token. Saving a credential
 stores a private binding. It does not publish the draft. Retry `submit` after
 supplying any missing credentials. Existing private bindings continue to work.

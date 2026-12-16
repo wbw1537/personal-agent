@@ -1317,17 +1317,10 @@ test('QQ and Console share owner tools, live model settings and isolated profile
   let run = await piRunner(env, [1, 2, 3]);
   t.after(async () => { await run.close?.(); await rm(dir, { recursive: true, force: true }); });
   const origin = 'https://agent.test';
-  const ownerToken = 'dedicated-owner-test-token-0001';
-  const options = { ownerToken, allowedOrigins: origin, consoleAuthMode: 'trusted-lan' as const };
-  assert.throws(() => agentServer(run, token, undefined, { ...options, ownerToken: token }), /distinct owner token/);
+  const options = { allowedOrigins: origin, consoleAuthMode: 'trusted-lan' as const };
   let base = await listen(t, agentServer(run, token, undefined, options));
-  const common = { origin, 'Content-Type': 'application/json', 'x-forwarded-proto': 'https' };
-  const login = await fetch(base + '/v1/console/auth', {
-    method: 'POST', headers: common, body: JSON.stringify({ token: ownerToken }),
-  });
-  assert.equal(login.status, 200);
-  const browser = { ...common, cookie: login.headers.get('set-cookie')!.split(';')[0]! };
-  const qq = { ...agentAuth, Authorization: 'Bearer ' + ownerToken };
+  const qq = { origin, 'Content-Type': 'application/json' };
+  const browser = { ...qq, 'sec-fetch-site': 'same-origin' };
   const post = (headers: HeadersInit, text: string, extra = {}) => fetch(base + '/v1/turn', {
     method: 'POST', headers, body: JSON.stringify({ version: 1, principalId: 'owner', request: 'chat',
       sessionId: headers === browser ? 'web-console' : 'astrbot-qq', replyModes: ['text'], text, ...extra }),
@@ -1341,7 +1334,10 @@ test('QQ and Console share owner tools, live model settings and isolated profile
   const names = (q: RecordedRequest) => (q.tools ?? []).map(t => t.function.name).sort();
   const signal = AbortSignal.timeout(30000);
   assert.equal((await post(qq, 'unrelated principal', { principalId: 'unrelated' })).status, 403);
-  for (const headers of [agentAuth, common]) {
+  assert.equal((await post({ ...qq, Authorization: 'Bearer retired-token' }, 'invalid')).status, 401);
+  assert.equal((await post({ ...browser, 'sec-fetch-site': 'cross-site' }, 'cross-site')).status, 403);
+  assert.equal((await post(qq, 'forged', { runtimeAccess: true })).status, 400);
+  for (const headers of [agentAuth, { ...browser, ...agentAuth }]) {
     assert.ok(!names((await ask(headers, 'ordinary'))[0]!).includes('runtime'));
   }
   const published = await ask(qq, 'submit');
@@ -1388,10 +1384,6 @@ test('QQ and Console share owner tools, live model settings and isolated profile
   run = await piRunner(env);
   base = await listen(t, agentServer(run, token, undefined, options));
   assert.equal((await ask(qq, 'after restart'))[0]!.model, 'strong');
-  const auth = await fetch(base + '/v1/console/auth', {
-    method: 'POST', headers: common, body: JSON.stringify({ token: ownerToken }),
-  });
-  browser.cookie = auth.headers.get('set-cookie')!.split(';')[0]!;
   assert.deepEqual((await ask(browser, 'rollback')).map(r => r.model), ['strong', 'strong']);
   assert.equal((await ask(qq, 'after rollback'))[0]!.model, 'old');
   await run.resources!.submit(path, { [path]: JSON.stringify({

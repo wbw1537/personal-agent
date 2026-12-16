@@ -1,6 +1,6 @@
 # Personal Agent design decisions
 
-**Design decisions, 2026-12-16.** See [architecture](../ARCHITECTURE.md) for the implementation
+**Design decisions, 2026-12-17.** See [architecture](../ARCHITECTURE.md) for the implementation
 map and [README](../README.md#run) for supported configuration. The
 [migration notes](#migration-notes) describe how existing installations upgrade.
 
@@ -21,11 +21,20 @@ Clients choose how to present the same operation. The Console might show
 an inline diagram or an interactive diff. QQ might deliver an image or a
 text summary. Both clients should see the same published state.
 
-Keep verification at the boundary. A bridge credential identifies the
-bridge. A principal string, surface name, forwarded quote or model-generated
-message alone cannot prove who sent a request. Verify the original sender
-before giving a new adapter owner access. Background jobs and delegated
-tasks retain their own tool limits even when working for the owner.
+Choose the trust boundary once. In this private single-user deployment,
+network access to the trusted LAN endpoint admits the Console immediately.
+The user already entrusts that network with private history, Bash and
+automation. A second password for a subset of tools made identical requests
+behave differently across clients. Anyone who can reach the endpoint now
+has that full authority. Keep it private.
+
+The QQ adapter extends this boundary to one original sender. It checks the
+platform, private chat, sender metadata and persona, excluding forwarded and
+quoted messages before transcription or forwarding. Trusted turns use the
+same configured private origin as the Console. An Origin header constrains
+browser requests. Any non-browser client can set it. A service bearer,
+principal string or surface name alone cannot grant Runtime access. Background
+jobs and delegated tasks retain their own tool restrictions.
 
 ## Publish directly and enforce limits where actions run
 
@@ -106,14 +115,13 @@ work, tool restrictions, delivery and scheduling continue to work.
 
 ## Migration notes
 
-[HTTP admission](../src/http.ts) recognizes one owner credential. The
-[Console session](../src/console-auth.ts) records whether an owner authenticated.
-The QQ bridge checks the original sender before using the credential for a turn.
-The server pins both to its configured default principal. ChatGPT login only
-authorizes model calls. An old pairing cookie gives no access. Provision the
-[owner secret](../README.md#owner-managed-runtime-resources) when upgrading.
-A bridge holding that secret is trusted to verify senders. Keep it private
-and rotate the secret on both sides if that trust changes.
+[HTTP admission](../src/http.ts) derives foreground access from the existing
+trusted LAN admission and pins both clients to the configured principal.
+[Console sessions](../src/console-auth.ts) contain no owner flag. Service
+bearers keep ordinary access. A rejected bearer cannot fall through to LAN
+access. The strict turn schema rejects client-supplied privileges.
+When upgrading, keep the original sender allowlist, retire both copies of the
+dedicated owner secret and update the [bridge and Agent together](../README.md#owner-managed-runtime-resources).
 
 [Pi](../src/pi.ts) refreshes a session's tools when ownership or the published
 resource revision changes. An ordinary turn cannot steer an owner execution.
@@ -154,7 +162,7 @@ For staged migrations, name the old read path and when it can be removed.
 
 | Change | Observable result to verify |
 | --- | --- |
-| Switch from QQ to Console as the same owner | The discussion and published reviewer remain available. A different sender claiming the same principal cannot publish a change. |
+| Switch from QQ to Console as the same owner | The discussion and published reviewer remain available. AstrBot drops a different sender. Ordinary bearer turns cannot publish even when claiming the same principal. |
 | Publish a profile in one verified client, then read and roll it back in the other | Both see the same version history. Invalid submissions leave the active version unchanged. |
 | Change the default, then restart | New automatic text turns on both clients use the new model. A pinned task and voice override keep their choices. Clearing the override restores inheritance. |
 | Run one turn with a temporary model and force a retry | The assistant reports the actual model. The next automatic turn still follows the saved settings. |

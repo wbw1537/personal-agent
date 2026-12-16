@@ -318,7 +318,7 @@ details[open] > summary .chevron { transform: rotate(90deg); }
   .dot.running, .mic-button.recording { animation: none; }
 }
 
-.credential-open { margin-left: auto; flex-shrink: 0; color: #174b88; }
+.credential-open { margin-left: auto; }
 .credential { margin: auto; border: 0; border-radius: 20px; padding: 24px; color: #182334; width: min(420px,94vw); }
 .credential::backdrop { background: #19263a55; }
 .credential form, .credential label { display: grid; gap: 8px; }

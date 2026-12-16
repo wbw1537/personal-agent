@@ -644,6 +644,7 @@ test('Pi steering resolves both HTTP callers and switches source, speech, and A2
   const model = createServer(async (req, res) => {
     const provider = await readJson(req) as ModelRequest;
     const user = latestUser(provider);
+    assert.ok(provider.tools.some(tool => tool.function.name === 'runtime'));
     requests.push(user);
     if (user.endsWith('initial')) {
       firstStarted.resolve();
@@ -661,21 +662,34 @@ test('Pi steering resolves both HTTP callers and switches source, speech, and A2
     streamReply(res, 'new reply');
   });
   t.after(() => { release.resolve(); model.closeAllConnections(); model.close(); });
-  const run = await piRunner(modelEnv(await listen(model)));
+  const dir = await mkdtemp(join(tmpdir(), 'trusted-steer-'));
+  const run = await piRunner({
+    ...modelEnv(await listen(model)), HOMEVIEW_DEFAULT_PRINCIPAL: 'wbw1537', HOMEVIEW_PI_SESSION_DIR: dir,
+    HOMEVIEW_MCP_EXPOSURE: 'codemode', CREDENTIALS_DIRECTORY: dir,
+    HOMEVIEW_RUNTIME_PROXY: 'http://127.0.0.1:1', HOMEVIEW_SANDBOX_URL: 'http://127.0.0.1:1',
+    HOMEVIEW_SANDBOX_TOKEN: 'fixture-only-sandbox-token-test',
+  });
+  t.after(async () => { await run.close?.(); await rm(dir, { recursive: true }); });
   const steer = run.steer!;
   run.steer = (input, signal) => {
     const accepted = steer(input, signal);
     if (accepted) steered.resolve();
     return accepted;
   };
-  const server = agentServer(run, token);
+  const origin = 'https://agent.test';
+  const server = agentServer(run, token, undefined, { consoleAuthMode: 'trusted-lan', allowedOrigins: origin });
   const port = await listen(server);
   t.after(() => { server.closeAllConnections(); server.close(); });
   const signal = AbortSignal.timeout(5000);
-  const first = postTurn(port, { request: 'chat', text: 'initial', originSurfaceId: 'old-screen', replyModes: ['text'] }, signal);
+  const send = (data: object) => fetch('http://127.0.0.1:' + port + '/v1/turn', {
+    method: 'POST', signal, headers: { origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...turn, ...data }),
+  });
+  const first = send({ request: 'chat', text: 'initial', originSurfaceId: 'old-screen', replyModes: ['text'] });
   await Promise.race([firstStarted.promise, first]);
-  const second = postTurn(port, { request: 'temporary', interrupt: true, text: 'interrupt',
-    originSurfaceId: 'new-screen', replyModes: ['text', 'speech'] }, signal);
+  assert.equal(steer({ ...turn, principalId: 'wbw1537', text: 'ordinary client', interrupt: true }, signal), undefined);
+  const second = send({ request: 'temporary', interrupt: true, text: 'interrupt',
+    originSurfaceId: 'new-screen', replyModes: ['text', 'speech'] });
   await Promise.race([steered.promise, second]);
   release.resolve();
   const [oldResponse, newResponse] = await Promise.all([first, second]);
@@ -1443,7 +1457,7 @@ test('owner resources reload in a live Pi episode, scoped external MCP in codemo
     selected:[{name:'read',description:'Read example',inputSchema:{type:'object',properties:{}}}],
     client:{close:async()=>{},callTool:async()=>{calls++;return {content:[{type:'text',text:'sample'}]};}},
   }));
-  const ask=(text:string,runtimeOwner:boolean)=>run({...turn,request:'chat',text,runtimeOwner},AbortSignal.timeout(12000));
+  const ask=(text:string,runtimeAccess:boolean)=>run({...turn,request:'chat',text,runtimeAccess},AbortSignal.timeout(12000));
   await ask('first',true);
   assert.ok(requests[0]!.tools.some(t=>t.function.name==='runtime'));
   const published=await resources.submit('mcp.json',{'mcp.json':JSON.stringify({
