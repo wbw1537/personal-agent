@@ -36,6 +36,7 @@ const url = z
     }
   });
 const binding = z.strictObject({ url, token: z.string().regex(/^[!-~]{16,4096}$/), tools });
+const credentialInput = binding.extend({ id: name });
 export const mcpFile = z
   .strictObject({
     servers: z.record(
@@ -76,15 +77,16 @@ export class ExternalMcp {
       .digest('hex');
     return join(this.privateDir, 'mcp-' + key + '.secret');
   }
-  required(file: McpFile) {
-    return Object.entries(file.servers)
-      .filter(([id, s]) => s.enabled && s.auth && !readPrivateDocument(this.secretPath(id, s), 4096))
-      .map(([id, s]) => ({ id, url: s.url! }));
+  needsCredential(file: McpFile) {
+    return Object.entries(file.servers).some(([id, s]) => s.enabled && s.auth && !this.resolve(id, s).token);
   }
-  install(file: McpFile, tokens: Record<string, string>) {
-    for (const { id } of this.required(file)) {
-      writePrivateDocument(this.secretPath(id, file.servers[id]!), binding.shape.token.parse(tokens[id]));
-    }
+  credentialRevision = 0;
+  setCredential(input: unknown) {
+    const { id, url, tools, token } = credentialInput.parse(input);
+    const spec = { url, tools, auth: 'bearer' as const, enabled: true, timeoutSeconds: 30 };
+    this.resolve(id, spec); // Site bindings reserve their names.
+    writePrivateDocument(this.secretPath(id, spec), token);
+    this.credentialRevision++;
   }
 
   // A draft may name a binding, never supply both a credential and a destination.
@@ -105,9 +107,9 @@ export class ExternalMcp {
     };
   }
 
-  private async connect(id: string, spec: Spec, supplied?: string) {
+  private async connect(id: string, spec: Spec) {
     const target = this.resolve(id, spec);
-    if (spec.auth && !target.token) target.token = binding.shape.token.parse(supplied);
+    if (spec.auth && !target.token) throw Error('Missing MCP credential');
     const client = new McpClient({
       name: 'personal-agent',
       version: '1',
@@ -139,20 +141,19 @@ export class ExternalMcp {
     }
   }
 
-  async verify(file: McpFile, tokens: Record<string, string> = {}) {
+  async verify(file: McpFile) {
     return Promise.all(
       Object.entries(file.servers)
         .filter(([, s]) => s.enabled)
         .map(async ([id, spec]) => {
-          const { client, selected } = await this.connect(id, spec, tokens[id]);
+          const { client, selected } = await this.connect(id, spec);
           await client.close();
           return { id, tools: selected.map((t) => t.name) };
         }),
     );
   }
 
-  // Only the paired foreground session gets this registry. No headless client or
-  // provider OAuth fallback, even for an endpoint that answers with a challenge.
+  // Only verified owner turns get this registry. Never fall back to provider OAuth.
   extension(file: McpFile, signal: () => AbortSignal | undefined): ExtensionFactory {
     return (pi) => {
       const clients: McpClient[] = [];

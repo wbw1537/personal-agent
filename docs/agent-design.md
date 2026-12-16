@@ -1,0 +1,166 @@
+# Personal Agent design decisions
+
+**Design decisions, 2026-12-16.** See [architecture](../ARCHITECTURE.md) for the implementation
+map and [README](../README.md#run) for supported configuration. The
+[migration notes](#migration-notes) describe how existing installations upgrade.
+
+The user should be able to start a design discussion in QQ, continue it in
+the Console, ask for an independent review, and change the default model
+without moving the conversation or redeploying the service.
+
+## One owner across clients
+
+An adapter verifies the sender and maps them to a principal. The same
+verified owner has the same authority in QQ and the Console, including
+access to published profiles, skills, MCP tools and Runtime publication and rollback.
+Switching clients alone must preserve conversation continuity and available
+tools. Provider credentials authorize calls to a provider. They cannot
+establish who owns the assistant.
+
+Clients choose how to present the same operation. The Console might show
+an inline diagram or an interactive diff. QQ might deliver an image or a
+text summary. Both clients should see the same published state.
+
+Keep verification at the boundary. A bridge credential identifies the
+bridge. A principal string, surface name, forwarded quote or model-generated
+message alone cannot prove who sent a request. Verify the original sender
+before giving a new adapter owner access. Background jobs and delegated
+tasks retain their own tool limits even when working for the owner.
+
+## Publish directly and enforce limits where actions run
+
+The former approval queue intercepted publication of profiles, skills, MCP
+configuration and extensions. It could stop a persistent change. It did
+nothing when an already available tool wrote a file or invoked a worker.
+A confirmation field supplied by the calling model also fails to establish
+that a person authorized an action.
+
+The owner-facing Runtime tool now validates and publishes a snapshot in one
+operation. Keep version history and direct rollback. A failed validation,
+cancelled verification or failed extension test must leave the last working
+version intact. Never publish an old pending request during migration.
+Credential input is a separate private operation. Keep tokens out of chat.
+
+Direct publication trades a second human review for immediate execution of
+requested changes. Validation checks structure and behavior in a test
+environment. It cannot infer intent. Keep tool allowlists, isolation and
+caller restrictions at the point of execution, including nested calls.
+If interactive consent is introduced later, the harness must intercept the
+actual operation with its resolved arguments and verify the user's choice.
+There is currently no general allow-once or persistent consent prompt.
+
+## One model decision per execution
+
+The conversation itself can be the work. The user can talk directly to a
+strong model throughout a discussion. Requiring a cheaper model to summarize
+every question and answer would lose context and add latency.
+
+| Responsibility | Owner |
+| --- | --- |
+| Available physical models, supported settings, provider access and credentials | Deployment and ModelPool |
+| Persistent default and optional exceptions for voice, triggers (including schedules) and subagents | Runtime |
+| An intentional model choice for a specific job or role | Saved task or subagent profile |
+| A temporary selection for this invocation | Caller |
+| Actual model, reasoning level and reason for selection, including retries | Execution runtime |
+
+For example, the owner can choose a strong default, a low-latency voice
+model and a cheaper trigger model. Both QQ and Console text turns follow
+the default. A voice turn can request low latency in either client. Adding
+a text client requires no new model setting.
+
+Resolve choices in this order, highest priority first.
+
+1. Explicit choice for this invocation.
+2. Explicit choice saved on the applicable task or profile.
+3. Override for this execution kind.
+4. Runtime default.
+
+An omitted choice follows the current settings on the next execution.
+A saved choice stays fixed until edited or cleared. A child without a
+model uses the subagent override or default. A parent's temporary choice
+does not propagate. Keep the resolved choice through tool continuations.
+Record any actual fallback separately so the assistant can explain a retry.
+
+The owner can ask the assistant to inspect, validate, publish, read back
+and roll back these settings through Runtime. Show the effective change
+before claiming success. A draft has no effect. A published change
+survives restart and applies to new executions. Keep provider secrets out
+of editable settings. Answer “Which model is replying?” from live execution
+state. Memory and a configured default are unreliable evidence of what ran.
+
+## Preserve independent subagents
+
+Profiles package instructions, skills, allowed tools and an optional model
+choice. Keep parallel execution and isolated histories. For example, a
+reviewer can receive the proposal and the review question without inheriting
+the discussion that convinced the parent. Pass the relevant material
+explicitly. Enforce the intersection of profile and caller tool limits.
+
+Use a profile when a task benefits from reusable instructions or scope.
+Ordinary chat, voice and webhook inputs need no synthetic roles just to
+select a model. Schedules and trigger rules still own when work runs.
+
+**Single-model check.** Remove the overrides and explicit model choices.
+All tasks should run on one default while independent reviews, parallel
+work, tool restrictions, delivery and scheduling continue to work.
+
+## Migration notes
+
+[HTTP admission](../src/http.ts) recognizes one owner credential. The
+[Console session](../src/console-auth.ts) records whether an owner authenticated.
+The QQ bridge checks the original sender before using the credential for a turn.
+The server pins both to its configured default principal. ChatGPT login only
+authorizes model calls. An old pairing cookie gives no access. Provision the
+[owner secret](../README.md#owner-managed-runtime-resources) when upgrading.
+A bridge holding that secret is trusted to verify senders. Keep it private
+and rotate the secret on both sides if that trust changes.
+
+[Pi](../src/pi.ts) refreshes a session's tools when ownership or the published
+resource revision changes. An ordinary turn cannot steer an owner execution.
+The principal still owns history and memory, so sharing a principal shares
+that data. The private Console form accepts MCP credentials outside the model
+context. A QQ turn can then publish the configuration using the same binding.
+
+[Runtime](../src/runtime.ts) imports published versions only and seeds the
+first [models.json](../deploy/runtime-models.json) from deployment routes.
+The example is opt-in. Later edits use the same check, submit, read and
+rollback operations as profiles. [ModelPool](../src/models.ts) projects the
+old route names for clients. A preset named `heavy` or `default` has no
+special execution privileges. Existing pins remain references to deployment
+presets, so keep those presets available until the pins have been changed.
+An invalid saved choice fails visibly. Switch explicitly to an available
+model to repair a removed default. Clearing a schedule or rule pin requires
+`model: null`. Deleting a profile's model and thinking fields restores
+inheritance.
+
+The [turn envelope](../src/turn.ts) carries the resolved choice and level.
+The SDK router tracks the actual model through retries. Both virtual routers
+use the smallest configured context window since the owner can change the
+default at runtime. Episode reflection and automatic compaction of ChatGPT
+turns keep the deployment text model. This keeps maintenance costs independent
+of a change to the conversational default.
+
+## How to review a proposed fix
+
+Trace one request from admission through execution and persistence. For
+example, a scheduled task once ran with a model that it could not save
+when renewing itself. An exception in the renewal path would leave the
+next caller to rediscover the same inconsistency. Identify which component
+owns the decision, keep one implementation of that decision, and
+keep the authorization and tool checks that protect separate actions.
+For staged migrations, name the old read path and when it can be removed.
+
+## Regression scenarios
+
+| Change | Observable result to verify |
+| --- | --- |
+| Switch from QQ to Console as the same owner | The discussion and published reviewer remain available. A different sender claiming the same principal cannot publish a change. |
+| Publish a profile in one verified client, then read and roll it back in the other | Both see the same version history. Invalid submissions leave the active version unchanged. |
+| Change the default, then restart | New automatic text turns on both clients use the new model. A pinned task and voice override keep their choices. Clearing the override restores inheritance. |
+| Run one turn with a temporary model and force a retry | The assistant reports the actual model. The next automatic turn still follows the saved settings. |
+| Renew a pinned schedule | Saving, executing and renewing agree on the model. Verify the next run is scheduled as well as the current run's success. |
+| Run two reviewers on the same model | Each sees its own brief and permitted tools. Neither inherits the other reviewer's transcript. |
+
+Start with the [routing and subagent](../tests/routing-subagents.test.ts),
+[provider](../tests/chatgpt.test.ts), [Runtime](../tests/runtime.test.ts)
+and [automation](../tests/automation.test.ts) fixtures.

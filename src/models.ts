@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { getSupportedThinkingLevels, type Api, type Model, type ModelThinkingLevel } from '@earendil-works/pi-ai';
 import type { ModelRouteRequest, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { z } from 'zod';
-import { modelAliasPattern, thinkingLevelInput, thinkingLevels, type Turn } from './contract.js';
+import { modelAliasPattern, thinkingLevelInput, thinkingLevels, type ModelSettings, type Turn } from './contract.js';
 import { credential } from './credentials.js';
 import { ModelSelectionError, resolveReplyModes, splitTurnEnvelope } from './turn.js';
 
@@ -65,6 +65,8 @@ export type ResolvedModel = {
   fallback?: string;
 };
 
+type ModelKind = 'text' | 'voice' | 'trigger' | 'subagent';
+export type RoutedModel = ResolvedModel & { selection: ModelKind | 'explicit' | 'default' };
 export type RouterState = { alias: string; thinkingLevel?: ModelThinkingLevel; tried?: string[] };
 
 // A managed provider owns its catalog and credentials. The pool owns alias
@@ -84,12 +86,17 @@ export interface ModelPool {
   readonly presets: readonly ModelPreset[];
   readonly routes: Readonly<ModelRoutes>;
   readonly minContextWindow: number;
-  hasAlias(alias: string): boolean;
+  readonly settings: ModelSettings;
+  readonly configuredPresets: readonly ModelPreset[];
+  readonly configuredModels: readonly CatalogModel[];
+  setSettings(settings: ModelSettings): void;
+  validateChoice(model: string, thinking?: ModelThinkingLevel): void;
+  readonly maintenance: ResolvedModel;
   resolveAlias(alias: string): ResolvedModel;
   select(model: string, thinkingLevel?: ModelThinkingLevel): ResolvedModel;
   withThinkingLevel(target: ResolvedModel, thinkingLevel?: ModelThinkingLevel): ResolvedModel;
-  routeForTurn(turn: Turn): ResolvedModel;
-  routeForSubagent(options: { model?: string; isTrigger?: boolean }): ResolvedModel;
+  routeForTurn(turn: Turn): RoutedModel;
+  routeForSubagent(options: { model?: string; thinkingLevel?: ModelThinkingLevel; isTrigger?: boolean }): RoutedModel;
   resolveWorkingModel(hints?: {
     state?: RouterState;
     model?: { provider: string; id: string };
@@ -353,22 +360,28 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     return target;
   };
   const textAlias = pickRoute(rawRoutes.text, 'text', defaultAlias);
-  const routes: ModelRoutes = {
+  const initial: ModelRoutes = {
     voice: pickRoute(rawRoutes.voice, 'voice', textAlias),
     text: textAlias,
     trigger: pickRoute(rawRoutes.trigger, 'trigger', textAlias),
     subagent: pickRoute(rawRoutes.subagent, 'subagent', textAlias),
   };
-  for (const name of ['text', 'trigger', 'subagent'] as const) {
-    if (routes[name] === 'heavy') throw new Error(`The heavy model cannot be the default ${name} route`);
-  }
+  // Legacy deployment routes seed the first Runtime version only.
+  let settings: ModelSettings = {
+    default: { model: initial.text },
+    overrides: Object.fromEntries((['voice', 'trigger', 'subagent'] as const)
+      .filter(kind => initial[kind] !== initial.text).map(kind => [kind, { model: initial[kind] }])),
+  };
+  const choice = (kind: ModelKind) => (kind !== 'text' && settings.overrides?.[kind]) || settings.default;
+  const kindFor = (kind: string | undefined, input?: string, replies?: string[]): ModelKind =>
+    kind === 'trigger' || kind === 'subagent' ? kind : input === 'speech' || replies?.includes('speech') ? 'voice' : 'text';
 
   const resolveAlias = (alias: string) => {
     const resolved = entries.get(alias);
     if (!resolved) throw new ModelSelectionError('Unknown model');
     return resolved;
   };
-  const textModel = resolveAlias(routes.text);
+  const maintenance = resolveAlias(initial.text);
   const fromPhysical = (target: PhysicalModel): ResolvedModel => ({
     alias: target.catalog.id, provider: target.catalog.provider, modelId: target.catalog.model,
     model: target.model, thinkingLevel: defaultThinkingLevel(target.catalog.thinkingLevels),
@@ -390,17 +403,17 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     if (!target) throw new ModelSelectionError('Unknown model');
     return withThinkingLevel(target, level);
   };
+  const resolve = (kind: ModelKind, model?: string, thinking?: ModelThinkingLevel): RoutedModel => {
+    const preset = choice(kind);
+    const selection = model ? 'explicit' : preset === settings.default ? 'default' : kind;
+    return { ...select(model ?? preset.model, thinking ?? (model ? undefined : preset.thinking)), selection };
+  };
   const fromMeta = (meta: Record<string, string> | undefined) => {
     if (!meta) return;
-    const defaults = meta.kind === 'trigger' ? routes.trigger : meta.kind === 'subagent' ? routes.subagent
-      : meta.input_mode === 'speech' || meta.reply_modes?.split(',').includes('speech') ? routes.voice : routes.text;
-    const selection = meta.model_id ?? meta.model_alias;
-    const target = lookup(selection) ?? resolveAlias(defaults);
+    // New envelopes include the exact choice. Older transcripts only have input modes.
+    const kind = kindFor(meta.kind, meta.input_mode, meta.reply_modes?.split(','));
     const level = thinkingLevelInput.safeParse(meta.thinking_level);
-    if (level.success && physical.get(`${target.provider}/${target.modelId}`)!.catalog.thinkingLevels.includes(level.data)) {
-      return withThinkingLevel(target, level.data);
-    }
-    return target;
+    return resolve(kind, meta.model_alias ?? meta.model_id, level.success ? level.data : undefined);
   };
   const fromState = (state?: RouterState) => {
     const target = lookup(state?.alias);
@@ -417,24 +430,20 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
   };
   const resolveWorkingModel: ModelPool['resolveWorkingModel'] = hints => fromState(hints?.state)
     ?? fromMeta(hints?.messages && latestTurnMeta(hints.messages))
-    ?? hints?.turnModel ?? findByModel(hints?.model) ?? textModel;
+    ?? hints?.turnModel ?? findByModel(hints?.model) ?? resolve('text');
 
-  const autoAliases = new Set([routes.text, routes.voice, routes.trigger]);
-  const autoModels = [...entries.values()].filter(entry => autoAliases.has(entry.alias)
-    || entry.alias !== 'heavy' && entry.provider === textModel.provider);
   const allModels = [...physical.values()].map(fromPhysical);
-  const contextWindow = (models: readonly ResolvedModel[]) => Math.min(...models.map(entry => entry.model.contextWindow));
-  const minContextWindow = contextWindow(autoModels);
+  const minContextWindow = Math.min(...allModels.map(entry => entry.model.contextWindow));
   function registerRouter(id: string, foreground: boolean) {
     const provider = 'homeview-router';
     modelRuntime.registerVirtualModel({
       provider, id, name: 'HomeView Model Router', thinkingLevels,
-      contextWindow: foreground ? minContextWindow : contextWindow(allModels),
+      contextWindow: minContextWindow,
       maxTokens: Math.max(...allModels.map(entry => entry.maxTokens)),
       input: ['text'],
       route(request: ModelRouteRequest<RouterState>) {
         const meta = latestTurnMeta(request.messages);
-        const active = request.reason === 'user' ? fromMeta(meta) ?? textModel : resolveWorkingModel({
+        const active = request.reason === 'user' ? fromMeta(meta) ?? resolve('text') : resolveWorkingModel({
           state: request.state, model: request.failed?.model ?? request.previous?.model, messages: request.messages,
         });
         const tried = new Set(request.reason === 'user' ? undefined : request.state?.tried);
@@ -446,7 +455,7 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
           while (fallback && !visited.has(fallback)) {
             visited.add(fallback);
             const candidate = resolveAlias(fallback);
-            if (!tried.has(fallback) && (fallback !== 'heavy' || meta?.model_alias === 'heavy')
+            if (!tried.has(fallback)
               && (!foreground || candidate.provider === active.provider)) {
               next = candidate;
               break;
@@ -487,16 +496,26 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
       return { models, presets: visiblePresets(models) };
     },
     virtualModel: registerRouter('auto', true), backgroundModel: registerRouter('background', false),
-    aliases, presets: visiblePresets(catalog), catalog, routes, minContextWindow,
-    hasAlias: alias => entries.has(alias),
+    aliases, presets: visiblePresets(catalog), catalog, minContextWindow, maintenance,
+    configuredModels: [...physical.values()].map(target => target.catalog), configuredPresets: presets,
+    get settings() { return structuredClone(settings); },
+    get routes() {
+      return { text: settings.default.model, voice: choice('voice').model,
+        trigger: choice('trigger').model, subagent: choice('subagent').model };
+    },
+    validateChoice(model, thinking) {
+      // Persistent choices must be available on cold start, before any discovery request.
+      if (!entries.has(model) && !groups.has(model)) throw new ModelSelectionError('Unknown model');
+      select(model, thinking);
+    },
+    setSettings(next) { settings = structuredClone(next); },
     resolveAlias, select, withThinkingLevel, resolveWorkingModel,
     routeForTurn(turn: Turn) {
-      const defaultRoute = turn.trigger ? routes.trigger
-        : turn.inputMode === 'speech' || resolveReplyModes(turn).includes('speech') ? routes.voice : routes.text;
-      return select(turn.model ?? turn.trigger?.model ?? defaultRoute, turn.thinkingLevel);
+      const kind = kindFor(turn.trigger && 'trigger', turn.inputMode, resolveReplyModes(turn));
+      return resolve(kind, turn.model ?? turn.trigger?.model, turn.thinkingLevel);
     },
-    routeForSubagent({ model, isTrigger }) {
-      return (model && entries.get(model)) || resolveAlias(isTrigger ? routes.trigger : routes.subagent);
+    routeForSubagent({ model, thinkingLevel, isTrigger }) {
+      return resolve(isTrigger ? 'trigger' : 'subagent', model, thinkingLevel);
     },
   };
 }

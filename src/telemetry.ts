@@ -139,7 +139,7 @@ const knownArguments: Record<string, readonly string[]> = {
   attention_policy_get: [],
   attention_policy_set: ['quietStart', 'quietEnd', 'timezone', 'allowCriticalInQuiet', 'maxNotificationsPerHour', 'defaultSpeak', 'reset'],
   notify_user: ['urgency', 'title', 'text', 'speakText', 'channels', 'dedupeKey', 'dedupeWindowSeconds'],
-  extension_manage: ['action', 'id', 'version', 'code', 'manifest', 'changelog', 'confirmPrivileged', 'includeDisabled', 'includeCode', 'clearKv', 'input', 'replayTriggerEventId', 'dryRun', 'mockTools', 'prefix', 'limit'],
+  extension_manage: ['action', 'id', 'version', 'code', 'manifest', 'changelog', 'includeDisabled', 'includeCode', 'clearKv', 'input', 'replayTriggerEventId', 'dryRun', 'mockTools', 'prefix', 'limit'],
   extension_call: ['id', 'input'],
 };
 

@@ -1,3 +1,4 @@
+import type { RoutedModel } from './models.js';
 import type { Turn } from './contract.js';
 
 export type TurnErrorCategory = 'model_error' | 'timeout' | 'aborted' | 'capacity' | 'empty_turn';
@@ -60,7 +61,7 @@ function formatA2uiAction({ action }: NonNullable<Turn['a2uiAction']>) {
   return ['<a2ui_action>', json, '</a2ui_action>'];
 }
 
-export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimezone?: string, now = new Date()) {
+export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimezone?: string, now = new Date(), routed?: RoutedModel) {
   const format = (turn.timezone && formatter(turn.timezone)) || (defaultTimezone && formatter(defaultTimezone))
     || formatter('Asia/Shanghai')!;
   const parts = Object.fromEntries(format.formatToParts(now).map(({ type, value }) => [type, value]));
@@ -72,7 +73,8 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
   // Escape anything that could create a new header field or close the trusted envelope.
   const kind = trigger?.kind.replace(/[<>\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, char =>
     '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
-  const model = turn.model ?? trigger?.model;
+  const model = routed?.alias ?? turn.model ?? trigger?.model;
+  const thinking = routed?.thinkingLevel ?? turn.thinkingLevel;
   return [
     '<turn_meta>',
     `time: ${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${offset} (${parts.weekday}, ${period})`,
@@ -86,7 +88,8 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
     'request: ' + turn.request,
     ...(turn.originSurfaceId && !trigger ? ['origin_surface_id: ' + turn.originSurfaceId] : []),
     ...(model ? [(model.includes('/') ? 'model_id: ' : 'model_alias: ') + model] : []),
-    ...(turn.thinkingLevel ? ['thinking_level: ' + turn.thinkingLevel] : []),
+    ...(routed ? ['physical_model: ' + routed.provider + '/' + routed.modelId, 'model_selection: ' + routed.selection] : []),
+    ...(thinking ? ['thinking_level: ' + thinking] : []),
     ...(turn.a2uiAction ? formatA2uiAction(turn.a2uiAction) : []),
     '</turn_meta>',
     turn.text,
@@ -98,6 +101,9 @@ export function formatSubagentEnvelope(options: {
   source: string;
   task: string;
   modelAlias: string;
+  physicalModel?: string;
+  selection?: string;
+  thinkingLevel?: Turn['thinkingLevel'];
   contextBrief?: string;
   notifyOnComplete: boolean;
   synchronous?: boolean;
@@ -127,7 +133,10 @@ export function formatSubagentEnvelope(options: {
     ...(trigger ? [`rule_id: ${trigger.ruleId ?? 'none'}`, `quiet_hours: ${trigger.quietHours ? 'active' : 'inactive'}`] : []),
     'input_mode: text',
     'reply_modes: text',
-    'model_alias: ' + options.modelAlias,
+    (options.modelAlias.includes('/') ? 'model_id: ' : 'model_alias: ') + options.modelAlias,
+    ...(options.physicalModel ? ['physical_model: ' + options.physicalModel] : []),
+    ...(options.selection ? ['model_selection: ' + options.selection] : []),
+    ...(options.thinkingLevel ? ['thinking_level: ' + options.thinkingLevel] : []),
     ...(options.allowedTools !== undefined
       ? ['allowed_tools: ' + (options.allowedTools.length ? options.allowedTools.join(',') : 'none')]
       : []),

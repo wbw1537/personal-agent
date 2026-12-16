@@ -10,15 +10,17 @@ import { ExtensionStore, ExtensionRuntime } from '../src/extensions.js';
 import { extensionTools } from '../src/extension-tools.js';
 import { turnInput } from '../src/contract.js';
 
+const models = {
+  settings: { default: { model: 'text' } }, configuredModels: [], configuredPresets: [],
+  validateChoice(model: string) { if (model !== 'text') throw Error('Unknown model'); },
+  setSettings() {},
+};
 const path = 'skills/sample/SKILL.md';
 const skill = (description: string, body = 'Example') => ({
   [path]: '---\nname: sample\ndescription: ' + description + '\n---\n' + body,
 });
 const signal = new AbortController().signal;
-const decide = (r: Resources, req: { id: string; digest: string }, action = 'approve') =>
-  r.decide({ id: req.id, digest: req.digest, action });
-
-test('resource approvals are durable, version-bound, single use and constrained by revocable grants', async (t) => {
+test('check does not publish, submit is immediate and durable, rollback restores the previous version', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'pa-resources-'));
   const mcp = new ExternalMcp(dir, 'http://127.0.0.1:1');
   let store = new ExtensionStore(dir);
@@ -27,63 +29,55 @@ test('resource approvals are durable, version-bound, single use and constrained 
     await mcp.close();
     await rm(dir, { recursive: true });
   });
-  let reviews = 0;
-  let fail = false;
-  const make = () =>
-    new Resources(
-      'owner',
-      store,
-      mcp,
-      async () => ({}),
-      async (diff) => {
-        reviews++;
-        assert.doesNotMatch(diff, /Example/);
-        if (fail) throw Error();
-        return true;
-      },
-      () => true,
-    );
-  let r = make();
   const draft = skill('One');
-  const first = await r.submit(path, draft, signal);
-  draft[path] = 'changed after review';
-  assert.equal(r.status().pending[0]!.state, 'pending');
-  assert.equal(r.snapshot().length, 0);
+  const make = () => new Resources('owner', store, mcp, async () => draft, models);
+  let r = make();
+  const invoke = async (action: string, allowed = true) => {
+    const reply = await r.tool(() => allowed ? signal : undefined)
+      .execute('call', { action, path }, signal, undefined, {} as never);
+    return JSON.parse(reply.content[0]!.text);
+  };
+  assert.equal(typeof (await invoke('submit', false)).error, 'string');
+  assert.equal((await invoke('check')).valid, true);
+  assert.deepEqual(r.snapshot().map(x => x.kind), ['models']);
+  const initial = await invoke('submit');
+  assert.equal(initial.state, 'active');
+  assert.deepEqual(await invoke('submit'), initial);
+  draft[path] = 'changed later';
+  assert.equal(typeof (await invoke('submit')).error, 'string');
+  assert.deepEqual(await invoke('read'), skill('One'));
+  await r.submit(path, skill('Two'), signal);
   store.close();
   store = new ExtensionStore(dir);
   r = make();
-  await assert.rejects(decide(r, { ...first, digest: 'a'.repeat(64) }));
-  await decide(r, first, 'delegate');
-  await assert.rejects(decide(r, first));
-  assert.equal((r.snapshot()[0] as any).body, 'Example');
-  const second = await r.submit(path, skill('Two'), signal);
-  assert.equal(second.state, 'active');
-  assert.equal(second.reason, 'auto');
-  assert.equal(reviews, 1);
-  const unsafe = await r.submit(path, skill('Two', 'New workflow'), signal);
-  assert.equal(unsafe.state, 'pending');
-  assert.equal(reviews, 1);
-  await decide(r, unsafe, 'reject');
-  await assert.rejects(decide(r, unsafe));
-  fail = true;
-  const uncertain = await r.submit(path, skill('Three'), signal);
-  assert.equal(uncertain.state, 'pending');
-  await decide(r, second, 'revoke');
-  await assert.rejects(decide(r, uncertain));
-  const third = await r.submit(path, skill('Four'), signal);
-  assert.equal(third.state, 'pending');
-  await decide(r, third);
-  const tool = r.tool(() => signal);
-  await tool.execute('rollback', { action: 'rollback', path }, signal, undefined, {} as never);
-  const pending = r.status().pending[0]!;
-  await decide(r, pending);
-  assert.equal((r.snapshot()[0] as any).description, 'Two');
-  assert.equal(reviews, 2);
-  const expiring = await r.submit(path, skill('Five'), signal);
-  store.db.prepare('UPDATE runtime_changes SET expires=0 WHERE id=?').run(expiring.id);
-  await assert.rejects(decide(r, expiring));
-  const forged = turnInput.safeParse({ version: 1, sessionId: 'x', request: 'chat', text: 'yes', runtimeOwner: true });
-  assert.equal(forged.success, false);
+  assert.deepEqual(await invoke('read'), skill('Two'));
+  assert.equal((await invoke('rollback')).state, 'active');
+  assert.deepEqual(await invoke('read'), skill('One'));
+  const role = 'agents/reader.json';
+  const files = (spec: object) => ({ [role]: JSON.stringify({ description:'Read', instructions:'Read', allowedTools:[], ...spec }) });
+  await assert.rejects(r.submit(role, files({ model:'missing' }), signal), /Unknown model/);
+  await assert.rejects(r.submit(role, files({ skills:['missing'] }), signal), /Unknown skill/);
+  assert.equal((await r.submit(role, files({ skills:['sample'] }), signal)).state, 'active');
+  assert.equal(turnInput.safeParse({ version: 1, sessionId: 'x', request: 'chat', text: 'yes', runtimeOwner: true }).success, false);
+});
+
+test('one-time migration imports only published versions and keeps rollback history', async t => {
+  const store = new ExtensionStore();
+  const mcp = new ExternalMcp('/unused', 'http://127.0.0.1:1');
+  t.after(async () => { store.close(); await mcp.close(); });
+  store.db.exec(`CREATE TABLE runtime_changes(id TEXT, principal TEXT, path TEXT, files TEXT,
+    created INTEGER, state TEXT, delegated INTEGER)`);
+  for (const state of ['previous','active','pending','rejected','failed']) {
+    store.db.prepare("INSERT INTO runtime_changes VALUES(?,'owner',?,?,1,?,1)")
+      .run(state, path, JSON.stringify(skill(state)), state);
+  }
+  const make = () => new Resources('owner', store, mcp, async () => ({}), models);
+  const r = make();
+  assert.deepEqual(r.status().active.filter(v => v.path === path).map(v => v.id), ['active']);
+  assert.deepEqual(r.status().recent.map(v => v.id), ['previous']);
+  assert.equal('pending' in r.status(), false);
+  await r.tool(() => signal).execute('call', { action:'rollback', path }, signal, undefined, {} as never);
+  assert.equal((make().snapshot().find(x => x.kind === 'skill')!).description, 'previous');
 });
 
 test('published extensions use isolated tests, transactional activation and no model-provided bypass', async (t) => {
@@ -98,21 +92,22 @@ test('published extensions use isolated tests, transactional activation and no m
     store,
     mcp,
     async () => ({}),
-    async () => true,
-    () => true,
+    models,
   );
   const key = 'extensions/test';
   const draft = (code: string) => ({
     [key + '/manifest.json']: JSON.stringify({ kind: 'tool', description: 'example', allowedTools: [] }),
     [key + '/handler.js']: code,
   });
-  const initial = await r.submit(key, draft('return 42;'), signal);
-  await decide(r, initial);
+  await r.submit(key, draft('return 42;'), signal);
   const runtime = new ExtensionRuntime(store, async () => assert.fail(), 'UTC');
   const call = () => runtime.execute({ principal: 'owner', extensionId: 'test', caller: 'tool', signal });
   assert.equal((await call()).value, 42);
-  const broken = await r.submit(key, draft('throw Error("bad");'), signal);
-  await assert.rejects(decide(r, broken));
+  await assert.rejects(r.submit(key, draft('throw Error("bad");'), signal));
+  assert.equal((await call()).value, 42);
+  await r.submit(key, draft('return 43;'), signal);
+  assert.equal((await call()).value, 43);
+  await r.tool(() => signal).execute('call', { action:'rollback', path:key }, signal, undefined, {} as never);
   assert.equal((await call()).value, 42);
   const manage = extensionTools({
     runtime,
@@ -125,7 +120,7 @@ test('published extensions use isolated tests, transactional activation and no m
   for (const action of ['activate', 'rollback', 'save', 'enable', 'delete']) {
     const blocked = await manage.execute(
       'x',
-      { action, id: 'test', confirmPrivileged: true } as never,
+      { action, id: 'test' } as never,
       signal,
       undefined,
       {} as never,
@@ -170,7 +165,7 @@ test('strict files, isolated endpoint credentials, tool boundaries and HTTPS onl
   assert.throws(() => mcpFile.parse({ servers: { x: { ...spec, url: 'https://example.com/', credential: 'demo' } } }));
 });
 
-test('owner input is separate from snapshots, bound to URL and tool scope, and never sent to review', async (t) => {
+test('owner input is separate from snapshots, bound to URL and tool scope, and never stored in history', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'runtime-secrets-'));
   const mcp = new ExternalMcp(dir, 'http://127.0.0.1:1', dir);
   const store = new ExtensionStore();
@@ -179,18 +174,7 @@ test('owner input is separate from snapshots, bound to URL and tool scope, and n
     await mcp.close();
     await rm(dir, { recursive: true });
   });
-  const reviews: string[] = [];
-  const r = new Resources(
-    'owner',
-    store,
-    mcp,
-    async () => ({}),
-    async (diff) => {
-      reviews.push(diff);
-      return true;
-    },
-    () => true,
-  );
+  const r = new Resources('owner', store, mcp, async () => ({}), models);
   t.mock.method(mcp, 'verify', async () => []);
   const spec = {
     url: 'https://example.org/mcp',
@@ -200,21 +184,39 @@ test('owner input is separate from snapshots, bound to URL and tool scope, and n
     enabled: true,
   };
   const files = (patch: object) => ({ 'mcp.json': JSON.stringify({ servers: { demo: { ...spec, ...patch } } }) });
-  const p = await r.submit('mcp.json', files({}), signal);
-  assert.equal(r.status(true).pending[0]?.required?.[0]?.url, spec.url);
+  await assert.rejects(r.submit('mcp.json', files({}), signal));
+  assert.deepEqual(r.snapshot().map(x => x.kind), ['models']);
   const token = 'temporary-fixture-only-value';
-  await r.decide({ id: p.id, digest: p.digest, action: 'delegate', tokens: { demo: token } });
+  const revision = r.revision();
+  mcp.setCredential({ id:'demo', url:spec.url, tools:spec.tools, token });
+  assert.notEqual(revision, r.revision());
+  assert.deepEqual(r.snapshot().map(x => x.kind), ['models']);
   assert.equal(mcp.resolve('demo', spec).token, token);
   assert.equal(mcp.resolve('demo', { ...spec, url: 'https://other.example/api' }).token, undefined);
   assert.equal(mcp.resolve('demo', { ...spec, tools: ['write'] }).token, undefined);
+  await r.submit('mcp.json', files({}), signal);
   assert.equal((await r.submit('mcp.json', files({ timeoutSeconds: 20 }), signal)).state, 'active');
-  assert.equal((await r.submit('mcp.json', files({ tools: ['write'] }), signal)).state, 'pending');
-  assert.equal(reviews.length, 1);
-  assert.doesNotMatch(JSON.stringify(reviews), /example|fixture/);
-  assert.equal(
-    JSON.stringify([r.status(true), r.snapshot(), store.db.prepare('SELECT * FROM runtime_changes').all()]).includes(
-      token,
-    ),
-    false,
-  );
+  await assert.rejects(r.submit('mcp.json', files({ tools: ['write'] }), signal));
+  assert.equal(JSON.stringify([r.status(), r.snapshot(), store.db.prepare('SELECT * FROM runtime_versions').all()]).includes(token), false);
+});
+
+test('a cancelled or stale MCP verification cannot overwrite a later submission', async t => {
+  const store = new ExtensionStore();
+  const mcp = new ExternalMcp('/unused', 'http://127.0.0.1:1');
+  t.after(async () => { store.close(); await mcp.close(); });
+  const r = new Resources('owner', store, mcp, async () => ({}), models);
+  const verify = Promise.withResolvers<never[]>();
+  t.mock.method(mcp, 'verify', () => verify.promise);
+  const files = { 'mcp.json': '{"servers":{}}' };
+  const first = r.submit('mcp.json', files, signal);
+  const controller = new AbortController();
+  const cancelled = r.submit('mcp.json', files, controller.signal);
+  controller.abort();
+  t.mock.method(mcp, 'verify', async () => []);
+  const latest = await r.submit('mcp.json', { 'mcp.json': '{ "servers": {} }' }, signal);
+  verify.resolve([]);
+  await assert.rejects(first, /changed during validation/);
+  await assert.rejects(cancelled, /abort/i);
+  assert.deepEqual(r.status().active.filter(v => v.path !== 'models.json'), [latest]);
+  assert.deepEqual(r.status().recent, []);
 });

@@ -6,6 +6,14 @@ Voice Gateway handles speech independently. This guide is the starting point
 for changes that span repositories. Find install targets, site configuration,
 and accepted release identities in the [private homelab operations index](https://github.com/wbw1537/My_Server/blob/main/OPERATIONS.md#debian-personal-agent).
 
+## Design direction
+
+Read [Personal Agent design decisions](docs/agent-design.md) alongside this
+implementation map. It explains why the same owner should have the same
+authority across clients, how Runtime defaults interact with explicit model
+choices, and why isolated subagents still matter with a single model.
+The decision record covers migration and regression scenarios across callers.
+
 ## Repositories and dependencies
 
 | Repository | Active branch | Owns | Connects to |
@@ -67,9 +75,17 @@ and deterministic scenes can operate independently of the Voice Gateway.
 routers. Authenticated channels share one catalog. The
 [ChatGPT adapter](src/chatgpt-models.ts) checks provider availability
 and the existing OAuth account remains the sole credential writer.
-Browser pairing controls access to owner-managed runtime resources.
-Subagents and triggers resolve their own configured or saved aliases.
-No subscription is implicitly inherited from a foreground selection.
+[HTTP admission](src/http.ts) verifies an owner bearer from a trusted sender
+adapter or the corresponding Console session. Both use the default principal
+and the same tools. The provider login has no role in owner authentication.
+[Runtime](src/runtime.ts) publishes validated snapshots and restores previous
+versions directly. The Console handles private MCP credential entry separately.
+The [execution boundary](docs/agent-design.md#publish-directly-and-enforce-limits-where-actions-run)
+retains tool scope checks across direct and nested calls.
+Runtime owns the published `models.json`. ModelPool resolves an explicit
+choice, a saved task or profile, a kind override or the default in that
+order. A child starts with an isolated history. It can share the default
+with its parent even when the parent chose a different model for one turn.
 
 The Pi SDK owns the model and tool loop, streaming, and persistent JSONL
 sessions. The Agent owns principal resolution, admission, tool exposure and
@@ -95,8 +111,8 @@ so a crash in that interval can lose the run. Clients retain ownership of
 presentation and playback.
 
 Service API clients use Bearer authentication. The Web Console uses its
-same-origin session and Origin checks. Its default token mode requires a
-service-token unlock. An opt-in trusted-LAN mode admits same-origin browser
+same-origin session and Origin checks. Its default token mode accepts a
+service or owner token. An opt-in trusted-LAN mode admits same-origin browser
 requests as the configured default principal. A channel adapter authenticates
 its caller and selects the principal server-side. Deploy a single Agent writer
 per session volume. Sessions, state documents and tool spill files are

@@ -16,7 +16,6 @@ const grant = z.object({
 });
 const storage = z.object({
   host: required, client: required.optional(), subject: required.optional(), grant: grant.optional(),
-  browser: z.object({ hash: required, expires: z.number() }).optional(),
 });
 const token = z.object({
   access_token: required, refresh_token: required, expires_in: z.number().positive(),
@@ -40,7 +39,6 @@ async function verifyIdentity(value: string, client: string, nonce: string) {
 // Only the long-running Agent owns this file. The Fedora helper is an SSH client.
 export class ChatGPT {
   private attempt?: Attempt;
-  private pairing?: { hash: string; expires: number };
   private cache?: { until: number; items: Listing[] };
   private queue = Promise.resolve();
   private constructor(private file: string, private state: Profile, private request: typeof fetch,
@@ -101,31 +99,9 @@ export class ChatGPT {
       if (!identity) throw Error('Missing identity');
       const subject = await this.verify(identity, client, a.nonce);
       if (this.state.subject && this.state.subject !== subject) throw Error('Account mismatch');
-      this.save({ client, subject, grant: credentials, browser: undefined });
+      this.save({ client, subject, grant: credentials });
       this.cache = undefined;
-      return this.pair();
     });
-  }
-
-  pair() {
-    if (!this.connected) throw Error('Sign in required');
-    const proof = random();
-    this.pairing = { hash: digest(proof), expires: Date.now() + 120_000 };
-    return proof;
-  }
-
-  claim(proof: string) {
-    if (!this.connected || !this.pairing || this.pairing.expires <= Date.now()
-        || this.pairing.hash !== digest(proof)) return;
-    this.pairing = undefined;
-    const cookie = random();
-    this.save({ browser: { hash: digest(cookie), expires: Date.now() + 30 * 86400_000 } });
-    return cookie;
-  }
-
-  owns(cookie?: string) {
-    const b = this.state.browser;
-    return Boolean(this.connected && b && b.expires > Date.now() && cookie && b.hash === digest(cookie));
   }
 
   private async exchange(client: string, params: Record<string, string>) {
@@ -186,8 +162,8 @@ export class ChatGPT {
   }
 
   private clear() {
-    this.save({ browser: undefined, grant: undefined });
-    this.cache = this.pairing = this.attempt = undefined;
+    this.save({ grant: undefined });
+    this.cache = this.attempt = undefined;
   }
 
   logout() {

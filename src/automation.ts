@@ -4,10 +4,10 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import type { AudioProxy } from './audio.js';
-import { fallbackPolicies, handlerTypes, inboxPolicies, modelAliasPattern, principalPattern, triggerSourcePattern,
+import { fallbackPolicies, handlerTypes, inboxPolicies, modelSelection, principalPattern, triggerSourcePattern,
   type FallbackPolicy, type HandlerType, type InboxPolicy, type ProactiveChannel, type ProactiveEvent,
   type TriggerDecision, type TriggerResponse, type TriggerSource, type Urgency } from './contract.js';
-import { extensionIdPattern, toolPatternRegex } from './extensions.js';
+import { extensionIdPattern, toolPatternRegex } from './extension-policy.js';
 import { defaultTimezone, localTimeFormatter, localTimeParts, nextCronOccurrence } from './cron.js';
 import { initializeFile } from './private-storage.js';
 
@@ -35,7 +35,7 @@ type ScheduleKind = typeof scheduleKinds[number];
 export type ScheduleInput = {
   id?: string; name: string; kind: ScheduleKind; runAt?: string; delaySeconds?: number;
   cronExpr?: string; intervalSeconds?: number; timezone?: string; prompt?: string;
-  priority?: Urgency; enabled?: boolean; model?: string; inheritContext?: boolean;
+  priority?: Urgency; enabled?: boolean; model?: string | null; inheritContext?: boolean;
   inboxPolicy?: InboxPolicy;
   handlerType?: HandlerType; extensionId?: string; extensionInput?: Record<string, unknown>;
   fallbackPolicy?: FallbackPolicy; allowedTools?: string[];
@@ -73,7 +73,7 @@ export const ruleModes = ['off', 'observe', 'auto'] as const;
 export type TriggerRuleInput = {
   id: string; source: TriggerSource; eventMatch: string; mode: typeof ruleModes[number];
   cooldownSeconds?: number; dedupeWindowSeconds?: number; priority?: Urgency;
-  respectQuietHours?: boolean; instruction?: string; model?: string; inheritContext?: boolean;
+  respectQuietHours?: boolean; instruction?: string; model?: string | null; inheritContext?: boolean;
   inboxPolicy?: InboxPolicy;
   handlerType?: HandlerType; extensionId?: string; extensionInput?: Record<string, unknown>;
   fallbackPolicy?: FallbackPolicy; allowedTools?: string[];
@@ -279,7 +279,15 @@ export class AutomationStore {
   private readonly outboxListeners = new Set<(event: ProactiveEvent) => void>();
   private synthesize?: AudioProxy['synthesize'];
 
-  constructor(directory?: string, readonly now: () => number = Date.now) {
+  private checkModel(model?: string | null) {
+    if (model == null) return;
+    check(modelSelection.safeParse(model).success, 'Invalid model selection.');
+    try { this.validateModel?.(model); }
+    catch { throw new AutomationInputError('Unknown configured model.'); }
+  }
+
+  constructor(directory?: string, readonly now: () => number = Date.now,
+    private readonly validateModel?: (model: string) => void) {
     const path = directory ? join(directory, 'automation.sqlite3') : ':memory:';
     if (directory) initializeFile(path);
     this.db = new DatabaseSync(path);
@@ -478,9 +486,9 @@ export class AutomationStore {
       const runAt = scheduleTime(input, old, now, timezone, cronExpr, intervalSeconds);
       check(Number.isSafeInteger(runAt) && Math.abs(runAt) <= 8.64e15 &&
         (intervalSeconds === null || intervalSeconds * 1000 <= 8.64e15 - Math.max(now, runAt)), 'Schedule time is out of range.');
-      check(input.model === undefined || modelAliasPattern.test(input.model), 'Invalid model alias.');
+      this.checkModel(input.model);
       check(input.inboxPolicy === undefined || inboxPolicies.includes(input.inboxPolicy), 'Invalid inboxPolicy.');
-      const model = input.model ?? old?.model ?? null;
+      const model = input.model === undefined ? old?.model ?? null : input.model;
       const inheritContext = input.inheritContext !== undefined ? Number(input.inheritContext) : (old?.inherit_context ?? null);
       const inboxPolicy = input.inboxPolicy ?? old?.inbox_policy ?? null;
       const row = this.db.prepare(`
@@ -560,10 +568,10 @@ export class AutomationStore {
     const dedupe = input.dedupeWindowSeconds ?? old?.dedupe_window_seconds ?? 60;
     check(Number.isInteger(cooldown) && cooldown >= 0 && cooldown <= 86400, 'Cooldown must be 0 to 86400 seconds.');
     check(Number.isInteger(dedupe) && dedupe >= 0 && dedupe <= 86400, 'Dedupe window must be 0 to 86400 seconds.');
-    check(input.model === undefined || modelAliasPattern.test(input.model), 'Invalid model alias.');
+    this.checkModel(input.model);
     check(input.inboxPolicy === undefined || inboxPolicies.includes(input.inboxPolicy), 'Invalid inboxPolicy.');
     const handler = validatedHandlerConfig(input, old);
-    const model = input.model ?? old?.model ?? null;
+    const model = input.model === undefined ? old?.model ?? null : input.model;
     const inheritContext = input.inheritContext !== undefined ? Number(input.inheritContext) : (old?.inherit_context ?? null);
     const inboxPolicy = input.inboxPolicy ?? old?.inbox_policy ?? null;
     const row = this.db.prepare(`

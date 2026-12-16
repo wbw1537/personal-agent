@@ -4,6 +4,12 @@ Start with [system architecture and contract ownership](ARCHITECTURE.md) and
 [local setup](README.md#run). For an installed service, use the
 [homelab operations index](https://github.com/wbw1537/My_Server/blob/main/OPERATIONS.md#debian-personal-agent).
 
+For channel, identity, Runtime, model or subagent changes, read the
+[design decisions and regression scenarios](docs/agent-design.md). Trace
+the decision from the caller to execution and change it where it belongs.
+If two paths decide the same thing, consolidate them and test both paths.
+When changing a design decision, update its rationale and examples with the code.
+
 Use `main` as the base and integration branch. Keep `codex/*` branches
 short-lived. Verify the merge on origin before removing a topic branch.
 

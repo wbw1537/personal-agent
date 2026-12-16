@@ -1,4 +1,4 @@
-import { RuntimePanel } from './RuntimePanel.tsx';
+import { McpCredential } from './McpCredential.tsx';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useA2uiSurfaces } from './a2ui.tsx';
 import { episodePage, HttpError, json, jsonPost, request, type A2uiActionMessage, type Auth, type Episode, type Message, type Proactive } from './api.ts';
@@ -108,26 +108,6 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     } catch { setFeedback('模型列表刷新失败'); }
     finally { setRefreshing(false); }
   }
-
-  // A one-time pairing proof travels from the SSH helper's local callback
-  // window. OAuth credentials never enter the console.
-  useEffect(() => {
-    if (!window.opener) return;
-    let pending = false;
-    const pair = async (event: MessageEvent) => {
-      if (pending || event.source !== window.opener || !/^http:\/\/127\.0\.0\.1:\d+$/.test(event.origin)
-        || event.data?.type !== 'pa-pair' || !/^[\w-]{43}$/.test(event.data.proof)) return;
-      pending = true;
-      try {
-        await json('/v1/console/chatgpt/pair', jsonPost({ proof: event.data.proof }));
-        window.opener.postMessage('pa-paired', event.origin);
-        window.opener = null;
-        location.reload();
-      } catch { setFeedback('浏览器绑定失败，请重新运行 pair。'); }
-    };
-    window.addEventListener('message', pair);
-    return () => window.removeEventListener('message', pair);
-  }, []);
 
   const reportError = useCallback((error: unknown, message: string) => {
     if (error instanceof HttpError && error.status === 401) locked();
@@ -367,7 +347,9 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
   return <div className="console">
     <header className="topbar">
       <Brand />
-      {bootstrap?.runtimeOwner && <RuntimePanel />}
+      {bootstrap?.ownerLogin && !bootstrap.runtimeOwner &&
+        <button className="credential-open" type="button" onClick={locked}>主人登录</button>}
+      {bootstrap?.runtimeOwner && <McpCredential />}
       {bootstrap?.chatgpt && <button type="button" className="plan-refresh" disabled={refreshing || active}
         onClick={refreshModels}>{refreshing ? '正在刷新…' : bootstrap.chatgpt === 'connected'
           ? '刷新 ChatGPT 模型' : 'ChatGPT 不可用 · 重试'}</button>}

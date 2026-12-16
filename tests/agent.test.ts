@@ -577,7 +577,7 @@ test('the model sees a byte-stable prefix and runtime guards honor each delivery
   });
   for (const request of requests) assert.equal(prefix(request), prefix(requests[0]!));
   assert.deepEqual(requests[0]?.tools.map(tool => tool.function.name).sort(), staticTools);
-  assert.match(latestUser(requests[0]!), /<turn_meta>\ntime: .*\+08:00 .*\ntimezone: Asia\/Shanghai\nprincipal: wbw1537\nsource: homeview:desk-main\nkind: user_turn\ninput_mode: text\nreply_modes: text\nrequest: chat\n<\/turn_meta>/);
+  assert.match(latestUser(requests[0]!), /<turn_meta>\ntime: .*\+08:00 .*\ntimezone: Asia\/Shanghai\nprincipal: wbw1537\nsource: homeview:desk-main\nkind: user_turn\ninput_mode: text\nreply_modes: text\nrequest: chat\nmodel_alias: default\nphysical_model: homeview-compatible\/fixture\nmodel_selection: default\nthinking_level: off\n<\/turn_meta>/);
   assert.match(latestUser(requests[2]!), /timezone: America\/New_York[\s\S]*homeview:second-screen\nkind: user_turn\ninput_mode: speech\nreply_modes: text,speech\nrequest: temporary\norigin_surface_id: second-screen/);
   assert.match(latestUser(requests[4]!), /timezone: Asia\/Shanghai[\s\S]*homeview:third-screen[\s\S]*request: preview\norigin_surface_id: third-screen/);
   const toolResults = (index: number) => requests[index]!.messages.filter(message => message.role === 'tool');
@@ -1422,7 +1422,7 @@ test('MCP servers validate HOMEVIEW_MCP_<NAME>_MAX_CONCURRENCY and serialize con
   assert.equal(maxInFlight, 1);
 });
 
-test('owner resources reload in a live Pi episode, scoped external MCP in codemode and unpaired isolation',async t=>{
+test('owner resources reload in a live Pi episode, scoped external MCP in codemode and ordinary session isolation',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'runtime-pi-'));
   const requests:ModelRequest[]=[];
   let calls=0;
@@ -1435,7 +1435,7 @@ test('owner resources reload in a live Pi episode, scoped external MCP in codemo
     return streamReply(res,'OK');
   });
   const run=await piRunner({...modelEnv(await listen(model)), HOMEVIEW_DEFAULT_PRINCIPAL:'owner',HOMEVIEW_PI_SESSION_DIR:dir,
-    HOMEVIEW_MCP_EXPOSURE:'codemode',HOMEVIEW_CHATGPT_DIR:join(dir,'chatgpt'), CREDENTIALS_DIRECTORY:dir,
+    HOMEVIEW_MCP_EXPOSURE:'codemode', CREDENTIALS_DIRECTORY:dir,
     HOMEVIEW_RUNTIME_PROXY:'http://127.0.0.1:1',HOMEVIEW_SANDBOX_URL:'http://127.0.0.1:1',HOMEVIEW_SANDBOX_TOKEN:'fixture-only-sandbox-token-test'});
   t.after(async()=>{model.close();await run.close?.();await rm(dir,{recursive:true});});
   const resources=run.resources!;
@@ -1446,10 +1446,10 @@ test('owner resources reload in a live Pi episode, scoped external MCP in codemo
   const ask=(text:string,runtimeOwner:boolean)=>run({...turn,request:'chat',text,runtimeOwner},AbortSignal.timeout(12000));
   await ask('first',true);
   assert.ok(requests[0]!.tools.some(t=>t.function.name==='runtime'));
-  const proposal=await resources.submit('mcp.json',{'mcp.json':JSON.stringify({
+  const published=await resources.submit('mcp.json',{'mcp.json':JSON.stringify({
     servers:{demo:{url:'https://example.com/mcp',tools:['read']}},
   })},AbortSignal.timeout(1000));
-  await resources.decide({id:proposal.id,digest:proposal.digest,action:'approve'});
+  assert.equal(published.state,'active');
   await ask('call example',true);
   assert.equal(calls,1);
   await ask('ordinary client',false);

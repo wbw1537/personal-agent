@@ -318,19 +318,12 @@ details[open] > summary .chevron { transform: rotate(90deg); }
   .dot.running, .mic-button.recording { animation: none; }
 }
 
-.resource-open, .resources button { border: 1px solid #d5dce6; border-radius: 12px; padding: 8px 12px; background: white; color: #174b88; font-size: 14px; }
-.resource-open { margin-left: auto; flex-shrink: 0; }
-.resources { width: min(640px,94vw); max-height: 86dvh; margin: auto; border: 0; padding: 24px; border-radius: 20px; color: #182334; overflow-wrap: anywhere; }
-.resources::backdrop { background: #19263a55; }
-.resources header, .resources footer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.resources header { justify-content: space-between; }
-.resources h2 { font-size: 21px; }
-.resources h3 { margin-block: 18px 8px; font-size: 16px; }
-.resources article { border-top: 1px solid #e1e7ee; padding-block: 14px; }
-.resources p, .resources summary { font-size: 14px; color: #53637a; margin-block: 8px; }
-.resources pre { white-space: pre-wrap; padding: 12px; background: #f4f7fa; border-radius: 12px; max-height: 34dvh; overflow: auto; font-size: 13px; }
-.resources button:disabled { opacity: .5; }
-.resources footer button:first-child { background: #175cc1; color: white; }
-@media (max-width: 520px) { .topbar:has(.resource-open) { gap: 6px; flex-wrap: wrap; padding-block: 6px; } }
-
-.resources input { display: block; width: 100%; padding: 8px; border: 1px solid #acbacb; border-radius: 8px; }
+.credential-open { margin-left: auto; flex-shrink: 0; color: #174b88; }
+.credential { margin: auto; border: 0; border-radius: 20px; padding: 24px; color: #182334; width: min(420px,94vw); }
+.credential::backdrop { background: #19263a55; }
+.credential form, .credential label { display: grid; gap: 8px; }
+.credential input { min-width: 0; padding: 8px; border: 1px solid #acbacb; border-radius: 8px; }
+.credential footer { display: flex; gap: 12px; justify-content: flex-end; }
+.credential button { padding: 8px 12px; border-radius: 10px; background: #eef3fa; }
+.credential button[type="submit"] { background: #175cc1; color: white; }
+@media (max-width: 520px) { .topbar:has(.credential-open) { flex-wrap: wrap; gap: 6px; padding-block: 6px; } }

@@ -7,11 +7,11 @@ const absoluteTtl = 24 * 60 * 60 * 1000;
 const maxAge = absoluteTtl / 1000;
 export const hash = (value: string) => createHash('sha256').update(value).digest();
 
-type Session = { principalId: string; idleUntil: number; expiresAt: number };
+type Session = { owner: boolean; principalId: string; idleUntil: number; expiresAt: number };
 export type ConsoleAuthMode = 'token' | 'trusted-lan';
 export type ConsoleAuth =
   | { authenticated: false }
-  | { authenticated: true; principalId: string; expiresAt: string }
+  | { authenticated: true; principalId: string; expiresAt: string; owner?: true }
   | { authenticated: true; principalId: string; authMode: 'trusted-lan' };
 
 export function parseConsoleAuthMode(raw = '', allowedOrigins: ReadonlySet<string>): ConsoleAuthMode {
@@ -26,9 +26,9 @@ export function parseConsoleAuthMode(raw = '', allowedOrigins: ReadonlySet<strin
   throw new Error('Invalid HOMEVIEW_CONSOLE_AUTH_MODE, expected token or trusted-lan');
 }
 
-function authStatus(session: Session): ConsoleAuth {
-  return { authenticated: true, principalId: session.principalId,
-    expiresAt: new Date(Math.min(session.idleUntil, session.expiresAt)).toISOString() };
+function authStatus(session: Session) {
+  return { authenticated: true, principalId: session.principalId, ...(session.owner && { owner: true as const }),
+    expiresAt: new Date(Math.min(session.idleUntil, session.expiresAt)).toISOString() } satisfies ConsoleAuth;
 }
 
 export function bearerMatches(authorization: string | undefined, bearerHash: Buffer) {
@@ -40,14 +40,14 @@ export class ConsoleSessionStore {
 
   constructor(private readonly defaultPrincipal: string, private readonly now = Date.now) {}
 
-  issue() {
+  issue(owner = false) {
     const now = this.now();
     for (const [key, session] of this.sessions) {
       if (session.idleUntil <= now || session.expiresAt <= now) this.sessions.delete(key);
     }
     if (this.sessions.size >= capacity) this.sessions.delete(this.sessions.keys().next().value!);
     const id = randomBytes(32).toString('base64url');
-    const session = { principalId: this.defaultPrincipal, idleUntil: now + idleTtl, expiresAt: now + absoluteTtl };
+    const session = { owner, principalId: this.defaultPrincipal, idleUntil: now + idleTtl, expiresAt: now + absoluteTtl };
     this.sessions.set(hash(id).toString('hex'), session);
     return { id, status: authStatus(session) };
   }

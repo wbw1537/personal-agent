@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -29,7 +29,7 @@ function callback(account: ChatGPT) {
   return 'client_id=oaiapp_fixture&code=fixture&state=' + p.get('state');
 }
 
-test('OAuth state, identity and scope checks, single-use pairing, registration reuse, refresh rotation', async t => {
+test('OAuth state, identity and scope checks, registration reuse, refresh rotation', async t => {
   const dir = await temporary(t);
   let refreshes = 0;
   let denied = true;
@@ -58,13 +58,11 @@ test('OAuth state, identity and scope checks, single-use pairing, registration r
   const params = new URL(account.start(14753)).searchParams;
   assert.equal(params.get('client_id'), 'oaiapp_fixture');
   denied = false;
-  const proof = await account.finish('code=ok&state=' + params.get('state'));
-  const owner = account.claim(proof);
-  assert.ok(account.owns(owner));
-  assert.equal(account.claim(proof), undefined);
+  await account.finish('code=ok&state=' + params.get('state'));
+  assert.ok(account.connected);
   assert.equal((await stat(join(dir, 'connection.json'))).mode & 0o777, 0o600);
   const restored = await ChatGPT.open(dir, request, async () => subject);
-  assert.ok(restored.owns(owner));
+  assert.ok(restored.connected);
   await Promise.all([restored.models(), restored.models(), restored.authorize(astra)]);
   assert.equal(refreshes, 1);
   const later = new URL(restored.start(14753)).searchParams;
@@ -107,7 +105,7 @@ test('shared model discovery, owner-only resources, Pi Responses stream and heav
     }
     const payload = JSON.parse(String(init?.body));
     assert.equal(payload.model, astra);
-    if (requests > 0) assert.equal(payload.reasoning?.effort, 'high');
+    assert.equal(payload.reasoning?.effort, requests === 0 || requests === 7 ? 'low' : 'high');
     assert.equal(payload.store, false);
     assert.equal(payload.stream, true);
     assert.ok(!('max_output_tokens' in payload || 'temperature' in payload || 'previous_response_id' in payload));
@@ -146,7 +144,8 @@ test('shared model discovery, owner-only resources, Pi Responses stream and heav
     HOMEVIEW_MEMORY_DIR: join(root, 'memory'), HOMEVIEW_DEFAULT_PRINCIPAL: 'owner' });
   const origin = 'https://agent.test';
   const bearer = 'artificial-local-test-bearer';
-  const server = agentServer(run, bearer, undefined, { consoleAuthMode: 'trusted-lan', allowedOrigins: origin });
+  const ownerToken = 'fixture-private-owner-token-001';
+  const server = agentServer(run, bearer, undefined, { ownerToken, consoleAuthMode: 'trusted-lan', allowedOrigins: origin });
   t.after(async () => { server.close(); await run.close?.(); });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -155,38 +154,55 @@ test('shared model discovery, owner-only resources, Pi Responses stream and heav
   const common = { origin, 'x-forwarded-proto': 'https', 'Content-Type': 'application/json' };
   const session = await local(base + '/v1/console/auth', { headers: common });
   const ordinary = { ...common, cookie: session.headers.get('set-cookie')!.split(';')[0]! };
-  const proof = run.subscription!.account.pair();
-  const pair = () => local(base + '/v1/console/chatgpt/pair',
-    { method: 'POST', headers: ordinary, body: JSON.stringify({ proof }) });
-  const paired = await pair();
-  assert.equal(paired.status, 200);
-  assert.equal((await pair()).status, 403);
-  const planCookie = paired.headers.get('set-cookie')!;
-  assert.match(planCookie, /HttpOnly; Secure; SameSite=Strict/);
-  const owner = { ...ordinary, cookie: ordinary.cookie + '; ' + planCookie.split(';')[0] };
+  assert.equal((await local(base + '/v1/console/chatgpt/pair', { method: 'POST', headers: ordinary })).status, 404);
+  const login = await local(base + '/v1/console/auth', { method:'POST', headers: common, body: JSON.stringify({ token: ownerToken }) });
+  assert.equal(login.status, 200);
+  const owner = { ...common, cookie: login.headers.get('set-cookie')!.split(';')[0] };
   const bootstrap = async (headers: HeadersInit) =>
     (await local(base + '/v1/console/bootstrap?refresh=1', { headers })).json();
-  const plain = await bootstrap(ordinary);
+  const plain = await bootstrap({ ...ordinary, cookie: ordinary.cookie + '; __Host-pa_plan=obsolete' });
   assert.equal(plain.chatgpt, 'connected');
   const config = await bootstrap(owner);
   assert.equal(config.runtimeOwner,true);
   assert.equal(plain.runtimeOwner,undefined);
-  const endpoint=base+'/v1/console/runtime';
-  const draft=await run.resources!.submit('agents/sample.json',{'agents/sample.json':JSON.stringify({
-    instructions:'Summarize',description:'Reader',allowedTools:[]})},AbortSignal.timeout(5000));
-  const body=JSON.stringify({id:draft.id,digest:draft.digest,action:'approve'});
-  for(const headers of [ordinary,{...common,Authorization:'Bearer '+bearer}]) {
-    assert.equal((await local(endpoint,{headers})).status,403);
-    assert.equal((await local(endpoint,{method:'POST',body,headers})).status,403);
+  const retired = base + '/v1/console/runtime';
+  assert.equal((await local(retired, { headers: owner })).status, 404);
+  assert.equal((await local(retired, { method: 'POST', headers: owner, body: '{}' })).status, 404);
+  const endpoint = base + '/v1/console/mcp-credentials';
+  const credential = { id: 'docs', url: 'https://example.org/mcp', tools: ['read'], token: 'temporary-fixture-only-value' };
+  const body = JSON.stringify(credential);
+  const bridge = { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' };
+  // AstrBot supplies a configured principal and a hashed session, neither is an owner proof.
+  const forged = await local(base + '/v1/turn', { method: 'POST', headers: bridge, body: JSON.stringify({
+    version: 1, sessionId: 'astrbot-' + 'a'.repeat(64), principalId: 'owner', originSurfaceId: 'astrbot-qq',
+    request: 'chat', text: '/approve 1', runtimeOwner: true,
+  }) });
+  assert.equal(forged.status, 400);
+  for (const headers of [bridge, ordinary, { ...common, Authorization: 'Bearer ' + bearer }]) {
+    assert.equal((await local(endpoint, { method: 'POST', body, headers })).status, 403);
   }
-  assert.equal((await local(endpoint,{method:'POST',body,headers:owner})).status,200);
-  assert.equal((await local(endpoint,{method:'POST',body,headers:owner})).status,409);
+  const save = (data: object) => local(endpoint, { method: 'POST', headers: owner, body: JSON.stringify(data) });
+  assert.equal((await save({ ...credential, url: 'http://localhost' })).status, 400);
+  assert.deepEqual(await (await save(credential)).json(), { saved: true });
+  assert.deepEqual(run.resources!.snapshot().map(x => x.kind), ['models']);
+  const result = await run.resources!.submit('agents/sample.json', { 'agents/sample.json': JSON.stringify({
+    instructions: 'Summarize', description: 'Reader', allowedTools: [],
+  }) }, AbortSignal.timeout(5000));
+  assert.equal(result.state, 'active');
   assert.deepEqual(config.routes, plain.routes);
   assert.deepEqual(plain.presets, config.presets);
   assert.deepEqual(plain.models, config.models);
   assert.deepEqual(config.presets.map((p: any) => p.alias), ['text', 'heavy']);
   assert.deepEqual(config.models.map((m: any) => m.id), ['deepseek/deepseek-flash', 'chatgpt/' + astra, 'chatgpt/future-model']);
   assert.deepEqual(config.models[1].thinkingLevels, ['low', 'medium', 'high', 'xhigh', 'max']);
+  const sampleSettings = await readFile(new URL('../deploy/runtime-models.json', import.meta.url), 'utf8');
+  const published = await run.resources!.submit('models.json', { 'models.json': sampleSettings }, AbortSignal.timeout(5000));
+  assert.equal(published.state, 'active');
+  assert.deepEqual((await bootstrap(owner)).routes, {
+    text: 'chatgpt/' + astra, voice: 'deepseek/deepseek-flash',
+    trigger: 'deepseek/deepseek-flash', subagent: 'chatgpt/' + astra,
+  });
+  assert.throws(() => run.automation!.upsertSchedule('owner', { ...schedule, delaySeconds: 120, model: 'unknown' }), /Unknown configured model/);
   const send = (headers: HeadersInit, model = 'chatgpt/' + astra) => local(base + '/v1/turn', { method: 'POST', headers,
     body: JSON.stringify({ version: 1, sessionId: 'web-console', request: 'chat', text: 'hello', replyModes: ['text'],
       model, thinkingLevel: 'high' }) });
@@ -258,5 +274,10 @@ test('automation edits retain saved models when the caller only changes timing',
   store.upsertRule('owner', { ...rule, model: 'heavy' });
   assert.equal(store.upsertSchedule('owner', { ...schedule, intervalSeconds: 300 }).model, 'heavy');
   assert.equal(store.upsertRule('owner', { ...rule, cooldownSeconds: 60 }).model, 'heavy');
-  assert.throws(() => store.upsertSchedule('owner', { ...schedule, model: 'bad alias' }), /Invalid model alias/);
+  const model = 'chatgpt/gpt-6.3-astra';
+  assert.equal(store.upsertSchedule('owner', { ...schedule, model }).model, model);
+  assert.equal(store.upsertRule('owner', { ...rule, model }).model, model);
+  assert.equal(store.upsertSchedule('owner', { ...schedule, model: null }).model, undefined);
+  assert.equal(store.upsertRule('owner', { ...rule, model: null }).model, undefined);
+  assert.throws(() => store.upsertSchedule('owner', { ...schedule, model: 'bad alias' }), /Invalid model selection/);
 });

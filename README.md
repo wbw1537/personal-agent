@@ -9,7 +9,7 @@ component ownership, trust boundaries and cross-repository contracts.
 
 - **Multi-channel turns & streaming:** `POST /v1/turn` (JSON & SSE) with per-principal `PrincipalMailbox` serialization, `interrupt: true` steering, activity watchdogs, and 5s/10s/30s transient model-error retries.
 - **Bundled Web Console & A2UI v1.0:** Pure-white React SPA (`web/`) with `token` or opt-in `trusted-lan` same-origin auth, plus the shared `@homeview/a2ui-kit` Light DOM renderer (`packages/a2ui-kit`) used by both the Web Console and HomeView.
-- **Multi-model routing & parallel subagents:** Physical model catalog (`catalog`), named presets (`voice`/`text`/`default`/`heavy`), automatic fallback, manual/auto compaction (`POST /v1/compact` & `compact_context`), and isolated `spawn_subagent` (async or in-turn parallel `wait: true`).
+- **Multi-model routing & parallel subagents:** Physical model catalog (`catalog`), Runtime default with optional voice, trigger and subagent overrides, automatic fallback, manual/auto compaction (`POST /v1/compact` & `compact_context`), and isolated `spawn_subagent` (async or in-turn parallel `wait: true`).
 - **Four-quadrant memory & episodes:** 25-minute idle `EpisodeManager` with preemptible reflection, bounded `MEMORY.md` & `WORKING.md`, SQLite trigram FTS5 `history_search`, 16 KiB tool-result spill protection, and external [Knowledge Service](https://github.com/wbw1537/knowledge-service) integration.
 - **Hybrid MCP, sandbox & speech:** Direct Home Assistant Assist MCP + frozen `codemode` for Windmill, [Worker Orchestrator](https://github.com/wbw1537/worker-orchestrator-mcp) (`codex`/`agy`/`pi`), Colab, Knowledge and Email; built-in DeepSeek `web_search`; hardened `agent-sandbox` + SSRF-blocking `egress-proxy` (with optional CDP browser attachment); stateless audio proxy to [Voice Gateway](https://github.com/wbw1537/voice-gateway).
 - **Proactive automation:** Self-managed `automation.sqlite3` schedules (`once`/`interval`/`cron`), L1 trigger ingress (`POST /internal/v1/triggers`), attention/quiet-hours policy, and L3 channel-filtered SSE outbox (`GET /v1/events/stream`, `GET /v1/events/:id/audio`).
@@ -53,8 +53,9 @@ npm run build:web
 
 The Console build writes `dist/web`. Set
 `HOMEVIEW_ALLOWED_ORIGINS=http://127.0.0.1:4180` for local same-origin Console
-requests. Use the service token to unlock the Console in the default `token`
-mode. A trusted private deployment can opt into
+requests. In the default `token` mode, use the service token for ordinary
+access or the [owner token](#owner-managed-runtime-resources) for Runtime access.
+A trusted private deployment can opt into
 `HOMEVIEW_CONSOLE_AUTH_MODE=trusted-lan` with an explicit allowed origin. That
 mode uses the configured default principal.
 
@@ -76,12 +77,12 @@ and pass the same secret to the Surface Runtime. The Agent serves
   with optional top-level `contextWindow` (or `HOMEVIEW_PI_CONTEXT_WINDOW` to
   cap every model's compaction window), a physical `catalog`, named settings
   under `models`, and optional `routes` (`voice`, `text`, `trigger`, `subagent`).
-  `HOMEVIEW_PI_ROUTES` can override the route map. A turn can select a named
-  preset or a physical model with a `thinkingLevel`.
-  The Agent registers a Pi SDK virtual router (`homeview-router/auto`) that
-  routes voice turns to `voice` and text-only turns to `text`, keeps tool
-  continuations on the selected model, and follows configured `fallback`
-  chains on retries. Compaction defaults to the active model.
+  `HOMEVIEW_PI_ROUTES` overrides this initial route map. Managed installations
+  import it once into [Runtime model settings](#runtime-model-settings).
+  A turn can select a preset or physical ID with a `thinkingLevel`. Pi keeps
+  continuations on the selected model. Retries follow configured preset
+  fallback chains, with foreground retries limited to the same provider.
+  Compaction normally uses the working model.
 - Manual context compaction is available both via `POST /v1/compact` (Bearer
   authenticated with `HOMEVIEW_AGENT_TOKEN`, serialized per principal through
   the mailbox, accepting optional `principalId`, `sessionId`, `instructions`,
@@ -122,23 +123,20 @@ Use `node scripts/chatgpt.mjs login` from Fedora with an existing verified SSH
 route to Debian. For a headless Fedora host forward TCP 14753 to its loopback
 over SSH and run `node scripts/chatgpt.mjs login --headless` on that host.
 Enter `http://127.0.0.1:14753` in the forwarded browser within ten minutes.
-Check the app and workspace, consent to using your plan and click the button
-on the callback page within two minutes to bind that browser. The browser must
-trust the private console certificate and reach the Debian LAN origin.
+Check the app and workspace, consent to plan access and close the callback
+page when it confirms the connection. This login only connects the provider.
 
 The helper forwards the callback to the Agent over SSH. Debian validates
 PKCE flow state, the signed ID token, nonce and permission. It saves the
 issued registration, verified subject, host ID and rotating credentials in
 one atomic 0600 file. The Agent alone renews the grant. Reauthorization
 reuses this registration and requires the same account. The helper supports
-one owner and one bound browser. Keep using the existing Codex login separately.
+one account. Keep using the existing Codex login separately.
 
 - `status` checks the account catalog. `test` also requests a synthetic OK from
   GPT-6.3 Astra when listed and consumes a small amount of plan allowance.
-  `test-background` uses the background router with the configured Astra
-  `heavy` preset and synthetic input, without writing to the personal timeline.
-- `pair` (also supports `--headless`) binds another browser without a new
-  registration. It replaces the previous binding. Pair again after 30 days.
+  `test-background` probes Astra through the background router with synthetic
+  input without writing to the personal timeline.
 - `logout` stops local plan access and attempts revocation. If remote revocation
   is unconfirmed disconnect the app in ChatGPT settings. The host and registration
   mapping remain for reauthorization. Never paste the callback URL or tokens.
@@ -154,13 +152,13 @@ the provider. The global context cap applies.
 Authenticated clients share the same model catalog. Console sessions and
 Bearer clients can select subscription models by alias or physical ID.
 Subagents, roles, schedules, trigger rules and extension escalations can use
-the same configured aliases. A schedule can renew its choice while the browser
-is closed. Browser pairing still identifies the owner for runtime resources.
+the same configured presets and physical IDs. A schedule can renew its choice
+while the browser is closed.
 
 These calls spend plan allowance and send task context and tool results
 to OpenAI. Foreground selections may include shared timeline and memory.
 Review the data shared by each channel. In the Debian configuration, choose
-`text` to return a job to DeepSeek. The default routes remain on DeepSeek.
+`text` to return a job to DeepSeek. Runtime controls the default.
 Astra has no configured fallback. DeepSeek can still start and serve other
 requests during logout or catalog outages. Automatic compaction after
 subscription turns uses the existing text preset.
@@ -520,17 +518,109 @@ The temporary local server used a 4096-token context with reasoning disabled.
 
 ## Owner-managed runtime resources
 
-Set `HOMEVIEW_RUNTIME_PROXY` to the site HTTP CONNECT proxy. This opt-in requires codemode, the sandbox, a persistent private memory directory, mounted credentials and the existing ChatGPT owner pairing. The paired HTTPS Console can use any available model. A general bearer, trusted LAN session, trigger or unpaired device cannot approve or use the extra MCP connections. The standard six MCPs keep their deployment settings. Existing shared-principal transcripts and memory remain shared. Use discretion with sensitive tool results.
+Set `HOMEVIEW_RUNTIME_PROXY` to the site HTTP CONNECT proxy. Enable the
+sandbox and codemode, set `HOMEVIEW_DEFAULT_PRINCIPAL`, mount
+`CREDENTIALS_DIRECTORY` and use a persistent private memory directory.
+ChatGPT is optional. Create a random owner secret of at least 24 printable
+ASCII characters without spaces, distinct from service and trigger tokens.
+Supply it as `HOMEVIEW_OWNER_TOKEN` or `$CREDENTIALS_DIRECTORY/homeview-owner-token`.
+Keep it outside both chat and the sandbox workspace.
 
-Ask the main agent to use Bash to edit one draft under `/workspace/.agent/`. The single `runtime` tool takes an action and relative path. Use `status` for the catalog, `read` to get the published files, then `check` and `submit`. Only validated snapshots take effect. The next owner turn refreshes the Pi session against the same episode. A draft can be changed by sandbox jobs and is never live by itself. Publish one resource at a time. A stale request requires resubmission. Use `rollback` to propose the preceding published snapshot and update the draft separately if desired.
+- **Console** — use the owner secret on the unlock screen over HTTPS. An
+  ordinary session, including trusted LAN, can open **主人登录**. The server
+  exchanges the secret for a revocable session cookie.
+- **QQ** — in the [AstrBot bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge),
+  set `owner_qq_sender_id` to the exact QQ Official sender ID and
+  `owner_token_file` to a private copy of the owner secret. Use the same
+  default principal and verified HTTPS. Owner mode forwards only that sender's
+  private turns and skips groups, quotes and forwarded messages. Keep the
+  ordinary service token for audio and proactive subscriptions.
+
+Both entry points authorize the same foreground tools and share the episode.
+The owner bearer is accepted directly on `POST /v1/turn` and is bound to the
+default principal. The old pairing endpoint and CLI command have been removed.
+Without an owner secret, even an old paired browser has no owner access.
+Ordinary service and trusted LAN access still allow chat and shared history.
+Protect those credentials and networks accordingly. Triggers and subagents
+cannot publish resources or use owner-only MCP connections.
+
+The owner can ask the foreground agent to edit a draft under `/workspace/.agent/`.
+The `runtime` tool takes an action and relative path. Use `status` to list published
+versions, `read` for the live files and `check` for a preview. A draft is mutable
+and has no effect on its own. **`submit` reads the draft again, validates that
+snapshot and publishes it immediately.** It does not wait for a second human or
+model decision. Inspect the result with `read`. The next owner turn refreshes the
+tool catalog in the same episode. Use `rollback` to restore the preceding published
+version directly. Neither action rewrites the draft.
 
 | Path | Contents |
 | --- | --- |
+| `models.json` | [Default model and optional execution overrides](#runtime-model-settings). |
 | `mcp.json` | Complete map such as `{"servers":{"docs":{"url":"https://example.org/mcp","tools":["search"],"auth":"bearer"}}}`. Omit auth for public HTTPS. Set enabled false to disconnect. Only named tools are registered in owner codemode. |
 | `skills/report/SKILL.md` | YAML front matter with name matching folder and description, followed by Markdown. The catalog includes metadata. Load instructions on demand with runtime read. |
-| `agents/reader.json` | `{"description":"Read reports","instructions":"Summarize evidence","allowedTools":["history_search"],"skills":["report"]}`. Optional model alias. Call spawn_subagent with agent set to reader. Task restrictions further narrow the role. |
+| `agents/reader.json` | `{"description":"Read reports","instructions":"Summarize evidence","allowedTools":["history_search"],"skills":["report"]}`. Optional `model` (physical ID or preset) and `thinking` with a model. Call `spawn_subagent` with `agent` set to `reader`. Task restrictions further narrow the role. |
 | `extensions/filter` | manifest.json and handler.js (QuickJS async function body). Use kind tool or handler, description and exact allowedTools. Check and activation run an isolated smoke test with empty input and mocked effects. Existing handlers keep their KV and schedule associations. |
 
-Files are limited to 48,000 serialized bytes per submission. Use lower-case names starting with a letter, then digits, letters or hyphens. Never place secrets or token-bearing URLs in files, tool arguments, prompts or metadata. Enter a new bearer only in the native owner approval dialog. Private files bind it to the name, exact endpoint and tool list. A site binding instead uses a credential name matching the server, no URL, and a private runtime-mcp-NAME.json under CREDENTIALS_DIRECTORY containing the administrator-approved URL, token and maximum tools. Only public HTTPS port 443 via the proxy is supported. No redirects, shell transports or automatic OAuth fallback.
+Each submission is limited to 48,000 serialized bytes. Keep secrets and token-bearing
+URLs out of files, tool arguments, prompts and metadata. For a new bearer, use
+**MCP 凭据** in an owner Console session. Enter the server name, exact public HTTPS URL,
+comma-separated tool names in configuration order and token. Saving a credential
+stores a private binding. It does not publish the draft. Retry `submit` after
+supplying any missing credentials. Existing private bindings continue to work.
+Site-managed bindings use `credential` matching the server name instead of a URL,
+with the URL, token and maximum tool list in `runtime-mcp-NAME.json` under
+`CREDENTIALS_DIRECTORY`. Public HTTPS on port 443 goes through the proxy with
+redirects, shell transports and automatic OAuth fallback disabled.
 
-The Console polls /v1/console/runtime. Approval is single use and bound to the snapshot, owner, current revision and 15-minute expiry. The owner may explicitly delegate future timeout-only edits or role/skill description-only edits. Only those changes go to a separate tool-free model call with the narrowed diff. Uncertainty requires manual approval. Revoke in the panel. Changing destinations, permissions, executable code or skill bodies requires owner review. Disabling delegation does not disconnect an active service. The resource journal shares the extension SQLite transaction. Extension mutations through extension_manage are disabled in this mode, including confirmation flags and live tests. Use extension_call for published code. Existing schedules, triggers, history and KV retain their stores.
+Runtime publication verifies enabled MCP connections and tests extension code
+in isolation before activation. These checks can reject invalid changes. They
+cannot assess whether an otherwise valid script expresses the user's intent.
+The Runtime tool is the only publisher in managed mode. Direct extension
+activation in unmanaged mode no longer takes a model-supplied confirmation flag.
+The manifest, forbidden tools and caller restrictions still constrain execution.
+
+On first use, Runtime copies active and previous versions from `runtime_changes`
+to `runtime_versions` in the same SQLite database. Unpublished drafts and
+delegated review grants stay inert in the old journal. New publications keep up to
+20 previous versions per path. Older binaries only read the old journal, so use
+a consistent pre-upgrade database backup if reverting the software. The old
+`/v1/console/runtime` endpoint is retired. Only the credential form posts to
+`/v1/console/mcp-credentials`.
+
+### Runtime model settings
+
+On first use, Runtime converts the deployment's text route to `default` and
+retains differing routes as overrides. After that, the published `models.json`
+in the Runtime database wins on restart. The deployment still owns provider
+access, model limits, credentials and available presets. The Console's
+`routes` field is a derived compatibility view.
+
+For example, ask the owner Agent in QQ or Console to read `models.json`, use
+`runtime status` to check available IDs and levels, and publish the
+[example settings](deploy/runtime-models.json) as `/workspace/.agent/models.json`.
+
+```json
+{
+  "default": { "model": "chatgpt/gpt-6.3-astra", "thinking": "high" },
+  "overrides": {
+    "voice": { "model": "deepseek/deepseek-flash", "thinking": "off" },
+    "trigger": { "model": "deepseek/deepseek-flash", "thinking": "high" }
+  }
+}
+```
+
+This example spends ChatGPT allowance on ordinary text and unpinned children.
+Speech input or speech delivery selects `voice`. Schedules and event rules
+use `trigger`. Add `overrides.subagent` for a separate child default. Remove
+any override to resume inheritance. A selection replaces the whole choice,
+including its thinking level. Use a configured preset to keep its fallback
+chain. Physical IDs use their own supported levels. Discovery-only models
+must be added to the deployment catalog before they can be saved.
+
+An explicit invocation wins over a profile or saved job, then the matching
+override, then the default. Omitting a job's `model` during an edit retains
+its pin. Pass `null` to clear it. Each new execution resolves its own choice.
+Publishing during a tool call leaves that turn on its current model.
+`runtime status` reports both the selected and current model. If a saved
+provider is unavailable, explicitly choose an available model and edit or
+roll back `models.json`. See the [design decisions](docs/agent-design.md).

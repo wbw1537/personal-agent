@@ -1,7 +1,7 @@
 import type { z } from 'zod';
 import { quietHoursActive, type AutomationStore, type TriggerJob } from './automation.js';
 import { principalPattern, type Runner, type triggerInput, type Turn } from './contract.js';
-import { intersectAllowedTools } from './extensions.js';
+import { intersectAllowedTools } from './extension-policy.js';
 import type { PrincipalMailbox } from './mailbox.js';
 import { defaultSubagentStallTimeoutMs, stallWatchdog } from './stall-watchdog.js';
 import { AgentTurnError } from './turn.js';

@@ -159,8 +159,8 @@ test('HTTP foreground routes shared voice and text aliases and skips cross-provi
   assert.deepEqual(recorded.slice(3).map(request => request.reasoning), ['high', 'high']);
   const retry = await post({ text: 'retry this turn', replyModes: ['text'] });
   assert.equal(retry.status, 200);
-  assert.equal((await retry.json()).text, 'ok:backup-fixture');
-  assert.deepEqual(recorded.slice(5).map(request => request.model), ['flash-fixture', 'backup-fixture']);
+  assert.equal((await retry.json()).text, 'ok:special-fixture');
+  assert.deepEqual(recorded.slice(5).map(request => request.model), ['flash-fixture', 'special-fixture']);
   assert.equal(remoteRequests, 0);
 
   const remoteTurn = await post({ text: 'Select another provider', model: 'remote' });
@@ -677,7 +677,7 @@ test('a subagent completes multiple tool cycles past 180s and a stalled subagent
   assert.equal(requests, 4);
 });
 
-test('timeout parsers, fallback references and heavy route guards validate configuration strictly', async () => {
+test('timeouts and fallback references are validated, heavy is an ordinary preset', async () => {
   assert.equal(parseJsonTurnTimeoutMs(), 120_000);
   assert.equal(parseSubagentTimeoutMs(), 180_000);
   assert.throws(() => parseJsonTurnTimeoutMs('9999'), /HOMEVIEW_JSON_TURN_TIMEOUT_MS/);
@@ -695,16 +695,18 @@ test('timeout parsers, fallback references and heavy route guards validate confi
     K: 'fixture-key',
   }), /unknown fallback/);
   for (const route of ['text', 'trigger', 'subagent']) {
-    await assert.rejects(() => piRunner({
+    const run = await piRunner({
       HOMEVIEW_PI_MODELS: JSON.stringify({
         models: {
           default: { provider: 'p', model: 'm1', baseUrl: 'http://127.0.0.1:1/v1', apiKeyEnv: 'K' },
-          heavy: { provider: 'p', model: 'm2', apiKeyEnv: 'K' },
+          heavy: { provider: 'p', model: 'm2', baseUrl: 'http://127.0.0.1:1/v1', apiKeyEnv: 'K' },
         },
         routes: { [route]: 'heavy' },
       }),
       K: 'fixture-key',
-    }), new RegExp('heavy model cannot be the default ' + route));
+    });
+    assert.equal(run.console!.bootstrap.routes[route], 'heavy');
+    await run.close?.();
   }
 });
 
@@ -726,7 +728,7 @@ test('shared DeepSeek aliases resolve by state, then turn metadata, then text fa
 
   const model = pool.resolveAlias('voice').model;
   assert.equal(model.contextWindow, 268_000);
-  assert.equal(pool.virtualModel.contextWindow, 268_000);
+  assert.equal(pool.virtualModel.contextWindow, 128_000);
   assert.equal(runtime.getPhysicalModel('deepseek', 'deepseek-flash')?.contextWindow, 268_000);
   assert.equal(pool.backgroundModel.contextWindow, 128_000);
   assert.equal(pool.resolveWorkingModel({ model }).alias, 'text');
@@ -1263,4 +1265,139 @@ test('trigger inboxPolicy suppresses routine briefings, records on_failure crash
   assert.equal(unseen[1]!.source, 'trigger:windmill:broken');
   assert.equal(unseen[1]!.status, 'failed');
   assert.equal(unseen[1]!.notified_user, 0);
+});
+
+test('QQ and Console share owner tools, live model settings and isolated profiles without a ChatGPT account', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'runtime-models-'));
+  const path = 'models.json';
+  const settings = {
+    default: { model: 'p/strong', thinking: 'high' },
+    overrides: { voice: { model: 'fast' }, trigger: { model: 'p/cheap' } },
+  };
+  const sandbox = await listen(t, createServer(async (req, res) => {
+    assert.match((await readJson(req)).command, /"models.json"/);
+    res.end(JSON.stringify({ output: JSON.stringify({ [path]: JSON.stringify(settings) }),
+      exitCode: 0, truncated: false, timedOut: false }));
+  }));
+  const requests: (RecordedRequest & { reasoning_effort?: string })[] = [];
+  const provider = await listen(t, createServer(async (req, res) => {
+    const body = await readJson(req);
+    requests.push(body);
+    const last = body.messages.at(-1);
+    const prompt = last.role === 'user' ? plain(last.content).split('\n').at(-1) : '';
+    if (last.role === 'user' && plain(last.content).includes('Use independent evidence')) {
+      return sseReply(res, body.model, undefined, [{ name: 'history_search', args: { query: 'irrelevant' } }]);
+    }
+    if (prompt === 'retry status') {
+      if (body.model === 'old') return res.writeHead(503).end('overloaded');
+      return sseReply(res, body.model, undefined, [{ name: 'runtime', args: { action: 'status' } }]);
+    }
+    if (['submit', 'status', 'rollback'].includes(prompt)) {
+      return sseReply(res, body.model, undefined, [{ name: 'runtime', args: { action: prompt, path } }]);
+    }
+    if (prompt === 'review' || prompt === 'change reviewer' || prompt === 'delegate') {
+      const args = { wait: true, task: 'Independent check',
+        ...(prompt !== 'delegate' && { agent: 'reviewer' }),
+        ...(prompt === 'change reviewer' && { model: 'p/cheap' }) };
+      return sseReply(res, body.model, undefined, [{ name: 'spawn_subagent', args }]);
+    }
+    sseReply(res, body.model, 'ok:' + body.model);
+  }));
+  const spec = (model: string, thinkingLevel = 'off') => ({
+    provider: 'p', model, baseUrl: provider + '/v1', apiKeyEnv: 'K', thinkingLevel,
+  });
+  const env = {
+    HOMEVIEW_PI_MODELS: JSON.stringify({ models: {
+      text: { ...spec('old'), fallback: 'fast' }, heavy: spec('strong', 'high'), fast: spec('quick'), budget: spec('cheap'), critic: spec('reviewer'),
+    } }), K: 'fixture-key', HOMEVIEW_RUNTIME_PROXY: 'http://127.0.0.1:1',
+    HOMEVIEW_SANDBOX_URL: sandbox, HOMEVIEW_SANDBOX_TOKEN: 'fixture-only-sandbox-token-test',
+    HOMEVIEW_MCP_EXPOSURE: 'codemode', CREDENTIALS_DIRECTORY: dir, HOMEVIEW_DEFAULT_PRINCIPAL: 'owner',
+    HOMEVIEW_MEMORY_DIR: join(dir, 'memory'), HOMEVIEW_PI_SESSION_DIR: join(dir, 'sessions'),
+  };
+  let run = await piRunner(env, [1, 2, 3]);
+  t.after(async () => { await run.close?.(); await rm(dir, { recursive: true, force: true }); });
+  const origin = 'https://agent.test';
+  const ownerToken = 'dedicated-owner-test-token-0001';
+  const options = { ownerToken, allowedOrigins: origin, consoleAuthMode: 'trusted-lan' as const };
+  assert.throws(() => agentServer(run, token, undefined, { ...options, ownerToken: token }), /distinct owner token/);
+  let base = await listen(t, agentServer(run, token, undefined, options));
+  const common = { origin, 'Content-Type': 'application/json', 'x-forwarded-proto': 'https' };
+  const login = await fetch(base + '/v1/console/auth', {
+    method: 'POST', headers: common, body: JSON.stringify({ token: ownerToken }),
+  });
+  assert.equal(login.status, 200);
+  const browser = { ...common, cookie: login.headers.get('set-cookie')!.split(';')[0]! };
+  const qq = { ...agentAuth, Authorization: 'Bearer ' + ownerToken };
+  const post = (headers: HeadersInit, text: string, extra = {}) => fetch(base + '/v1/turn', {
+    method: 'POST', headers, body: JSON.stringify({ version: 1, principalId: 'owner', request: 'chat',
+      sessionId: headers === browser ? 'web-console' : 'astrbot-qq', replyModes: ['text'], text, ...extra }),
+  });
+  const ask = async (headers: HeadersInit, text: string, extra = {}) => {
+    const start = requests.length;
+    const reply = await post(headers, text, extra);
+    assert.equal(reply.status, 200, await reply.text());
+    return requests.slice(start);
+  };
+  const names = (q: RecordedRequest) => (q.tools ?? []).map(t => t.function.name).sort();
+  const signal = AbortSignal.timeout(30000);
+  assert.equal((await post(qq, 'unrelated principal', { principalId: 'unrelated' })).status, 403);
+  for (const headers of [agentAuth, common]) {
+    assert.ok(!names((await ask(headers, 'ordinary'))[0]!).includes('runtime'));
+  }
+  const published = await ask(qq, 'submit');
+  assert.ok(names(published[0]!).includes('runtime'));
+  assert.deepEqual(published.map(r => r.model), ['old', 'old']);
+  assert.deepEqual(run.resources!.status().models, settings);
+  const status = await ask(browser, 'status');
+  assert.deepEqual(names(status[0]!), names(published[0]!));
+  assert.equal(status[0]!.model, 'strong');
+  assert.equal(status[0]!.reasoning_effort, 'high');
+  assert.match(JSON.stringify(status[0]!.messages), /astrbot-qq/);
+  const current = JSON.parse(plain(status[1]!.messages.at(-1)!.content)).current;
+  assert.deepEqual(current, { model: 'p/strong', thinking: 'high', selected: 'p/strong', selection: 'default' });
+  const retry = await ask(qq, 'retry status', { model: 'text' });
+  assert.deepEqual(retry.map(q => q.model), ['old', 'quick', 'quick']);
+  const retried = JSON.parse(plain(retry[2]!.messages.at(-1)!.content)).current;
+  assert.deepEqual(retried, { model: 'p/quick', thinking: 'off', selected: 'text', selection: 'explicit' });
+  assert.equal((await ask(qq, 'reply'))[0]!.model, 'strong');
+  assert.equal((await ask(qq, 'voice', { inputMode: 'speech' }))[0]!.model, 'quick');
+  assert.equal((await ask(browser, 'explicit', { inputMode: 'speech', model: 'text' }))[0]!.model, 'old');
+  for (const choice of [{ model: 'missing' }, { model: 'fast', thinking: 'max' }]) {
+    await assert.rejects(run.resources!.submit(path, { [path]: JSON.stringify({ default: choice }) }, signal));
+  }
+  assert.deepEqual(run.resources!.status().models, settings);
+  const profile = 'agents/reviewer.json';
+  await run.resources!.submit(profile, { [profile]: JSON.stringify({
+    description: 'Review work', instructions: 'Use independent evidence', allowedTools: [], model: 'p/reviewer',
+  }) }, signal);
+  for (const [prompt, model] of [['review', 'reviewer'], ['change reviewer', 'cheap'], ['delegate', 'strong']] as const) {
+    const calls = await ask(browser, prompt, { model: 'fast' });
+    const childModels = prompt === 'delegate' ? [model] : [model, model];
+    assert.deepEqual(calls.map(c => c.model), ['quick', ...childModels, 'quick']);
+    assert.doesNotMatch(JSON.stringify(calls[1]!.messages), /astrbot-qq/);
+    if (prompt !== 'delegate') {
+      assert.match(JSON.stringify(calls[1]!.messages), /Use independent evidence/);
+      assert.ok(!names(calls[1]!).includes('runtime'));
+      assert.match(plain(calls[2]!.messages.at(-1)!.content), /not permitted by task allowedTools/);
+    }
+  }
+  const job = { principalId: 'owner', task: 'check', source: 'trigger:test', isTrigger: true, notifyOnComplete: false };
+  assert.equal((await run.runSubagent!(job, signal)).modelAlias, 'p/cheap');
+  assert.equal((await run.runSubagent!({ ...job, model: 'fast' }, signal)).modelAlias, 'fast');
+  await run.close?.();
+  run = await piRunner(env);
+  base = await listen(t, agentServer(run, token, undefined, options));
+  assert.equal((await ask(qq, 'after restart'))[0]!.model, 'strong');
+  const auth = await fetch(base + '/v1/console/auth', {
+    method: 'POST', headers: common, body: JSON.stringify({ token: ownerToken }),
+  });
+  browser.cookie = auth.headers.get('set-cookie')!.split(';')[0]!;
+  assert.deepEqual((await ask(browser, 'rollback')).map(r => r.model), ['strong', 'strong']);
+  assert.equal((await ask(qq, 'after rollback'))[0]!.model, 'old');
+  await run.resources!.submit(path, { [path]: JSON.stringify({
+    default: settings.default, overrides: { subagent: { model: 'fast' } },
+  }) }, signal);
+  assert.equal((await ask(qq, 'inherit voice', { inputMode: 'speech' }))[0]!.model, 'strong');
+  assert.equal((await run.runSubagent!({ ...job, isTrigger: false }, signal)).modelAlias, 'fast');
+  assert.equal((await run.runSubagent!(job, signal)).modelAlias, 'p/strong');
 });

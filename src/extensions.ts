@@ -4,13 +4,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { CodemodeSandbox } from '@earendil-works/pi-codemode';
 import type { CodemodeTool } from '@earendil-works/pi-codemode';
 import { z } from 'zod';
-import { modelAliasPattern, proactiveChannels, urgencies, type ExtensionHandlerDecision,
+import { modelSelection, proactiveChannels, urgencies, type ExtensionHandlerDecision,
   type ExtensionHandlerJob } from './contract.js';
 import { initializeFile } from './private-storage.js';
+import { extensionIdPattern, exactToolNamePattern, toolPatternRegex, intersectAllowedTools } from './extension-policy.js';
 
-export const extensionIdPattern = /^[a-z][a-z0-9_-]{0,63}$/;
-export const exactToolNamePattern = /^[a-zA-Z][a-zA-Z0-9_.-]{0,127}$/;
-export const toolPatternRegex = /^[a-zA-Z][a-zA-Z0-9_.-]{0,127}\*?$/;
+export { extensionIdPattern, exactToolNamePattern, toolPatternRegex, intersectAllowedTools, isToolAllowed } from './extension-policy.js';
+
 export const extensionKinds = ['tool', 'handler'] as const;
 export type ExtensionKind = typeof extensionKinds[number];
 
@@ -55,33 +55,6 @@ export function isPrivilegedTool(toolName: string): boolean {
   return true;
 }
 
-export function isToolAllowed(toolName: string, allowlist: readonly string[]): boolean {
-  for (const pattern of allowlist) {
-    if (pattern.endsWith('*')) {
-      if (toolName.startsWith(pattern.slice(0, -1))) return true;
-    } else if (pattern === toolName) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function intersectAllowedTools(
-  outer?: readonly string[],
-  inner?: readonly string[],
-): string[] | undefined {
-  if (!outer && !inner) return undefined;
-  if (!outer) return [...new Set(inner)];
-  if (!inner) return [...new Set(outer)];
-  return [...new Set(inner.filter(tool => {
-    if (tool.endsWith('*')) {
-      const prefix = tool.slice(0, -1);
-      return outer.some(o => o.endsWith('*') && prefix.startsWith(o.slice(0, -1)));
-    }
-    return isToolAllowed(tool, outer);
-  }))];
-}
-
 export const extensionManifestSchema = z.strictObject({
   description: z.string().trim().min(1).max(500),
   kind: z.enum(extensionKinds),
@@ -118,7 +91,7 @@ const handlerReturnSchema = z.discriminatedUnion('action', [
     action: z.literal('escalate'),
     context: z.unknown(),
     instruction: z.string().min(1).max(1000).optional(),
-    model: z.string().regex(modelAliasPattern).optional(),
+    model: modelSelection.optional(),
     allowedTools: z.array(z.string().regex(toolPatternRegex)).max(32).optional(),
   }),
 ]);
@@ -388,7 +361,7 @@ export class ExtensionStore {
     });
   }
 
-  activateVersion(principal: string, id: string, version?: number, confirmPrivileged = false) {
+  activateVersion(principal: string, id: string, version?: number) {
     return this.transaction(() => {
       const ext = this.db.prepare('SELECT * FROM extensions WHERE principal=? AND id=?').get(principal, id) as ExtensionRow | undefined;
       check(ext, `Extension "${id}" not found.`);
@@ -399,17 +372,6 @@ export class ExtensionStore {
         .get(principal, id, targetVersion) as VersionRow | undefined;
       check(row, `Extension "${id}" version ${targetVersion} not found.`);
       const candidateManifest = this.parseManifest(row.manifest_json);
-      const currentActiveRow = ext.active_version !== null
-        ? this.db.prepare('SELECT * FROM extension_versions WHERE principal=? AND extension_id=? AND version=?')
-          .get(principal, id, ext.active_version) as VersionRow | undefined
-        : undefined;
-      const currentPrivileged = new Set(currentActiveRow ? this.parseManifest(currentActiveRow.manifest_json).allowedTools.filter(isPrivilegedTool) : []);
-      const addedPrivileged = candidateManifest.allowedTools.filter(tool => isPrivilegedTool(tool) && !currentPrivileged.has(tool));
-      if (addedPrivileged.length > 0 && !confirmPrivileged) {
-        throw new ExtensionInputError(
-          `Activating version ${targetVersion} grants new privileged tools (${addedPrivileged.join(', ')}). Re-run activate with confirmPrivileged: true only after explicit user authorization.`,
-        );
-      }
       const now = this.now();
       const prev = ext.active_version !== null && ext.active_version !== targetVersion
         ? ext.active_version : ext.previous_active_version;

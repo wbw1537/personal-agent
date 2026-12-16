@@ -7,6 +7,7 @@ export type Catalog = {
 };
 
 export type Bootstrap = Catalog & {
+  ownerLogin?: boolean;
   runtimeOwner?: boolean;
   chatgpt?: 'connected' | 'unavailable';
   timezone: string;

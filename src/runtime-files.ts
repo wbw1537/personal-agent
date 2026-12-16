@@ -1,3 +1,4 @@
+import { modelSelection, modelSettings, thinkingLevelInput } from './contract.js';
 import { parse } from 'yaml';
 import { z } from 'zod';
 import { extensionManifestSchema, forbiddenExtensionTools, toolPatternRegex } from './extensions.js';
@@ -9,7 +10,8 @@ const description = z.string().trim().min(1).max(300);
 const role = z.strictObject({
   description,
   instructions: z.string().max(2500),
-  model: z.string().optional(),
+  model: modelSelection.optional(),
+  thinking: thinkingLevelInput.optional(),
   allowedTools: z.array(z.string().regex(toolPatternRegex)).max(32),
   skills: z.array(z.string().regex(id)).max(8).default([]),
 });
@@ -17,7 +19,7 @@ const skill = z.strictObject({ name: z.string().regex(id), description });
 export type Files = Record<string, string>;
 
 export function paths(key: string) {
-  if (key === 'mcp.json') return [key];
+  if (key === 'mcp.json' || key === 'models.json') return [key];
   if (/^skills\/[a-z][a-z0-9-]{0,31}\/SKILL\.md$/.test(key)) return [key];
   if (/^agents\/[a-z][a-z0-9-]{0,31}\.json$/.test(key)) return [key];
   if (/^extensions\/[a-z][a-z0-9_-]{0,63}$/.test(key)) return [key + '/manifest.json', key + '/handler.js'];
@@ -39,6 +41,7 @@ export function parseResource(key: string, files: Files) {
   )
     throw Error('Invalid resource files');
   const body = files[expected[0]!]!;
+  if (key === 'models.json') return { kind: 'models', settings: modelSettings.parse(JSON.parse(body)) } as const;
   if (key === 'mcp.json') return { kind: 'mcp', ...mcpFile.parse(JSON.parse(body)) } as const;
   const name = key.split('/')[1]!.replace(/\.json$/, '');
   if (key.startsWith('agents/')) return { kind: 'agent', name, ...role.parse(JSON.parse(body)) } as const;

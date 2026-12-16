@@ -6,9 +6,17 @@ import type { ModelPool } from './models.js';
 export const principalPattern = /^[a-z0-9][a-z0-9_-]{0,79}$/;
 export const modelAliasPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const physicalModelIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}\/[a-zA-Z0-9._:-]{1,160}$/;
-const modelSelection = z.string().refine(value => modelAliasPattern.test(value) || physicalModelIdPattern.test(value));
+export const modelSelection = z.string().refine(value => modelAliasPattern.test(value) || physicalModelIdPattern.test(value));
 export const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export const thinkingLevelInput = z.enum(thinkingLevels);
+const modelChoice = z.strictObject({ model: modelSelection, thinking: thinkingLevelInput.optional() });
+export const modelSettings = z.strictObject({
+  default: modelChoice,
+  overrides: z.strictObject({
+    voice: modelChoice.optional(), trigger: modelChoice.optional(), subagent: modelChoice.optional(),
+  }).optional(),
+});
+export type ModelSettings = z.infer<typeof modelSettings>;
 export const defaultAgentPrincipal = 'wbw1537';
 export const maxContextBriefBytes = 4096;
 
@@ -111,6 +119,7 @@ export type SubagentRequest = {
   /** @deprecated Background sessions are always isolated. */
   inheritContext?: boolean;
   model?: string;
+  thinkingLevel?: Turn['thinkingLevel'];
   timezone?: string;
   isTrigger?: boolean;
   notifyOnComplete?: boolean;
@@ -195,7 +204,7 @@ export type TurnStreamEvent =
   | { type: 'speech_cancel' }
   | { type: 'superseded'; output: Output };
 export type ConsoleBootstrap = Pick<ModelPool, 'presets' | 'routes'> & {
-  principalId: string; audioEnabled: boolean;
+  principalId: string; audioEnabled: boolean; ownerLogin?: boolean; runtimeOwner?: boolean;
   timezone: string; lifecycle: 'episode' | 'timeline'; models: ModelPool['catalog'];
   a2ui: { version: typeof A2UI_PROTOCOL_VERSION; catalogId: string };
 };
@@ -251,7 +260,6 @@ export type Runner = ((turn: Turn, signal: AbortSignal, onEvent?: TurnEventListe
     principalId: string; id: string; source: string; status: 'completed' | 'failed';
     notified: boolean; summary: string; inboxPolicy?: InboxPolicy; recordInbox?: boolean;
   }) => void;
-  hasModelAlias?: (alias: string) => boolean;
   console?: ConsoleReader;
   close?: () => Promise<void>;
   automation?: import('./automation.js').AutomationStore;

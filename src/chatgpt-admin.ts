@@ -13,8 +13,7 @@ async function execute(plan: Subscription, command: { action: string; port: numb
   const account = plan.account;
   switch (command.action) {
     case 'login': return { url: account.start(command.port) };
-    case 'finish': return { proof: await account.finish(command.query) };
-    case 'pair': return { proof: account.pair() };
+    case 'finish': await account.finish(command.query); return { connected: true };
     case 'logout': return { remoteRevoked: await account.logout() };
     case 'status':
     case 'test-background':
@@ -31,7 +30,7 @@ async function execute(plan: Subscription, command: { action: string; port: numb
 }
 
 // Only the service container and its docker exec client share this namespace.
-// No login, logout, pairing issuance or probe endpoint is exposed over LAN HTTP.
+// No login, logout or probe endpoint is exposed over LAN HTTP.
 export async function listenAdmin(plan: Subscription) {
   const server = createServer({ requestTimeout: 10_000 }, async (req, res) => {
     try {

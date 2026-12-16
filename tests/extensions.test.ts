@@ -134,7 +134,7 @@ function modelEnv(baseUrl: string): NodeJS.ProcessEnv {
   };
 }
 
-test('ExtensionStore enforces versioning, privilege gating, rollback, KV semantics, and 0600 persistence', async t => {
+test('ExtensionStore enforces versioning, privilege reporting, rollback, KV semantics, and 0600 persistence', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'homeview-ext-store-'));
   await chmod(dir, 0o700);
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -175,7 +175,7 @@ test('ExtensionStore enforces versioning, privilege gating, rollback, KV semanti
     ['mcp__email__list', 'notify_user'],
   );
 
-  // Save & activate safe v1 without confirmPrivileged.
+  // Save & activate safe v1.
   const v1 = store.saveVersion(principal, {
     id: 'mail_filter',
     code: 'return { action: "noop" };',
@@ -185,10 +185,10 @@ test('ExtensionStore enforces versioning, privilege gating, rollback, KV semanti
   assert.equal(v1.version, 1);
   assert.equal(v1.privileged, false);
   assert.deepEqual(v1.privilegedTools, []);
-  const act1 = store.activateVersion(principal, 'mail_filter', 1, false);
+  const act1 = store.activateVersion(principal, 'mail_filter', 1);
   assert.equal(act1.activeVersion, 1);
 
-  // Save v2 adding privileged tool -> activate blocked until confirmPrivileged=true.
+  // Save v2 adding a privileged tool. Activation reports the new scope.
   const v2 = store.saveVersion(principal, {
     id: 'mail_filter',
     code: 'return { action: "noop" };',
@@ -198,8 +198,8 @@ test('ExtensionStore enforces versioning, privilege gating, rollback, KV semanti
   assert.equal(v2.version, 2);
   assert.equal(v2.privileged, true);
   assert.deepEqual(v2.privilegedTools, ['mcp__email__messages']);
-  assert.throws(() => store.activateVersion(principal, 'mail_filter', 2, false), /confirmPrivileged: true/);
-  const act2 = store.activateVersion(principal, 'mail_filter', 2, true);
+  const act2 = store.activateVersion(principal, 'mail_filter', 2);
+  assert.deepEqual(act2.privilegedTools, ['mcp__email__messages']);
   assert.equal(act2.activeVersion, 2);
   assert.equal(act2.previousActiveVersion, 1);
 
@@ -315,7 +315,7 @@ test('ExtensionRuntime enforces dryRun KV/tool isolation, schema validation, cir
     code: 'return { action: "noop", summary: "good v1" };',
     manifest: { description: 'good v1', kind: 'handler', allowedTools: [] },
   });
-  store.activateVersion(principal, 'breaker_ext', 1, false);
+  store.activateVersion(principal, 'breaker_ext', 1);
   store.saveVersion(principal, {
     id: 'breaker_ext',
     code: 'return { invalidField: true };',
@@ -329,7 +329,7 @@ test('ExtensionRuntime enforces dryRun KV/tool isolation, schema validation, cir
   assert.match(badTest.error!, /invalid decision/i);
   assert.equal(store.getExtension(principal, 'breaker_ext', 2, false)?.versions[0]?.testedAt, undefined);
 
-  store.activateVersion(principal, 'breaker_ext', 2, false);
+  store.activateVersion(principal, 'breaker_ext', 2);
   const job = {
     principalId: principal, extensionId: 'breaker_ext', caller: 'trigger' as const,
     eventId: 'e1', source: 'custom', kind: 'ping', input: {},
@@ -355,7 +355,7 @@ test('ExtensionRuntime enforces dryRun KV/tool isolation, schema validation, cir
     code: 'throw new Error("boom");',
     manifest: { description: 'always fails', kind: 'handler', allowedTools: [] },
   });
-  store.activateVersion(principal, 'solo_crash', 1, false);
+  store.activateVersion(principal, 'solo_crash', 1);
   const soloJob = { ...job, extensionId: 'solo_crash' };
   await runtime.runHandler(soloJob, AbortSignal.timeout(5000));
   await runtime.runHandler(soloJob, AbortSignal.timeout(5000));
@@ -372,7 +372,7 @@ test('ExtensionRuntime enforces dryRun KV/tool isolation, schema validation, cir
     code: 'while (true) {}',
     manifest: { description: 'spin', kind: 'tool', allowedTools: [], timeoutMs: 1000 },
   });
-  store.activateVersion(principal, 'spin', 1, false);
+  store.activateVersion(principal, 'spin', 1);
   const spun = await runtime.execute({
     principal, extensionId: 'spin', caller: 'tool', input: {}, signal: AbortSignal.timeout(5000),
   });
@@ -385,7 +385,7 @@ test('ExtensionRuntime enforces dryRun KV/tool isolation, schema validation, cir
     code: 'return await tools.extension_call({ id: "recurse", input: (input ?? 0) + 1 });',
     manifest: { description: 'self recursion', kind: 'tool', allowedTools: ['extension_call'] },
   });
-  store.activateVersion(principal, 'recurse', 1, false);
+  store.activateVersion(principal, 'recurse', 1);
   const rec = await runtime.execute({
     principal, extensionId: 'recurse', caller: 'tool', input: 0, signal: AbortSignal.timeout(5000),
   });

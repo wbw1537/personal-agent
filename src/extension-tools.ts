@@ -46,7 +46,6 @@ export function extensionTools(options: {
         'Extension code is the body of an async function with pre-bound `input`, `meta`, `state` (get/set/delete/cas/incr/list), and `tools` (ONLY tools explicitly listed in manifest.allowedTools).',
         'Handler extensions (kind="handler") for trigger_rules/schedules must return `{ action: "noop"|"complete"|"notify"|"escalate", ... }`.',
         'Use action="test" (defaults to dryRun=true, isolating KV writes and intercepting notify_user/privileged tools; supports replayTriggerEventId and mockTools) before activate.',
-        'Activating new privileged tools requires confirmPrivileged: true after explicit user authorization.',
       ].join(' '),
       parameters: object({
         action: Type.Union(manageActions.map(a => Type.Literal(a))),
@@ -62,7 +61,6 @@ export function extensionTools(options: {
           autoRollback: Type.Optional(Type.Boolean()),
         })),
         changelog: Type.Optional(string(500, 0)),
-        confirmPrivileged: Type.Optional(Type.Boolean()),
         includeDisabled: Type.Optional(Type.Boolean()),
         includeCode: Type.Optional(Type.Boolean()),
         clearKv: Type.Optional(Type.Boolean()),
@@ -76,7 +74,7 @@ export function extensionTools(options: {
       async execute(_id, args) {
         return perform(async signal => {
           if (options.managed && mutatingActions.has(args.action)) {
-            throw new ExtensionInputError('Use runtime to submit a reviewed extension change.');
+            throw new ExtensionInputError('Use runtime to publish an extension change.');
           }
           if (mutatingActions.has(args.action) && !canMutate()) {
             throw new ExtensionInputError(`extension_manage action "${args.action}" is foreground-only.`);
@@ -99,7 +97,7 @@ export function extensionTools(options: {
             }
             case 'activate': {
               if (!args.id) return { error: 'id is required for activate.' };
-              return store.activateVersion(principal, args.id, args.version, Boolean(args.confirmPrivileged));
+              return store.activateVersion(principal, args.id, args.version);
             }
             case 'rollback': {
               if (!args.id) return { error: 'id is required for rollback.' };

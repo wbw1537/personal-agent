@@ -2,39 +2,11 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 
 const [action = 'login', option] = process.argv.slice(2);
-const consoleOrigin = 'https://debian-notification.lan:4443';
 const remote = (action, args = {}) => JSON.parse(execFileSync('ssh', [
   '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
   'wbw1537@debian-notification.lan', 'sudo', '-n', 'docker', 'exec', '-i',
   'homeview-agent-personal-agent-1', 'node', 'dist/chatgpt-admin.js',
 ], { input: JSON.stringify({ action, ...args }), timeout: 90000, stdio: ['pipe', 'pipe', 'ignore'] }));
-
-function pairingPage(proof) {
-  if (!/^[\w-]{43}$/.test(proof)) throw Error();
-  return `<!doctype html><meta charset="utf-8"><title>Personal Agent</title>
-    <main lang="zh"><h1>连接 Personal Agent</h1>
-    <p>仅在自己的浏览器上继续。使用 ChatGPT 模型（包括指定该模型的子任务和自动化）时，对话上下文会发送到 OpenAI 并使用你的订阅额度。</p>
-    <button>绑定此浏览器并打开控制台</button><p id="status"></p></main>
-    <script>
-      history.replaceState(null, '', '/');
-      const button = document.querySelector('button');
-      const statusText = document.querySelector('#status');
-      button.onclick = () => {
-        const origin = '${consoleOrigin}';
-        const target = window.open(origin, '_blank');
-        if (!target) { statusText.textContent = '请允许打开控制台窗口。'; return; }
-        button.disabled = true;
-        const send = setInterval(() => target.postMessage({ type: 'pa-pair', proof: '${proof}' }, origin), 500);
-        const stop = () => { clearInterval(send); window.removeEventListener('message', done); };
-        function done(e) {
-          if (e.source !== target || e.origin !== origin || e.data !== 'pa-paired') return;
-          clearTimeout(timeout); stop(); statusText.textContent = '已绑定，可关闭此页面。';
-        }
-        const timeout = setTimeout(() => { stop(); statusText.textContent = '绑定超时，请重新运行 pair。'; }, 90000);
-        window.addEventListener('message', done);
-      };
-    </script>`;
-}
 
 async function main() {
   if (['status', 'test', 'test-background', 'logout'].includes(action)) {
@@ -43,7 +15,7 @@ async function main() {
     if (remoteRevoked === false || action.startsWith('test') && !inference) process.exitCode = 1;
     return;
   }
-  if (!['login', 'pair'].includes(action)) throw Error();
+  if (action !== 'login') throw Error();
   let pending = true;
   const server = createServer((req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -58,17 +30,14 @@ async function main() {
     try {
       if (url.pathname === '/' && pending) {
         if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'none') return res.writeHead(403).end();
-        if (action === 'login') {
-          const { url } = remote('login', { port: Number(local.port) });
-          pending = false;
-          return res.writeHead(302, { Location: url }).end();
-        }
+        const auth = remote('login', { port: Number(local.port) });
         pending = false;
-        res.end(pairingPage(remote('pair').proof));
-      } else if (action === 'login' && !pending && url.pathname === '/auth/callback') {
-        res.end(pairingPage(remote('finish', { query: url.search }).proof));
+        return res.writeHead(302, { Location: auth.url }).end();
+      } else if (!pending && url.pathname === '/auth/callback') {
+        remote('finish', { query: url.search });
+        res.end('<meta charset="utf-8"><script>history.replaceState(null,"","/")</script>ChatGPT 已连接，可以关闭此页面。');
       } else return res.writeHead(404).end();
-      console.log('Complete pairing in the browser.');
+      console.log('ChatGPT connected.');
     } catch {
       res.writeHead(400).end('Authorization failed. Close this tab and retry from the terminal.');
       process.exitCode = 1;

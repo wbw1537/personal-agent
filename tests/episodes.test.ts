@@ -150,7 +150,7 @@ test('light idle close has no reflection and the next episode gets one ordered b
     notifyOnComplete: false }, AbortSignal.timeout(5000));
   assert.doesNotMatch(all(f.requests[3]!), /Prefer concise answers|Current garden plan|Late result ready/);
   const foreground = f.requests[0]!;
-  assert.match(all(foreground), /<model>\s*HomeView Model Router selects the model for each turn\.\s*<\/model>/);
+  assert.match(all(foreground), /<model>\s*The leading turn_meta identifies the selected model\..*runtime status.*\s*<\/model>/);
   assert.ok(f.requests.slice(0, 3).every(request => prefix(request) === prefix(foreground)));
   assert.equal(prefix(f.requests[3]!), prefix({ ...foreground,
     tools: foreground.tools?.filter(tool => tool.function.name !== 'render_a2ui') }));
