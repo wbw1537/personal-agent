@@ -20,7 +20,7 @@ const decision = Type.Union(triggerDecisions.map(value => Type.Literal(value)));
 const result = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data) }], details: {} });
 
 export function automationTools(store: AutomationStore, principal: string, signalForTurn: () => AbortSignal | undefined,
-  onNotified?: (text: string) => void, allowModel?: (alias: string) => boolean) {
+  onNotified?: (text: string) => void) {
   async function perform(operation: (signal: AbortSignal) => unknown) {
     const signal = signalForTurn();
     if (!signal || signal.aborted) return { ...result({ error: 'Automation unavailable for this turn.' }), isError: true };
@@ -43,7 +43,7 @@ export function automationTools(store: AutomationStore, principal: string, signa
         fallbackPolicy: Type.Optional(fallbackPolicy),
         allowedTools: Type.Optional(allowedTools),
       }),
-      async execute(_id, input) { return perform(() => store.upsertSchedule(principal, input, allowModel)); },
+      async execute(_id, input) { return perform(() => store.upsertSchedule(principal, input)); },
     }),
     defineTool({
       name: 'schedule_list', label: 'List schedules', description: 'Inspect your schedules and their next run times. Include disabled schedules if requested.',
@@ -70,7 +70,7 @@ export function automationTools(store: AutomationStore, principal: string, signa
         fallbackPolicy: Type.Optional(fallbackPolicy),
         allowedTools: Type.Optional(allowedTools),
       }),
-      async execute(_id, input) { return perform(() => store.upsertRule(principal, input, allowModel)); },
+      async execute(_id, input) { return perform(() => store.upsertRule(principal, input)); },
     }),
     defineTool({
       name: 'trigger_rule_list', label: 'List trigger rules', description: 'Inspect your trigger rules and their current modes and settings.',

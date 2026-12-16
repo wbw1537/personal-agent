@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { getSupportedThinkingLevels, type Api, type Model } from '@earendil-works/pi-ai';
 import { openaiProvider } from '@earendil-works/pi-ai/providers/openai';
 import type { ModelRuntime } from '@earendil-works/pi-coding-agent';
@@ -14,7 +13,6 @@ const astra = known.get('gpt-6.3-astra')!;
 // SDK's openai API-key provider, even when both offer the same model slug.
 export function chatGPTProvider(connection: ChatGPT, runtime: ModelRuntime): ManagedProvider {
   let window = 268_000;
-  const selected = new AsyncLocalStorage<string>();
   function describe(slug: string, name: string): Model<Api> {
     const template = known.get(slug) ?? {
       ...astra, input: ['text'] as ('text' | 'image')[], reasoning: false, thinkingLevelMap: undefined,
@@ -36,7 +34,6 @@ export function chatGPTProvider(connection: ChatGPT, runtime: ModelRuntime): Man
       baseUrl: base, api: 'openai-responses', apiKey: 'subscription-session', models,
       streamSimple(model, context, options) {
         const slug = model.id;
-        if (selected.getStore() !== 'chatgpt/' + slug) throw Error('Explicit subscription selection required');
         // Pi 1.10 enables the subscription wire format only for its native OpenAI ID.
         return provider.streamSimple({ ...model, provider: 'openai', api: 'openai-responses', baseUrl: base }, context, {
           ...options, apiKey: 'subscription-session', maxRetries: 0,
@@ -58,7 +55,6 @@ export function chatGPTProvider(connection: ChatGPT, runtime: ModelRuntime): Man
       for (const slug of slugs) configured.set(slug, describe(slug, known.get(slug)?.name ?? slug));
       await register([...configured.values()]);
     },
-    run<T>(id: string, task: () => T) { return selected.run(id, task); },
     async discover(force = false) {
       const items = await connection.models(force);
       if (items === previous) return discovered;

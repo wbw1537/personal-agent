@@ -287,7 +287,6 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
   });
   const chatgpt = env.HOMEVIEW_CHATGPT_DIR ? await ChatGPT.open(env.HOMEVIEW_CHATGPT_DIR) : undefined;
   const pool = await loadModelPool(env, modelRuntime, chatgpt ? [chatGPTProvider(chatgpt, modelRuntime)] : []);
-  const publicAlias = (alias: string) => pool.hasAlias(alias) && !pool.restrictedId(alias);
   const modelKeys = [...new Set([
     ...pool.aliases.map(alias => pool.resolveAlias(alias).apiKey),
     ...pool.catalog.map(model => pool.select(model.id).apiKey),
@@ -394,7 +393,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       const text = res.content.flatMap(item => item.type === 'text' ? [item.text] : []).join('');
       return { output: text, ...(res.details && typeof res.details === 'object' ? res.details : {}) };
     }
-    const autoTool = automationTools(automation, principal, () => combined, undefined, publicAlias).find(tool => tool.name === toolName);
+    const autoTool = automationTools(automation, principal, () => combined).find(tool => tool.name === toolName);
     if (autoTool) {
       if (toolName === 'notify_user') {
         if (typeof record.text !== 'string' || !record.text.trim() || record.text.length > 3000) {
@@ -450,8 +449,8 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         entry.type === 'message' && entry.message.role === 'user' ? [entry.message] : [])),
       turnModel,
     });
-    // Compaction can run without the user present or after another client joins.
-    return pool.restrictedId(working.alias) ? pool.resolveAlias(pool.routes.text) : working;
+    // Keep the existing automatic compaction route for ChatGPT turns.
+    return working.provider === 'chatgpt' ? pool.resolveAlias(pool.routes.text) : working;
   }
 
   function sessionSettings(contextWindow: number) {
@@ -640,17 +639,13 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
           return { text: 'Subagent capacity reached; wait for an active background task to finish.', isError: true };
         }
         const target = pool.routeForSubagent({ model, isTrigger: false });
-        const modelApproved = current.turn.modelOwner === true && !current.turn.trigger;
-        if (pool.restrictedId(target.alias) && !modelApproved) {
-          return { text: 'This model requires the paired owner.', isError: true };
-        }
         const subagentId = randomUUID();
         const request: SubagentRequest = {
           principalId: principal,
           task,
           source: 'subagent:' + subagentId.slice(0, 8),
           contextBrief,
-          model: target.alias, modelApproved,
+          model: target.alias,
           timezone: current.turn.timezone,
           isTrigger: false,
           notifyOnComplete: notifyOnComplete ?? !wait,
@@ -760,8 +755,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         return Boolean(current && !current.turn.trigger);
       }),
       historySearchTool(store, () => Boolean(permitted())),
-      ...automationTools(automation, principal, signal, undefined, alias =>
-        publicAlias(alias) || (pool.hasAlias(alias) && permitted()?.turn.modelOwner === true)),
+      ...automationTools(automation, principal, signal),
       ...extensionTools({
         runtime: extensionRuntime, managed: Boolean(resources),
         automation,
@@ -919,8 +913,6 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       throw new RangeError('contextBrief must be at most 4096 UTF-8 bytes');
     }
     const target = pool.routeForSubagent({ model: request.model, isTrigger: request.isTrigger });
-    const approved = request.modelApproved === true && principal === defaultPrincipal && request.model === target.alias;
-    if (pool.restrictedId(target.alias) && !approved) throw new ModelSelectionError('Unknown model');
     const stalled = new AbortController();
     const signal = AbortSignal.any([shutdown.signal, externalSignal, stalled.signal]);
     const watchdog = stallWatchdog(stalled, stallTimeoutMs);
@@ -935,10 +927,9 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         store = memory.store(principal);
         // A schedule can start before any Console request or after logout.
         // Reject an unavailable alias before Pi classifies it as a network retry.
-        const id = pool.restrictedId(target.alias);
-        if (id) {
-          const menu = await pool.ownerCatalog().catch(() => undefined);
-          if (!menu?.models.some(item => item.id === id)) throw planError();
+        if (target.provider === 'chatgpt') {
+          const models = await chatgpt?.models().catch(() => undefined);
+          if (!models?.some(item => item.slug === target.modelId)) throw planError();
         }
         let finalText = '';
         let physicalModel: string | undefined = target.modelId;
@@ -964,7 +955,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         const search = bindSearch?.(activeSignal);
         const customTools = [...local, ...(episodes ? [updateStateTool(store, () => false)] : []),
           historySearchTool(store, permitted),
-          ...automationTools(automation, principal, activeSignal, text => { notification = text; }, publicAlias),
+          ...automationTools(automation, principal, activeSignal, text => { notification = text; }),
           ...extensionTools({
             runtime: extensionRuntime, managed: Boolean(resources),
             automation,
@@ -1073,9 +1064,9 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         });
         try {
           if (signal.aborted) throw abortError(signal);
-          await pool.runSelected(target.alias, approved, () => subagentSession!.prompt(envelope, {
+          await subagentSession.prompt(envelope, {
             expandPromptTemplates: false, preflightResult: () => { if (signal.aborted) abort(); },
-          }));
+          });
         } catch (error) {
           failure = error;
         } finally {
@@ -1086,7 +1077,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
 
         const turnError = signal.aborted ? abortError(signal)
           : !failure && !assistantFailed ? undefined
-          : pool.restrictedId(target.alias) ? planError(assistantErrorMessage) : modelTurnError(failure, assistantErrorMessage);
+          : target.provider === 'chatgpt' ? planError(assistantErrorMessage) : modelTurnError(failure, assistantErrorMessage);
         const errorCategory = turnError?.category;
         try { telemetry?.end({ version: 1, text: finalText }, errorCategory); }
         catch { /* Keep observation errors out of Pi. */ }
@@ -1141,7 +1132,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     if (current.signal.aborted) error = abortError(current.signal);
     else if (shutdown.signal.aborted && !current.superseded) error = abortError(shutdown.signal);
     else if (failure || current.assistantFailed) {
-      error = current.turn.subscriptionApproved
+      error = current.model.provider === 'chatgpt'
         ? planError(current.assistantErrorMessage)
         : modelTurnError(failure, current.assistantErrorMessage);
     } else if (!hasDelivery(output)) {
@@ -1452,24 +1443,23 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     if (signal.aborted) throw abortError(signal);
     const principal = principalFor(turn);
     if (running.has(principal)) throw new AgentTurnError('capacity');
-    const task = () => execute(delivery(turn, signal, principal, onEvent), principal);
-    const pending = pool.runSelected(turn.model ?? '', Boolean(turn.subscriptionApproved && !turn.trigger), task)
+    const pending = execute(delivery(turn, signal, principal, onEvent), principal)
       .finally(() => running.delete(principal));
     running.set(principal, pending);
     return pending;
   };
   if (chatgpt) run.subscription = {
-    account: chatgpt, catalog: pool.ownerCatalog, restrictedId: pool.restrictedId,
+    account: chatgpt, catalog: pool.discoverCatalog,
     async probe(background = false) {
       const target = background ? pool.resolveAlias('heavy') : pool.select('chatgpt/gpt-6.3-astra', 'low');
-      if (pool.restrictedId(target.alias) !== 'chatgpt/gpt-6.3-astra') return false;
+      if (target.provider !== 'chatgpt' || target.modelId !== 'gpt-6.3-astra') return false;
       const task = 'Reply with the single word OK.';
       const content = background ? formatSubagentEnvelope({ principalId: 'probe', source: 'subagent:probe',
         task, modelAlias: target.alias, notifyOnComplete: false, allowedTools: [] }) : task;
-      const result = await pool.runSelected(target.alias, true, () => modelRuntime.completeSimple(
+      const result = await modelRuntime.completeSimple(
         background ? pool.backgroundModel : target.model, {
           messages: [{ role: 'user', content, timestamp: Date.now() }],
-        }, { reasoning: 'low', signal: AbortSignal.timeout(60_000) }));
+        }, { reasoning: 'low', signal: AbortSignal.timeout(60_000) });
       return result.model === target.modelId && result.stopReason === 'stop' && result.content.some(item => item.type === 'text' && item.text.trim() === 'OK');
     },
   };
@@ -1485,12 +1475,19 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     if (session?.sessionId === id) return session.sessionManager.getBranch();
   }, sessionDirectory, defaultPrincipal);
   run.hasModelAlias = alias => pool.hasAlias(alias);
-  run.validateTurn = turn => { pool.routeForTurn(turn); };
+  run.validateTurn = async turn => {
+    // A physical ID can be requested before the first Console bootstrap.
+    if (chatgpt && turn.model?.startsWith('chatgpt/')) await pool.discoverCatalog().catch(() => { throw planError(); });
+    const target = pool.routeForTurn(turn);
+    if (target.provider === 'chatgpt') {
+      const models = await chatgpt?.models().catch(() => { throw planError(); });
+      if (!models?.some(item => item.slug === target.modelId)) throw new ModelSelectionError('Unknown model');
+    }
+  };
   run.compact = (request: CompactRequest, signal: AbortSignal) => {
     if (shutdown.signal.aborted) return Promise.reject(new AgentTurnError('aborted'));
     if (signal.aborted) return Promise.reject(abortError(signal));
     const principal = request.principalId;
-    if (pool.restrictedId(request.model)) throw new ModelSelectionError('Unknown model');
     const selected = request.model ? pool.select(request.model, request.thinkingLevel) : undefined;
     if (running.has(principal)) return Promise.reject(new AgentTurnError('capacity'));
     const pending = (async () => {
@@ -1569,8 +1566,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     const principal = principalFor(turn);
     const entry = sessions.get(principal);
     const active = entry?.active;
-    if (turn.modelOwner || active?.first.turn.modelOwner || turn.runtimeOwner || active?.first.turn.runtimeOwner) return;
-    if (turn.subscriptionApproved || active?.first.turn.subscriptionApproved) return;
+    if (turn.runtimeOwner || active?.first.turn.runtimeOwner) return;
     if (!entry?.session.isStreaming || !active?.canSteer || active.first.turn.trigger
       || active.steer || active.first.signal.aborted || signal.aborted) return;
     let next: Delivery;

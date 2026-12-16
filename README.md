@@ -144,25 +144,25 @@ one owner and one bound browser. Keep using the existing Codex login separately.
   mapping remain for reauthorization. Never paste the callback URL or tokens.
 
 To add Astra to the existing `models` map, use the following entry alongside
-a public default such as `text`. Leave endpoint, token and model limits to
+the existing default such as `text`. Leave endpoint, token and model limits to
 the provider. The global context cap applies.
 
 ```json
 { "heavy": { "provider": "chatgpt", "model": "gpt-6.3-astra", "thinkingLevel": "high" } }
 ```
 
-The paired owner can select the model or its alias, dispatch a subagent with
-that alias (including a published role), or save it on a schedule or trigger
-rule. A saved choice allows that job to run while the browser is closed.
+Authenticated clients share the same model catalog. Console sessions and
+Bearer clients can select subscription models by alias or physical ID.
+Subagents, roles, schedules, trigger rules and extension escalations can use
+the same configured aliases. A schedule can renew its choice while the browser
+is closed. Browser pairing still identifies the owner for runtime resources.
+
 These calls spend plan allowance and send task context and tool results
 to OpenAI. Foreground selections may include shared timeline and memory.
-Review the scope of event data before opting in. Choose a public alias to
-stop a job using the plan. Ordinary LAN and API bearer sessions cannot
-select a subscription or schedule it. Extension overrides cannot grant it.
-
-Automatic routes and fallback chains exclude subscription models. An
-unavailable subscription fails the selected call. DeepSeek can still start
-and serve other requests during logout or catalog outages. Compaction after
+Review the data shared by each channel. In the Debian configuration, choose
+`text` to return a job to DeepSeek. The default routes remain on DeepSeek.
+Astra has no configured fallback. DeepSeek can still start and serve other
+requests during logout or catalog outages. Automatic compaction after
 subscription turns uses the existing text preset.
 
 The model picker refreshes its five-minute cache from the account-specific

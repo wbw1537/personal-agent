@@ -97,8 +97,6 @@ export type ProactiveEvent = {
 
 export type Turn = z.infer<typeof turnInput> & {
   // Internal-only metadata. The strict HTTP turn schema never accepts this field.
-  modelOwner?: boolean;
-  subscriptionApproved?: boolean;
   runtimeOwner?: boolean;
   trigger?: {
     source: TriggerSource; kind: string; ruleId?: string; quietHours: boolean;
@@ -115,8 +113,6 @@ export type SubagentRequest = {
   model?: string;
   timezone?: string;
   isTrigger?: boolean;
-  /** Set by owner dispatch or a matching saved automation, never by an event payload. */
-  modelApproved?: boolean;
   notifyOnComplete?: boolean;
   inboxPolicy?: InboxPolicy;
   allowedTools?: readonly string[];
@@ -241,12 +237,11 @@ export type Runner = ((turn: Turn, signal: AbortSignal, onEvent?: TurnEventListe
   resources?: import('./runtime.js').Resources;
   subscription?: {
     probe(background?: boolean): Promise<boolean>;
-    restrictedId: ModelPool['restrictedId'];
     catalog(force?: boolean): Promise<Pick<ConsoleBootstrap, 'models' | 'presets'>>;
     account: import('./chatgpt.js').ChatGPT;
   };
   principalId?: (turn: Turn) => string;
-  validateTurn?: (turn: Turn) => void;
+  validateTurn?: (turn: Turn) => void | Promise<void>;
   bindMailbox?: (mailbox: import('./mailbox.js').PrincipalMailbox) => void;
   steer?: (turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output> | undefined;
   compact?: (request: CompactRequest, signal: AbortSignal) => Promise<CompactResult>;

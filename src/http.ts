@@ -108,7 +108,7 @@ async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: 
     const status = category === 'capacity' ? 429 : category === 'timeout' ? 504 : category === 'aborted' ? 499 : 502;
     console.error(JSON.stringify({ event: 'turn_error', category, status, durationMs: Math.round(performance.now() - started),
       principalId: mailbox.principalId(turn), stream: true }));
-    const limited = turn.subscriptionApproved && error instanceof AgentTurnError && error.detail === 'chatgpt_limit';
+    const limited = error instanceof AgentTurnError && error.detail === 'chatgpt_limit';
     send('error', { category, message: limited ? 'chatgpt_limit' : category === 'capacity' ? 'Agent busy' : 'Agent model unavailable' });
   } finally {
     clearInterval(keepalive);
@@ -341,7 +341,6 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       return json(res, 401, { error: 'Unauthorized' });
     }
     if (browserAuth && cookieForbidden) return json(res, 403, { error: 'Forbidden' });
-    // The general API bearer and trusted LAN mode do not grant plan access.
     const plan = run.subscription;
     const secureBrowser = browserAuth && !crossSite && req.headers['x-forwarded-proto'] === 'https'
       && (origin === undefined || origin.startsWith('https://'));
@@ -370,7 +369,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       const { timezone, lifecycle, models, presets, routes, a2ui } = run.console.bootstrap;
       const bootstrap: ConsoleBootstrap = { ...(runtimeOwner && {runtimeOwner:true}), principalId: defaultPrincipal, timezone, lifecycle,
         audioEnabled: Boolean(audio), models, presets, routes, a2ui };
-      if (owner && plan) {
+      if (plan) {
         try {
           const catalog = await plan.catalog(new URLSearchParams(query).get('refresh') === '1');
           return json(res, 200, { ...bootstrap, ...catalog, chatgpt: 'connected' });
@@ -459,18 +458,10 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       turn.principalId = defaultPrincipal;
     }
     if (runtimeOwner && origin) (turn as Turn).runtimeOwner = true;
-    if (owner && origin && cookieSession) (turn as Turn).modelOwner = true;
-    const restricted = plan?.restrictedId(turn.model);
-    if (plan && restricted) {
-      if (!owner || !origin || !cookieSession) return json(res, 403, { error: 'Forbidden' });
-      try {
-        if (!(await plan.catalog()).models.some(item => item.id === restricted)) return json(res, 400, { error: 'Unknown model' });
-      } catch { return json(res, 503, { error: 'ChatGPT unavailable' }); }
-      (turn as Turn).subscriptionApproved = true;
-    }
-    try { run.validateTurn?.(turn); }
+    try { await run.validateTurn?.(turn); }
     catch (error) {
       if (error instanceof ModelSelectionError) return json(res, 400, { error: error.message });
+      if (error instanceof AgentTurnError && error.detail === 'chatgpt_unavailable') return json(res, 503, { error: 'ChatGPT unavailable' });
       return json(res, 500, { error: 'Agent model unavailable' });
     }
     if (req.headers.accept?.split(',').some(value => value.split(';', 1)[0]?.trim().toLowerCase() === 'text/event-stream')) {

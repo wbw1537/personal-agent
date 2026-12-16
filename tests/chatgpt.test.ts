@@ -79,13 +79,16 @@ test('OAuth state, identity and scope checks, single-use pairing, registration r
   assert.equal(restored.connected, false);
 });
 
-test('owner-only discovery, real Pi Responses stream, optional Astra and unchanged default', async t => {
+test('shared model discovery, owner-only resources, Pi Responses stream and heavy schedule renewal', async t => {
   const root = await temporary(t);
   const dir = join(root, 'chatgpt');
   const seed = await ChatGPT.open(dir, async () => Response.json(sample), identity);
   await seed.finish(callback(seed));
   let requests = 0;
   let visible = true;
+  let renew = false;
+  const schedule = { id: 'renew', name: 'renew', kind: 'once' as const, model: 'heavy', prompt: 'test' };
+  const runAt = new Date(Date.now() + 3_600_000).toISOString();
   const local = globalThis.fetch;
   t.after(() => { globalThis.fetch = local; });
   globalThis.fetch = async (url, init) => {
@@ -96,7 +99,7 @@ test('owner-only discovery, real Pi Responses stream, optional Astra and unchang
         ? [listed, { ...listed, slug: 'ignored', visibility: 'hidden' }, listed, { ...listed, slug: 'future-model' }] : [] });
     }
     assert.equal(String(url), 'https://api.openai.com/v1/responses');
-    if (requests === 2 || requests === 7) {
+    if (requests === 2 || requests === 8) {
       requests++;
       const error = { code: 'subscription_sharing_usage_limit_exceeded', message: 'quota exceeded' };
       const event = { type: 'response.failed', response: { status: 'failed', error } };
@@ -110,6 +113,19 @@ test('owner-only discovery, real Pi Responses stream, optional Astra and unchang
     assert.ok(!('max_output_tokens' in payload || 'temperature' in payload || 'previous_response_id' in payload));
     if (requests > 0 && requests < 6) assert.ok(payload.input.some((i: any) => i.type === 'additional_tools'));
     requests++;
+    if (renew) {
+      renew = false;
+      const item = { id: 'fc_1', call_id: 'call_1', type: 'function_call', name: 'schedule_upsert',
+        arguments: JSON.stringify({ ...schedule, runAt, enabled: true }) };
+      const events = [
+        { type: 'response.output_item.added', output_index: 0, item: { ...item, arguments: '' } },
+        { type: 'response.function_call_arguments.delta', output_index: 0, delta: item.arguments },
+        { type: 'response.output_item.done', output_index: 0, item },
+        { type: 'response.completed', response: { id: 'resp_tool', output: [item], status: 'completed' } },
+      ];
+      return new Response(events.map(e => 'data: ' + JSON.stringify(e) + '\n\n').join(''),
+        { headers: { 'Content-Type': 'text/event-stream' } });
+    }
     const item = { id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] };
     const events = [
       { type: 'response.output_item.added', output_index: 0, item: { ...item, content: [] } },
@@ -151,7 +167,7 @@ test('owner-only discovery, real Pi Responses stream, optional Astra and unchang
   const bootstrap = async (headers: HeadersInit) =>
     (await local(base + '/v1/console/bootstrap?refresh=1', { headers })).json();
   const plain = await bootstrap(ordinary);
-  assert.equal(plain.chatgpt, undefined);
+  assert.equal(plain.chatgpt, 'connected');
   const config = await bootstrap(owner);
   assert.equal(config.runtimeOwner,true);
   assert.equal(plain.runtimeOwner,undefined);
@@ -166,49 +182,52 @@ test('owner-only discovery, real Pi Responses stream, optional Astra and unchang
   assert.equal((await local(endpoint,{method:'POST',body,headers:owner})).status,200);
   assert.equal((await local(endpoint,{method:'POST',body,headers:owner})).status,409);
   assert.deepEqual(config.routes, plain.routes);
-  assert.deepEqual(plain.presets.map((p: any) => p.alias), ['text']);
+  assert.deepEqual(plain.presets, config.presets);
+  assert.deepEqual(plain.models, config.models);
   assert.deepEqual(config.presets.map((p: any) => p.alias), ['text', 'heavy']);
   assert.deepEqual(config.models.map((m: any) => m.id), ['deepseek/deepseek-flash', 'chatgpt/' + astra, 'chatgpt/future-model']);
   assert.deepEqual(config.models[1].thinkingLevels, ['low', 'medium', 'high', 'xhigh', 'max']);
   const send = (headers: HeadersInit, model = 'chatgpt/' + astra) => local(base + '/v1/turn', { method: 'POST', headers,
     body: JSON.stringify({ version: 1, sessionId: 'web-console', request: 'chat', text: 'hello', replyModes: ['text'],
       model, thinkingLevel: 'high' }) });
-  assert.equal((await send(ordinary)).status, 403);
-  assert.equal((await send({ ...common, Authorization: 'Bearer ' + bearer })).status, 403);
-  assert.equal((await send(ordinary, 'heavy')).status, 403);
-  assert.equal((await send({ ...common, Authorization: 'Bearer ' + bearer }, 'heavy')).status, 403);
   const request = { principalId: 'owner', source: 'subagent:test', task: 'test', model: 'heavy' };
   const signal = AbortSignal.timeout(20_000);
-  await assert.rejects(run.runSubagent!(request, signal), /Unknown model/);
-  await assert.rejects(run.runSubagent!({ ...request, principalId: 'other', modelApproved: true }, signal), /Unknown model/);
   assert.equal(requests, 0);
   assert.equal(await run.subscription!.probe(), true);
-  const answer = await send(owner);
+  const answer = await send(ordinary);
   assert.equal(answer.status, 200);
   assert.equal((await answer.json()).text, 'OK');
   assert.equal(requests, 2);
-  const limited = await send({ ...owner, Accept: 'text/event-stream' });
+  const limited = await send({ ...ordinary, Accept: 'text/event-stream' });
   assert.match(await limited.text(), /chatgpt_limit/);
   assert.equal(requests, 3);
-  assert.equal((await send(owner, 'heavy')).status, 200);
+  assert.equal((await send({ ...common, Authorization: 'Bearer ' + bearer }, 'heavy')).status, 200);
+  run.automation!.upsertSchedule('other', { ...schedule, delaySeconds: 120, enabled: false });
+  renew = true;
   for (const isTrigger of [true, false]) {
-    const result = await run.runSubagent!({ ...request, modelApproved: true, isTrigger }, signal);
+    const result = await run.runSubagent!({ ...request, principalId: 'other', isTrigger,
+      ...(isTrigger && { trigger: { source: 'schedule', kind: 'schedule.fired', quietHours: false },
+        allowedTools: ['schedule_upsert'] }) }, signal);
     assert.equal(result.modelAlias, 'heavy');
     assert.equal(result.physicalModel, astra);
     assert.equal(result.summary, 'OK');
   }
+  const [updated] = run.automation!.listSchedules('other');
+  assert.equal(updated?.model, 'heavy');
+  assert.equal(updated?.nextRunAt, runAt);
+  assert.ok(run.automation!.deleteSchedule('other', schedule.id).deleted);
   assert.equal(await run.subscription!.probe(true), true);
-  await assert.rejects(run.runSubagent!({ ...request, modelApproved: true }, signal), { detail: 'chatgpt_limit' });
+  await assert.rejects(run.runSubagent!(request, signal), { detail: 'chatgpt_limit' });
   visible = false;
-  assert.deepEqual((await bootstrap(owner)).models, plain.models);
+  assert.deepEqual((await bootstrap(ordinary)).models.map((m: any) => m.id), ['deepseek/deepseek-flash']);
   assert.equal((await send(owner)).status, 400);
   assert.equal((await send(owner, 'heavy')).status, 400);
-  assert.deepEqual((await bootstrap(owner)).presets, plain.presets);
-  await assert.rejects(run.runSubagent!({ ...request, modelApproved: true }, signal), { detail: 'chatgpt_unavailable' });
-  assert.equal(requests, 8);
+  assert.deepEqual((await bootstrap(owner)).presets.map((p: any) => p.alias), ['text']);
+  await assert.rejects(run.runSubagent!(request, signal), { detail: 'chatgpt_unavailable' });
+  assert.equal(requests, 9);
 });
 
-test('API-key OpenAI and OAuth can share a slug on cold start without crossing auth or fallback', async t => {
+test('API-key OpenAI and OAuth can share a slug on cold start with separate credentials', async t => {
   const account = await ChatGPT.open(await temporary(t), async () => { throw Error('unexpected discovery'); }, identity);
   const runtime = await ModelRuntime.create({
     credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false,
@@ -223,26 +242,21 @@ test('API-key OpenAI and OAuth can share a slug on cold start without crossing a
   assert.equal(pool.select('openai/' + astra).provider, 'openai');
   assert.equal(pool.routeForSubagent({}).alias, 'text');
   assert.equal(pool.routeForSubagent({ model: 'heavy', isTrigger: true }).model.provider, 'chatgpt');
-  assert.equal(pool.restrictedId('heavy'), 'chatgpt/' + astra);
-  assert.equal(pool.restrictedId('openai/' + astra), undefined);
   assert.equal(pool.resolveAlias('heavy').apiKey, '');
-  assert.throws(() => pool.runSelected('heavy', false, () => true), /Unknown model/);
-  await assert.rejects(pool.ownerCatalog(), /Reconnect/);
+  await assert.rejects(pool.discoverCatalog(), /Reconnect/);
   await assert.rejects(load({ heavy: { ...heavy, apiKeyEnv: 'K' } }), /manages its own/);
-  await assert.rejects(load({ text: { ...text, fallback: 'heavy' } }), /fallback/);
-  await assert.rejects(load({ review: heavy }, { subagent: 'review' }), /automatic routes/);
+  const configured = await load({ review: heavy }, { subagent: 'review' });
+  assert.equal(configured.routeForSubagent({}).alias, 'review');
 });
 
-test('automation edits validate the effective model even if the caller omits an existing alias', t => {
+test('automation edits retain saved models when the caller only changes timing', t => {
   const store = new AutomationStore();
   t.after(() => store.close());
   const schedule = { id: 'check', name: 'check', kind: 'interval' as const, intervalSeconds: 120, prompt: 'test' };
   const rule = { id: 'check', source: 'test', eventMatch: 'test', mode: 'auto' as const, instruction: 'test' };
-  const allow = (alias: string) => alias === 'text';
-  assert.throws(() => store.upsertSchedule('owner', { ...schedule, model: 'heavy' }, allow), /Model unavailable/);
-  assert.throws(() => store.upsertRule('owner', { ...rule, model: 'heavy' }, allow), /Model unavailable/);
-  store.upsertSchedule('owner', { ...schedule, model: 'heavy' }, () => true);
-  store.upsertRule('owner', { ...rule, model: 'heavy' }, () => true);
-  assert.throws(() => store.upsertSchedule('owner', schedule, allow), /Model unavailable/);
-  assert.throws(() => store.upsertRule('owner', rule, allow), /Model unavailable/);
+  store.upsertSchedule('owner', { ...schedule, model: 'heavy' });
+  store.upsertRule('owner', { ...rule, model: 'heavy' });
+  assert.equal(store.upsertSchedule('owner', { ...schedule, intervalSeconds: 300 }).model, 'heavy');
+  assert.equal(store.upsertRule('owner', { ...rule, cooldownSeconds: 60 }).model, 'heavy');
+  assert.throws(() => store.upsertSchedule('owner', { ...schedule, model: 'bad alias' }), /Invalid model alias/);
 });

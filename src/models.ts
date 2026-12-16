@@ -68,18 +68,15 @@ export type ResolvedModel = {
 export type RouterState = { alias: string; thinkingLevel?: ModelThinkingLevel; tried?: string[] };
 
 // A managed provider owns its catalog and credentials. The pool owns alias
-// resolution, which principals may select a model, and automatic routing.
+// resolution and automatic routing.
 export interface ManagedProvider {
   id: string;
   configure(slugs: string[], contextWindow?: number): Promise<void>;
   discover(force?: boolean): Promise<PhysicalModel[]>;
-  run<T>(id: string, task: () => T): T;
 }
 
 export interface ModelPool {
-  restrictedId(selection?: string): string | undefined;
-  runSelected<T>(selection: string, authorized: boolean, task: () => T): T;
-  ownerCatalog(force?: boolean): Promise<{ models: CatalogModel[]; presets: ModelPreset[] }>;
+  discoverCatalog(force?: boolean): Promise<{ models: CatalogModel[]; presets: ModelPreset[] }>;
   readonly virtualModel: Model<Api>;
   readonly backgroundModel: Model<Api>;
   readonly aliases: readonly string[];
@@ -348,19 +345,6 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     });
   }
 
-  // Resolve policy on the physical identity, including aliases and role defaults.
-  const restrictedId = (selection?: string) => {
-    if (!selection) return;
-    const target = entries.get(selection);
-    const id = target ? target.provider + '/' + target.modelId : selection;
-    const slash = id.indexOf('/');
-    return slash > 0 && managedProviders.has(id.slice(0, slash)) ? id : undefined;
-  };
-  for (const entry of entries.values()) {
-    if (entry.fallback && (restrictedId(entry.alias) || restrictedId(entry.fallback))) {
-      throw Error('Subscription models require explicit selection and cannot use fallback');
-    }
-  }
   const aliases = [...entries.keys()];
   const defaultAlias = entries.has('default') ? 'default' : aliases[0]!;
   const pickRoute = (configured: string | undefined, preferred: string, fallback: string) => {
@@ -379,9 +363,6 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     if (routes[name] === 'heavy') throw new Error(`The heavy model cannot be the default ${name} route`);
   }
 
-  if (Object.values(routes).some(route => restrictedId(route))) {
-    throw Error('Subscription models cannot be automatic routes');
-  }
   const resolveAlias = (alias: string) => {
     const resolved = entries.get(alias);
     if (!resolved) throw new ModelSelectionError('Unknown model');
@@ -414,7 +395,7 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     const defaults = meta.kind === 'trigger' ? routes.trigger : meta.kind === 'subagent' ? routes.subagent
       : meta.input_mode === 'speech' || meta.reply_modes?.split(',').includes('speech') ? routes.voice : routes.text;
     const selection = meta.model_id ?? meta.model_alias;
-    const target = restrictedId(selection) ? select(selection!) : lookup(selection) ?? resolveAlias(defaults);
+    const target = lookup(selection) ?? resolveAlias(defaults);
     const level = thinkingLevelInput.safeParse(meta.thinking_level);
     if (level.success && physical.get(`${target.provider}/${target.modelId}`)!.catalog.thinkingLevels.includes(level.data)) {
       return withThinkingLevel(target, level.data);
@@ -440,7 +421,7 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
 
   const autoAliases = new Set([routes.text, routes.voice, routes.trigger]);
   const autoModels = [...entries.values()].filter(entry => autoAliases.has(entry.alias)
-    || !restrictedId(entry.alias) && entry.alias !== 'heavy' && entry.provider === textModel.provider);
+    || entry.alias !== 'heavy' && entry.provider === textModel.provider);
   const allModels = [...physical.values()].map(fromPhysical);
   const contextWindow = (models: readonly ResolvedModel[]) => Math.min(...models.map(entry => entry.model.contextWindow));
   const minContextWindow = contextWindow(autoModels);
@@ -484,20 +465,13 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     return model;
   }
 
-  const catalog = [...physical.values()].map(target => target.catalog).filter(item => !restrictedId(item.id));
+  const catalog = [...physical.values()].map(target => target.catalog).filter(item => !managed(item));
   const visiblePresets = (models: CatalogModel[]) => {
     const visible = new Set(models.map(item => item.id));
     return presets.filter(preset => visible.has(preset.modelId));
   };
   return {
-    restrictedId,
-    runSelected(selection, authorized, task) {
-      const id = restrictedId(selection);
-      if (!id) return task();
-      if (!authorized) throw new ModelSelectionError('Unknown model');
-      return managedProviders.get(id.split('/')[0]!)!.run(id, task);
-    },
-    async ownerCatalog(force) {
+    async discoverCatalog(force) {
       const models = [...catalog];
       for (const provider of providers) {
         const discovered = await provider.discover(force);

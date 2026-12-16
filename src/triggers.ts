@@ -106,8 +106,6 @@ export function startTriggers(
         source: `trigger:${event.source}:${event.kind}`,
         inheritContext: false,
         model: effectiveModel,
-        // An extension may narrow execution, but cannot grant itself a subscription.
-        modelApproved: Boolean(model && effectiveModel === model),
         timezone: job.timezone ?? policyTimezone,
         isTrigger: true,
         notifyOnComplete: true,
