@@ -292,8 +292,10 @@ open.
 QQ private delivery uses SSE internally with complete `commentary` events
 carrying `{ "text": "…" }` and one final `done.text`. The Pi runner suppresses
 QQ token deltas and fixed tool descriptions. The bridge sends progress as
-ordinary QQ messages and waits for the final result even if a progress send
-fails. Upgrade the Agent and ingress before the bridge. See the
+up to two ordinary QQ messages, reserving one reply for typing and one for
+the final. A text follow-up in the same private chat can steer once during
+execution. The bridge suppresses the old stream's `superseded` result.
+Upgrade the Agent and ingress before the bridge. See the
 [QQ regression cases](docs/agent-design.md#qq-progress-and-pictures).
 
 The console discovers A2UI v1.0 and its basic catalog ID from

@@ -1662,6 +1662,10 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     if (entry?.resourceRevision !== resourceRevision(principal, turn)) return;
     if (!entry?.session.isStreaming || !active?.canSteer || active.first.turn.trigger
       || active.steer || active.first.signal.aborted || signal.aborted) return;
+    // A QQ follow-up is automatic. The original run may have finished while
+    // the bridge was sending progress, leaving another client on this principal.
+    if (resolveOutput(turn).channel === 'qq' && (turn.inputMode === 'speech'
+      || active.first.presentation.channel !== 'qq' || active.first.turn.sessionId !== turn.sessionId)) return;
     let next: Delivery;
     try { next = delivery(turn, signal, principal, onEvent); }
     catch (error) { return Promise.reject(error); }

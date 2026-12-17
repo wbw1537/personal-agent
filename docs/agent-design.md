@@ -81,8 +81,20 @@ reached AstrBot's independent conversation. These are separate decisions.
   failure to the native LLM or silently submit only the caption.
 * For one sender, private chat and persona, collect text and pictures until
   one second of quiet or three seconds from the first event. Keep their
-  order and image numbers. A new burst queues behind a running turn.
-  Voice travels separately. This adds a short delay to ordinary QQ messages.
+  order and image numbers. Voice travels separately.
+* After the Agent reports thinking or tool activity, the next text-only
+  burst in that chat may steer once. Keep earlier media ahead of later
+  text. Keep the lane occupied until both streams finish. A queued status
+  alone cannot authorize steering. A late QQ interrupt must queue if a
+  different chat or Console has taken over the principal.
+* Pi applies steering at a model boundary. Suppress a superseded delivery
+  even when its stream has accumulated text. If Pi queues the follow-up
+  instead, deliver each answer to its own caller.
+* [QQ C2C replies](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)
+  have a four-reply budget per inbound message for 60 minutes. Reserve
+  one for the final and count a single typing notification conservatively.
+  Attempt at most two distinct progress messages even on timeouts, since
+  QQ may already have accepted the send.
 * The Agent sends pictures as Pi image blocks in the same user turn. Model
   selection stays with ModelPool. Require image capability for retries too.
   The turn header carries a count so a decode failure stops before inference.
@@ -102,7 +114,8 @@ tests. Send text, an image, then a follow-up in the burst window. Confirm one
 turn, a complete progress message before the tool, a separate final answer,
 and preserved image and phase history on the next Console turn. A corrupt
 image must never reach the provider. A failed progress send must leave the
-final reply deliverable.
+final reply deliverable. Exercise a long stream with repeated updates, a
+text correction during a tool call, and a late interrupt after a chat switch.
 
 ## Publish directly and enforce limits where actions run
 

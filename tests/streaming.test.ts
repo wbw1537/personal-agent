@@ -477,6 +477,58 @@ function modelDone(res: ServerResponse, finishReason = 'stop') {
   res.end('data: [DONE]\n\n');
 }
 
+test('QQ text steering moves the final to the follow-up stream in the same chat', { timeout: 12_000 }, async t => {
+  const started = gate();
+  const release = gate();
+  const accepted = gate();
+  t.after(() => release.resolve());
+  const users: string[][] = [];
+  const model = await listen(t, createServer(async (req, res) => {
+    const { messages } = await readJson(req);
+    users.push(messages.filter((m: { role: string }) => m.role === 'user')
+      .map((m: { content: unknown }) => JSON.stringify(m.content)));
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    if (users.length === 1) {
+      started.resolve();
+      await release.promise;
+      modelChunk(res, { role: 'assistant', content: 'Starting work.', tool_calls: [
+        { index: 0, id: 'clock', type: 'function', function: { name: 'get_surface_state', arguments: '{}' } },
+      ] });
+      return modelDone(res, 'tool_calls');
+    }
+    modelChunk(res, { role: 'assistant', content: 'Updated answer.' });
+    modelDone(res);
+  }));
+  const run = await piRunner({
+    HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'fixture',
+    HOMEVIEW_PI_API_KEY: 'streaming-fixture-model-key', HOMEVIEW_PI_BASE_URL: model + '/v1',
+  });
+  t.after(() => run.close?.());
+  const steer = run.steer!;
+  run.steer = (...args) => {
+    const result = steer(...args);
+    if (result) accepted.resolve();
+    return result;
+  };
+  const origin = await listen(t, agentServer(run, token));
+  const qq = { request: 'chat', principalId: 'test-qq', originSurfaceId: 'astrbot-qq-official', replyModes: ['text'] };
+  const first = collect(await postTurn(origin, { ...qq, text: 'original task' }));
+  await started.promise;
+  const follow = { ...qq, interrupt: true, text: 'amend task' };
+  const other = frames(await postTurn(origin, { ...follow, sessionId: 'test-other-chat', text: 'separate chat' }));
+  assert.deepEqual((await other.next()).value, { name: 'status', data: { phase: 'queued' } });
+  const next = collect(await postTurn(origin, follow));
+  await accepted.promise;
+  release.resolve();
+  const [oldFrames, newFrames] = await Promise.all([first, next]);
+  assert.equal(oldFrames.at(-1)?.data.superseded, true);
+  assert.equal(newFrames.at(-1)?.data.text, 'Updated answer.');
+  assert.equal(newFrames.at(-1)?.data.superseded, undefined);
+  assert.match(users[1]!.at(-2)!, /original task/);
+  assert.match(users[1]!.at(-1)!, /amend task/);
+  for await (const frame of other) if (frame.name === 'done') assert.equal(frame.data.superseded, undefined);
+});
+
 test('Pi steer cancels old speech on acceptance, then switches stream events at delivery', { timeout: 12_000 }, async t => {
   const oldSpeechStarted = gate();
   const oldSpeechAborted = gate();
@@ -527,6 +579,9 @@ test('Pi steer cancels old speech on acceptance, then switches stream events at 
 
   const old = collect(await postTurn(origin, { request: 'chat', text: 'initial' }, undefined, AbortSignal.timeout(10_000)));
   await oldSpeechStarted.promise;
+  // Even an identical session ID cannot make a non-QQ run eligible for automatic QQ steering.
+  assert.equal(run.steer!({ ...turn, version: 1, request: 'chat', state: {}, interrupt: true,
+    originSurfaceId: 'astrbot-qq-official' }, AbortSignal.timeout(1000)), undefined);
   const next = collect(await postTurn(origin, { text: 'interrupt', interrupt: true, originSurfaceId: 'desk-main',
     replyModes: ['text', 'speech'] }, undefined, AbortSignal.timeout(10_000)));
   await oldSpeechAborted.promise;
