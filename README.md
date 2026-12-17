@@ -51,6 +51,14 @@ npm --prefix web test
 npm run build:web
 ```
 
+Keep install scripts enabled in both projects. A2UI 0.18.0 still uses the
+Zod 3 schema API. Both lockfiles select Zod 4.6.7 and
+[the install step](scripts/prepare-a2ui.mjs) routes A2UI through `zod/v3`.
+That compatibility build lacks the early collection limits from
+[GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5).
+The step backports the limit checks and tests both module formats. Review
+the pins and remove the overrides and patch when A2UI supports Zod 4 natively.
+
 The Console build writes `dist/web`. Set
 `HOMEVIEW_ALLOWED_ORIGINS=http://127.0.0.1:4180` for local same-origin Console
 requests. The default `token` mode uses the service token for ordinary

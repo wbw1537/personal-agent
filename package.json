@@ -13,10 +13,11 @@
     "check": "tsc --noEmit",
     "check:web": "npm --prefix web run check",
     "test": "tsx --test tests/*.test.ts",
-    "build:fixture": "node scripts/build-fixture.mjs"
+    "build:fixture": "node scripts/build-fixture.mjs",
+    "postinstall": "node scripts/prepare-a2ui.mjs"
   },
   "dependencies": {
-    "@a2ui/web_core": "0.17.0",
+    "@a2ui/web_core": "0.18.0",
     "@earendil-works/pi-ai": "1.10.0",
     "@earendil-works/pi-codemode": "1.10.0",
     "@earendil-works/pi-coding-agent": "1.10.0",
@@ -33,5 +34,10 @@
     "esbuild": "0.27.7",
     "tsx": "4.22.4",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "@a2ui/web_core": {
+      "zod": "$zod"
+    }
   }
 }

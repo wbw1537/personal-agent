@@ -1,6 +1,7 @@
 FROM node:22.23.5-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS base
 
 FROM base AS web-build
+COPY scripts/prepare-a2ui.mjs /app/scripts/
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
@@ -10,6 +11,7 @@ COPY packages/a2ui-kit /app/packages/a2ui-kit
 RUN npm run build
 
 FROM base AS build
+COPY scripts/prepare-a2ui.mjs /app/scripts/
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci

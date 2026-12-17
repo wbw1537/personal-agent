@@ -1,5 +1,7 @@
 *
 !Dockerfile
+!scripts/
+!scripts/prepare-a2ui.mjs
 !package.json
 !package-lock.json
 !tsconfig.json
