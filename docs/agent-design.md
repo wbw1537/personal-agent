@@ -69,6 +69,41 @@ Keep Markdown as guidance so a request for source code can return literal
 syntax. Rendering new content such as diagrams requires an implemented
 renderer, tests and a capability entry before adding a Runtime option.
 
+## QQ progress and pictures
+
+A QQ stream once displayed only the first character of a pre-tool message
+while the Agent spent minutes using a browser. A follow-up screenshot then
+reached AstrBot's independent conversation. These are separate decisions.
+
+* The Bridge checks the sender and persona, then claims the private message
+  before loading media. Explicit quotes and forwards stay outside the
+  owner's history. Explain unsupported input in QQ. Never pass an attachment
+  failure to the native LLM or silently submit only the caption.
+* For one sender, private chat and persona, collect text and pictures until
+  one second of quiet or three seconds from the first event. Keep their
+  order and image numbers. A new burst queues behind a running turn.
+  Voice travels separately. This adds a short delay to ordinary QQ messages.
+* The Agent sends pictures as Pi image blocks in the same user turn. Model
+  selection stays with ModelPool. Require image capability for retries too.
+  The turn header carries a count so a decode failure stops before inference.
+* Preserve Pi's [Responses phase](https://developers.openai.com/api/docs/guides/reasoning)
+  signatures in history. A completed commentary block can precede a tool or
+  share one response with a final answer. Deliver it at text completion.
+  For providers without phases, use the completed text accompanying a tool
+  call as progress. Never forward thinking blocks, raw arguments or partial
+  tokens. Only the final answer belongs in QQ's completed output.
+* The model summarizes the result in that final answer. Keep the original
+  private transcript available for follow-up questions and ordinary context
+  compaction. The Bridge owns QQ delivery and duplicate suppression.
+
+Verify with [the provider fixture](../tests/chatgpt.test.ts), the
+[turn contract cases](../tests/output-formats.test.ts) and the Bridge
+tests. Send text, an image, then a follow-up in the burst window. Confirm one
+turn, a complete progress message before the tool, a separate final answer,
+and preserved image and phase history on the next Console turn. A corrupt
+image must never reach the provider. A failed progress send must leave the
+final reply deliverable.
+
 ## Publish directly and enforce limits where actions run
 
 The former approval queue intercepted publication of profiles, skills, MCP

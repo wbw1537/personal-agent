@@ -289,3 +289,83 @@ test('automation edits retain saved models when the caller only changes timing',
   assert.equal(store.upsertRule('owner', { ...rule, model: null }).model, undefined);
   assert.throws(() => store.upsertSchedule('owner', { ...schedule, model: 'bad alias' }), /Invalid model selection/);
 });
+
+test('QQ picture, commentary and final answer survive tool continuation and Console follow-up', async t => {
+  const root = await temporary(t);
+  const dir = join(root, 'chatgpt');
+  const seed = await ChatGPT.open(dir, async () => Response.json(sample), identity);
+  await seed.finish(callback(seed));
+  const local = globalThis.fetch;
+  const requests: any[] = [];
+  t.after(() => { globalThis.fetch = local; });
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/models')) return Response.json({ models: [listed] });
+    assert.equal(String(url), 'https://api.openai.com/v1/responses');
+    requests.push(JSON.parse(String(init?.body)));
+    const text = (id: string, phase: string, value: string) => ({
+      id, type: 'message', role: 'assistant', phase, content: [{ type: 'output_text', text: value }],
+    });
+    const output = requests.length === 1 ? [
+      text('msg_first', 'commentary', '能，我先查一下。'),
+      { id: 'fc_test', call_id: 'call_test', type: 'function_call', name: 'schedule_list', arguments: '{}' },
+    ] : requests.length === 2 ? [
+      text('msg_second', 'commentary', '已经查到了。'),
+      text('msg_final', 'final_answer', '完整结果'),
+    ] : [text('msg_next', 'final_answer', '继续')];
+    const events: any[] = [];
+    for (const [output_index, item] of output.entries()) {
+      events.push({ type: 'response.output_item.added', output_index, item: { ...item, content: [], arguments: '' } });
+      if ('content' in item) {
+        for (const delta of item.content[0]!.text) events.push({ type: 'response.output_text.delta', output_index, delta });
+      }
+      events.push({ type: 'response.output_item.done', output_index, item });
+    }
+    events.push({ type: 'response.completed', response: { id: 'resp_test', output, status: 'completed' } });
+    return new Response(events.map(e => 'data: ' + JSON.stringify(e) + '\n\n').join(''),
+      { headers: { 'Content-Type': 'text/event-stream' } });
+  };
+  const run = await piRunner({ HOMEVIEW_PI_MODELS: JSON.stringify({ models: {
+    text: { provider: 'deepseek', model: 'deepseek-v4-pro' },
+    heavy: { provider: 'chatgpt', model: astra, thinkingLevel: 'high' },
+  }, routes: { text: 'heavy' } }), HOMEVIEW_PI_API_KEY: 'fixture-key', HOMEVIEW_CHATGPT_DIR: dir,
+    HOMEVIEW_PI_SESSION_DIR: join(root, 'sessions'), HOMEVIEW_MEMORY_DIR: join(root, 'memory'),
+    HOMEVIEW_DEFAULT_PRINCIPAL: 'owner' });
+  const bearer = 'synthetic-test-agent-token';
+  const server = agentServer(run, bearer);
+  t.after(async () => { server.close(); await run.close?.(); });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const post = (body: object) => local('http://127.0.0.1:' + address.port + '/v1/turn', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + bearer,
+      Accept: 'text/event-stream' }, body: JSON.stringify({ version: 1, sessionId: 'astrbot-qq',
+      request: 'chat', principalId: 'owner', replyModes: ['text'], ...body }),
+  });
+  const data = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAC0lEQVR4nGNgQAYAAA4AAamRc7EAAAAASUVORK5CYII=';
+  const images = [{ mimeType: 'image/png', data }];
+  const unsupported = await post({ images, model: 'text' });
+  assert.equal(unsupported.status, 400);
+  assert.match(await unsupported.text(), /does not support images/);
+  const response = await post({ images });
+  const sse = await response.text();
+  assert.equal(response.status, 200);
+  assert.deepEqual([...sse.matchAll(/event: commentary\ndata: (.+)/g)].map(m => JSON.parse(m[1]!).text),
+    ['能，我先查一下。', '已经查到了。'], sse);
+  assert.ok(sse.indexOf('event: commentary') < sse.indexOf('tool_start'));
+  assert.doesNotMatch(sse, /text_delta|tool_preamble|iVBOR/);
+  assert.equal(JSON.parse(sse.match(/event: done\ndata: (.+)/)![1]!).text, '完整结果');
+  assert.equal(requests.length, 2);
+  const follow = await post({ sessionId: 'web-console', text: '继续' });
+  assert.match(await follow.text(), /event: text_delta/);
+  assert.equal(requests.length, 3);
+  for (const request of requests) {
+    assert.equal(request.model, astra);
+    const user = request.input.find((item: any) => item.role === 'user' && JSON.stringify(item.content).includes('image_count: 1'));
+    assert.ok(user.content.some((part: any) => part.type === 'input_image' && part.image_url.startsWith('data:image/png;base64,')));
+  }
+  assert.deepEqual(requests[2].input.filter((i: any) => i.role === 'assistant').map((i: any) => i.phase),
+    ['commentary', 'commentary', 'final_answer']);
+  const invalid = await post({ text: 'caption', images: [{ mimeType: 'image/png', data: data.slice(0, 24) }] });
+  assert.match(await invalid.text(), /event: error/);
+  assert.equal(requests.length, 3, 'do not submit a caption when Pi dropped an undecodable image');
+});

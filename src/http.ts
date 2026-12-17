@@ -21,16 +21,16 @@ function json(res: ServerResponse, status: number, data: unknown) {
 }
 const mutatingMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const maxBodyBytes = 131_072;
-async function body(req: IncomingMessage, allowChunked = false) {
+async function body(req: IncomingMessage, allowChunked = false, limit = maxBodyBytes) {
   if (!allowChunked || req.headers['content-length'] !== undefined) {
     const length = Number(req.headers['content-length']);
-    if (!Number.isSafeInteger(length) || length <= 0 || length > maxBodyBytes) throw new Error('Invalid body size');
+    if (!Number.isSafeInteger(length) || length <= 0 || length > limit) throw new Error('Invalid body size');
   }
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of allowChunked ? req.iterator({ destroyOnReturn: false }) : req) {
     total += chunk.length;
-    if (total > maxBodyBytes) throw new Error('Invalid body size');
+    if (total > limit) throw new Error('Invalid body size');
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
@@ -447,7 +447,10 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     }
     if (req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'JSON required' });
     let turn: Turn;
-    try { turn = turnInput.parse(await body(req)); }
+    try {
+      turn = turnInput.parse(await body(req, false, 6 * 1024 * 1024));
+      if (!turn.images && Number(req.headers['content-length']) > maxBodyBytes) throw new Error('Invalid body size');
+    }
     catch { return json(res, 400, { error: 'Invalid turn' }); }
     if (defaultPrincipalAuth) {
       if (turn.principalId && turn.principalId !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });

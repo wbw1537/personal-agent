@@ -51,6 +51,9 @@ A2UI v1.0 is the Agent’s only dynamic UI protocol. The shared kit (`@homeview/
 provides transcript (`console` theme) and temporary overlay (`homeview` theme)
 rendering; both the Web Console and HomeView (`codex/homeview-p1`) consume it.
 HomeView continues to own local pinned scenes and state.
+For [QQ progress and pictures](docs/agent-design.md#qq-progress-and-pictures),
+the Bridge groups private messages and delivers completed updates. The Agent
+preserves Pi image blocks and distinguishes commentary from the final answer.
 Surface IDs identify delivery targets. Agent principals identify conversation
 and memory ownership.
 

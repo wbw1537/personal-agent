@@ -142,14 +142,22 @@ function parseOptionalInt(value: string | undefined, name: string, min: number, 
   return parsed;
 }
 
-function latestTurnMeta(messages: readonly ModelRouteRequest['messages'][number][]) {
+function latestTurnMeta(messages: readonly ModelRouteRequest['messages'][number][], verifyImages = false) {
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
     if (message?.role !== 'user') continue;
     const text = typeof message.content === 'string'
       ? message.content
       : message.content.flatMap(part => part.type === 'text' ? [part.text] : []).join('');
-    if (text.startsWith('<turn_meta>\n')) return splitTurnEnvelope(text).meta;
+    if (!text.startsWith('<turn_meta>\n')) continue;
+    const { meta } = splitTurnEnvelope(text);
+    // Pi can replace a failed image decode with a text hint. Never present
+    // the remaining caption as a successful multimodal request.
+    if (verifyImages && meta.image_count && (typeof message.content === 'string'
+        || message.content.filter(part => part.type === 'image').length !== Number(meta.image_count))) {
+      throw new Error('Invalid image attachment');
+    }
+    return meta;
   }
 }
 
@@ -440,9 +448,9 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
       provider, id, name: 'HomeView Model Router', thinkingLevels,
       contextWindow: minContextWindow,
       maxTokens: Math.max(...allModels.map(entry => entry.maxTokens)),
-      input: ['text'],
+      input: foreground ? ['text', 'image'] : ['text'],
       route(request: ModelRouteRequest<RouterState>) {
-        const meta = latestTurnMeta(request.messages);
+        const meta = latestTurnMeta(request.messages, foreground);
         const active = request.reason === 'user' ? fromMeta(meta) ?? resolve('text') : resolveWorkingModel({
           state: request.state, model: request.failed?.model ?? request.previous?.model, messages: request.messages,
         });
@@ -455,7 +463,7 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
           while (fallback && !visited.has(fallback)) {
             visited.add(fallback);
             const candidate = resolveAlias(fallback);
-            if (!tried.has(fallback)
+            if (!tried.has(fallback) && (!meta?.image_count || candidate.model.input.includes('image'))
               && (!foreground || candidate.provider === active.provider)) {
               next = candidate;
               break;
@@ -512,7 +520,9 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     resolveAlias, select, withThinkingLevel, resolveWorkingModel,
     routeForTurn(turn: Turn) {
       const kind = kindFor(turn.trigger && 'trigger', turn.inputMode, resolveReplyModes(turn));
-      return resolve(kind, turn.model ?? turn.trigger?.model, turn.thinkingLevel);
+      const target = resolve(kind, turn.model ?? turn.trigger?.model, turn.thinkingLevel);
+      if (turn.images && !target.model.input.includes('image')) throw new ModelSelectionError('Model does not support images');
+      return target;
     },
     routeForSubagent({ model, thinkingLevel, isTrigger }) {
       return resolve(isTrigger ? 'trigger' : 'subagent', model, thinkingLevel);

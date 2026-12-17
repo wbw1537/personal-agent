@@ -22,7 +22,7 @@ export class AgentTurnError extends Error {
 }
 
 export class ModelSelectionError extends Error {
-  constructor(message: 'Unknown model' | 'Unsupported thinking level for model') {
+  constructor(message: 'Unknown model' | 'Unsupported thinking level for model' | 'Model does not support images') {
     super(message);
     this.name = 'ModelSelectionError';
   }
@@ -84,6 +84,7 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
     'kind: ' + (trigger ? 'trigger' : 'user_turn'),
     ...(trigger ? [`rule_id: ${trigger.ruleId ?? 'none'}`, `quiet_hours: ${trigger.quietHours ? 'active' : 'inactive'}`] : []),
     'input_mode: ' + (turn.inputMode ?? 'text'),
+    ...(turn.images ? ['image_count: ' + turn.images.length] : []),
     'reply_modes: ' + replyModes.join(','),
     'request: ' + turn.request,
     ...(turn.originSurfaceId && !trigger ? ['origin_surface_id: ' + turn.originSurfaceId] : []),
@@ -93,6 +94,7 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
     'channel: ' + output.channel,
     'output_formats: ' + output.formats.join(','),
     'output_guidance: ' + [
+      ...(output.channel === 'qq' ? ['Answer simple requests directly. For longer work, send brief user-facing commentary before using tools and when meaningful progress changes what the user should know. Each update is a separate chat message. Finish with one self-contained final answer covering the result, key evidence and anything unfinished. Do not print phase labels.'] : []),
       output.formats.includes('markdown') ? 'Use Markdown when it improves readability.' : 'Use plain text for the reply.',
       output.formats.includes('a2ui')
         ? 'Use render_a2ui for requested dashboards, controls or forms. Update the same surface for an action.'

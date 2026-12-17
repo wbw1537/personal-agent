@@ -257,6 +257,15 @@ bounded `state`. The response includes `version: 1`, `text`, optional `speech`,
 and optional `a2ui` messages. A2UI v1.0 is the Agent’s dynamic UI protocol.
 `GET /healthz` indicates process readiness on the loopback address.
 
+A turn can include `images`, an ordered array of one to four objects with
+`mimeType` and standard padded base64 `data`. Accepted types are PNG, JPEG,
+GIF and WebP. Supply at most 4 MiB of decoded data in total and configure
+the private ingress for 6 MiB on this endpoint. Text-only turns retain the
+128 KiB request limit. A picture without a caption gets a short placeholder.
+Pi normalizes attachments and stores them in the private session. The
+selected model must support images. The Agent rejects unsupported choices
+and stops if Pi omits an attachment. Image turns queue when a turn is active.
+
 Clients can provide `originSurfaceId`, `inputMode`, `replyModes`, `principalId`,
 `timezone` and `interrupt` per turn. Clients that omit `replyModes` still
 permit text and speech. A valid `timezone` takes precedence over
@@ -279,6 +288,13 @@ it arrives. The stream ends with `done`, which includes the final turn output,
 `turnId` and model token usage when available, or an `error` with a category
 and message. A keepalive comment is sent every 15 seconds while the stream is
 open.
+
+QQ private delivery uses SSE internally with complete `commentary` events
+carrying `{ "text": "…" }` and one final `done.text`. The Pi runner suppresses
+QQ token deltas and fixed tool descriptions. The bridge sends progress as
+ordinary QQ messages and waits for the final result even if a progress send
+fails. Upgrade the Agent and ingress before the bridge. See the
+[QQ regression cases](docs/agent-design.md#qq-progress-and-pictures).
 
 The console discovers A2UI v1.0 and its basic catalog ID from
 `GET /v1/console/bootstrap`. For interactive requests, supply the

@@ -39,3 +39,21 @@ test('fixture delivery respects the QQ cap even with a visual request and action
   assert.equal(result.a2ui, undefined);
   assert.ok((await fixtureRunner(homeview, signal)).a2ui?.length);
 });
+
+test('image-only and captioned QQ turns use bounded inline images without URLs in metadata', () => {
+  const image = { mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAC0lEQVR4nGNgQAYAAA4AAamRc7EAAAAASUVORK5CYII=' };
+  const raw = { ...qq, text: '', images: [image] };
+  const parsed = turnInput.parse(raw);
+  const envelope = formatTurnEnvelope(parsed, 'owner');
+  assert.equal(parsed.text, '[图片]');
+  assert.equal(splitTurnEnvelope(envelope).meta.image_count, '1');
+  assert.match(envelope, /commentary/);
+  assert.ok(!envelope.includes(image.data));
+  assert.equal(turnInput.parse({ ...raw, text: '看看', images: [image, image] }).text, '看看');
+  for (const images of [[], Array(5).fill(image), [{ ...image, data: image.data + '!' }],
+    [{ ...image, mimeType: 'image/jpeg' }], [{ url: 'https://example.invalid/1' }]]) {
+    assert.ok(!turnInput.safeParse({ ...raw, images }).success);
+  }
+  const big = { ...image, data: Buffer.concat([Buffer.from(image.data,'base64'), Buffer.alloc(2 * 1024 * 1024)]).toString('base64') };
+  assert.ok(!turnInput.safeParse({ ...raw, images: [big, big] }).success);
+});

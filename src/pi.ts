@@ -1,4 +1,4 @@
-import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
+import { InMemoryCredentialStore, type TextSignatureV1 } from '@earendil-works/pi-ai';
 import { convertToLlm, createAgentSession, DefaultResourceLoader, defineTool, estimateTokens, ModelRuntime,
   SessionManager, SettingsManager, VIRTUAL_MODEL_STATE_ENTRY } from '@earendil-works/pi-coding-agent';
 import type { AgentSession, AgentSessionEvent, ExtensionFactory, SessionEntry as PiSessionEntry } from '@earendil-works/pi-coding-agent';
@@ -154,6 +154,17 @@ function emit(current: Delivery, event: TurnStreamEvent) {
   if (current.signal.aborted) return;
   try { current.onEvent?.(event); }
   catch { /* Keep stream listeners out of Pi's execution. */ }
+}
+
+// Pi stores the Responses phase on each text block and replays the signature
+// on the next request. A single assistant message can contain both phases.
+function textPhase(signature?: string): TextSignatureV1['phase'] {
+  if (!signature?.startsWith('{')) return;
+  try {
+    const parsed = JSON.parse(signature);
+    if (parsed.v === 1 && typeof parsed.id === 'string'
+        && (parsed.phase === 'commentary' || parsed.phase === 'final_answer')) return parsed.phase;
+  } catch { /* Other providers use opaque signatures. */ }
 }
 
 function toolPreamble(tool: string) {
@@ -835,7 +846,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       pi.on('tool_call', event => {
         const current = permitted();
         if (!current) return { block: true, reason: 'Tool unavailable for this turn', terminate: true };
-        if (!current.onEvent || current.turn.trigger || event.parentToolCallId) return;
+        if (!current.onEvent || current.turn.trigger || event.parentToolCallId || current.presentation.channel === 'qq') return;
         const text = toolPreamble(event.toolName);
         const previous = current.lastPreamble;
         const at = performance.now();
@@ -1296,8 +1307,17 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         emit(current, { type: 'status', phase: 'tool_end', tool: event.toolName, isError: Boolean(event.isError),
           ...(durationMs !== undefined && { durationMs }) });
       }
-      if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
-        emit(current, { type: 'text_delta', delta: event.assistantMessageEvent.delta });
+      const qq = current.presentation.channel === 'qq';
+      if (event.type === 'message_update') {
+        const update = event.assistantMessageEvent;
+        if (qq && update.type === 'text_end') {
+          const block = update.partial.content[update.contentIndex];
+          if (block?.type === 'text' && textPhase(block.textSignature) === 'commentary' && block.text.trim()) {
+            emit(current, { type: 'commentary', text: block.text.trim() });
+          }
+        } else if (!qq && update.type === 'text_delta') {
+          emit(current, { type: 'text_delta', delta: update.delta });
+        }
       }
       if (event.type === 'message_end' && (event.message.role === 'assistant' || event.message.role === 'user')) {
         const message = event.message;
@@ -1308,7 +1328,19 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
           current.assistantFailed = ['error', 'aborted', 'length'].includes(message.stopReason);
           current.assistantErrorMessage = current.assistantFailed ? message.errorMessage : undefined;
           text = message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('').trim();
-          if (!current.assistantFailed && (text || message.stopReason === 'stop')) {
+          if (qq && !current.assistantFailed) {
+            const blocks = message.content.filter(block => block.type === 'text');
+            const final = blocks.filter(block => textPhase(block.textSignature) === 'final_answer');
+            // Providers without phases can still supply a complete pre-tool message.
+            const unphased = blocks.filter(block => !textPhase(block.textSignature));
+            if (message.stopReason === 'toolUse') {
+              const update = unphased.map(block => block.text).join('').trim();
+              if (update) emit(current, { type: 'commentary', text: update });
+            } else {
+              current.output.text = (final.length ? final : unphased)
+                .map(block => block.text).join('').trim().slice(0, maxOutputTextChars);
+            }
+          } else if (!current.assistantFailed && (text || message.stopReason === 'stop')) {
             current.output.text = text.slice(0, maxOutputTextChars);
           }
           if (current.assistantFailed) text = '';
@@ -1333,7 +1365,10 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     const foregroundTools = first.turn.trigger ? session.getActiveToolNames() : undefined;
     try {
       if (foregroundTools) session.setActiveToolsByName(foregroundTools.filter(name => name !== renderA2uiName));
-      await session.prompt(first.envelope, { expandPromptTemplates: false, preflightResult: active.abortIfUnobserved });
+      await session.prompt(first.envelope, {
+        images: first.turn.images?.map(image => ({ type: 'image', ...image })),
+        expandPromptTemplates: false, preflightResult: active.abortIfUnobserved,
+      });
     } catch (error) {
       failure = error;
     } finally {
@@ -1617,6 +1652,9 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     }
   };
   run.steer = (turn, signal, onEvent) => {
+    // Pi may append resize hints to an image prompt. Queue it as a full turn
+    // so exact-envelope steering cannot attach the image to the wrong delivery.
+    if (turn.images) return;
     const principal = principalFor(turn);
     const entry = sessions.get(principal);
     const active = entry?.active;

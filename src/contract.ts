@@ -36,12 +36,33 @@ export const a2uiActionInput = z.strictObject({
   }),
 });
 
+const maxImageBytes = 4 * 1024 * 1024;
+const turnImages = z.array(z.strictObject({
+  mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+  data: z.string().min(1).max(4 * Math.ceil(maxImageBytes / 3)),
+})).min(1).max(4).refine(images => {
+  let bytes = 0;
+  return images.every(({ mimeType, data }) => {
+    const raw = Buffer.from(data, 'base64');
+    bytes += raw.length;
+    if (bytes > maxImageBytes || raw.toString('base64') !== data) return false;
+    const head = raw.toString('latin1', 0, 12);
+    switch (mimeType) {
+      case 'image/png': return head.startsWith('\x89PNG\r\n\x1a\n');
+      case 'image/jpeg': return head.startsWith('\xff\xd8\xff');
+      case 'image/webp': return head.startsWith('RIFF') && head.endsWith('WEBP');
+      case 'image/gif': return /^GIF8[79]a/.test(head);
+    }
+  });
+}, 'Invalid or oversized images');
+
 export const turnInput = z.strictObject({
   version: z.literal(1), sessionId: z.string().regex(/^[a-z0-9-]{1,80}$/),
   principalId: z.string().regex(principalPattern).optional(),
   interrupt: z.boolean().optional(),
   timezone: z.string().min(1).max(64).optional(),
   text: z.string().trim().max(32_000).optional(),
+  images: turnImages.optional(),
   a2uiAction: a2uiActionInput.optional(),
   request: z.enum(['chat', 'temporary', 'preview']),
   originSurfaceId: z.string().regex(/^[a-z0-9-]{1,80}$/).optional(),
@@ -58,7 +79,8 @@ export const turnInput = z.strictObject({
     })).refine(state => Object.keys(state).length <= 32).default({}),
 }).transform((turn, ctx) => {
   const action = turn.a2uiAction?.action;
-  const text = turn.text || (action && (action.userMessage?.trim() || `UI action: ${action.name}`));
+  const text = turn.text || (action && (action.userMessage?.trim() || `UI action: ${action.name}`))
+    || (turn.images && '[图片]');
   if (!text) {
     ctx.addIssue({ code: 'custom', path: ['text'], message: 'Text is required' });
     return z.NEVER;
@@ -196,6 +218,7 @@ export type TurnStreamEvent =
   | { type: 'status'; phase: 'queued' | 'thinking' | 'tool_start' | 'tool_end'; tool?: string; isError?: boolean;
     summary?: string; durationMs?: number }
   | { type: 'tool_preamble'; text: string }
+  | { type: 'commentary'; text: string }
   | { type: 'text_delta'; delta: string }
   | { type: 'a2ui'; messages: A2uiAgentMessage[] }
   | { type: 'speech_override'; text: string }
