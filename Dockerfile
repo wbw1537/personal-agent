@@ -7,7 +7,8 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/tsconfig.json web/vite.config.ts web/index.html ./
 COPY web/src ./src
-COPY web/public ./public
+# Vite preserves source permissions, including a private release export's 0600.
+COPY --chmod=0644 web/public/* ./public/
 COPY packages/a2ui-kit /app/packages/a2ui-kit
 RUN npm run build
 
@@ -28,4 +29,5 @@ COPY --from=build /app/package.json ./package.json
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 USER 10001:10001
+RUN test -r dist/web/console-push.js && test -r dist/web/manifest.json && test -r dist/web/agent.svg
 CMD ["node", "dist/server.js"]
