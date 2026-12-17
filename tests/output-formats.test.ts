@@ -1,0 +1,41 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { turnInput, type Turn } from '../src/contract.js';
+import { fixtureRunner } from '../src/fixture.js';
+import { formatSettings, resolveOutput } from '../src/output-formats.js';
+import { formatTurnEnvelope, splitTurnEnvelope } from '../src/turn.js';
+
+const qq = turnInput.parse({ version: 1, sessionId: 'astrbot-' + 'a'.repeat(64), originSurfaceId: 'astrbot-qq-official',
+  text: 'continue', inputMode: 'speech', replyModes: ['text'], request: 'chat' });
+const consoleTurn = { ...qq, sessionId: 'web-console', originSurfaceId: 'web-console' };
+const homeview: Turn = { ...consoleTurn, request: 'temporary', sessionId: 'desk', originSurfaceId: 'living-room' };
+
+test('the delivery mode, adapter and published preference jointly select reply formats', () => {
+  assert.deepEqual(resolveOutput(qq), { channel: 'qq', formats: ['text', 'markdown'] });
+  assert.deepEqual(resolveOutput(consoleTurn), { channel: 'console', formats: ['text', 'markdown', 'a2ui'] });
+  assert.deepEqual(resolveOutput({ ...consoleTurn, replyModes: ['speech'] }).formats, ['text']);
+  assert.deepEqual(resolveOutput({ ...homeview, replyModes: ['text', 'speech'] }).formats, ['text', 'a2ui']);
+  assert.deepEqual(resolveOutput({ ...consoleTurn, trigger: { source: 'ha', kind: 'test', quietHours: false } }).formats, ['text']);
+  for (const originSurfaceId of ['astrbot-telegram', 'unknown-chat']) {
+    assert.deepEqual(resolveOutput({ ...qq, originSurfaceId }).formats, ['text']);
+  }
+  const settings = formatSettings.parse({ default: ['a2ui'], overrides: { console: [], qq: ['a2ui', 'text'] } });
+  assert.deepEqual(resolveOutput(consoleTurn, settings).formats, ['text']);
+  assert.deepEqual(resolveOutput(qq, settings).formats, ['text']);
+  assert.deepEqual(resolveOutput(homeview, settings).formats, ['text', 'a2ui']);
+  const { meta, text } = splitTurnEnvelope(formatTurnEnvelope(qq, 'owner'));
+  assert.equal(text, 'continue');
+  assert.equal(meta.channel, 'qq');
+  assert.equal(meta.output_formats, 'text,markdown');
+  assert.match(meta.output_guidance!, /Markdown/);
+  assert.equal(turnInput.safeParse({ ...qq, outputFormats: ['a2ui'] }).success, false);
+});
+
+test('fixture delivery respects the QQ cap even with a visual request and action', async () => {
+  const action = { version: '1.0', action: { surfaceId: 'card', name: 'refresh', sourceComponentId: 'button',
+    timestamp: new Date().toISOString() } };
+  const signal = AbortSignal.timeout(1000);
+  const result = await fixtureRunner(turnInput.parse({ ...qq, request: 'preview', a2uiAction: action }), signal);
+  assert.equal(result.a2ui, undefined);
+  assert.ok((await fixtureRunner(homeview, signal)).a2ui?.length);
+});

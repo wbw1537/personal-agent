@@ -36,6 +36,39 @@ browser requests. Any non-browser client can set it. A service bearer,
 principal string or surface name alone cannot grant Runtime access. Background
 jobs and delegated tasks retain their own tool restrictions.
 
+## Resolve presentation per delivery
+
+An owner may ask for a dashboard in Console and continue the discussion in
+QQ. Preserve the model selection rules, principal, conversation and tools.
+Describe the dashboard in text on QQ. The owner can still change Console
+preferences from QQ. Creating another role or session for this switch would
+split the context the next answer needs.
+
+The [adapter table and format enum](../src/output-formats.ts) define the
+renderers that exist. A surface ID alone cannot establish visual support.
+The QQ adapter also sends one and consumes text only. Resolve known adapter
+names first. Keep v1 compatibility for HomeView's arbitrary group IDs on
+temporary and preview requests, desk-main, dev-preview and surface-less
+actions. Unknown chat clients and other AstrBot transports get text.
+New adapters should declare their mapping and test the actual receiver.
+Keep `replyModes` for transport. A speech input can still receive Markdown.
+
+[Runtime](../README.md#runtime-output-formats) publishes an optional override
+per channel and one default. The chosen list can narrow what the renderer
+supports. Text always remains available. Capture the intersection once
+with each delivery, including a steering replacement. A publication during
+a turn cannot change its instructions or delivery checks. Keep format-only
+changes out of the session tool revision and keep subagent profiles independent.
+
+The latest turn header carries the effective names and short format guidance.
+Attach the detailed A2UI catalog only to the model input for a visual turn.
+Keep it out of stored history and the shared tool prefix. A model might still
+call the tool after reading an earlier visual exchange. Check the same
+selection before validation, state mutation, streaming and history capture.
+Keep Markdown as guidance so a request for source code can return literal
+syntax. Rendering new content such as diagrams requires an implemented
+renderer, tests and a capability entry before adding a Runtime option.
+
 ## Publish directly and enforce limits where actions run
 
 The former approval queue intercepted publication of profiles, skills, MCP
@@ -163,12 +196,14 @@ For staged migrations, name the old read path and when it can be removed.
 | Change | Observable result to verify |
 | --- | --- |
 | Switch from QQ to Console as the same owner | The discussion and published reviewer remain available. AstrBot drops a different sender. Ordinary bearer turns cannot publish even when claiming the same principal. |
+| Show a card in Console, then continue on QQ | QQ gets text and Markdown. A forced render fails without emitting a surface. The A2UI protocol guide stays out of the QQ request. |
+| Publish an empty Console format override from QQ, then roll back | The next Console delivery uses text only. Rollback restores Markdown and A2UI. The tool revision stays stable. |
 | Publish a profile in one verified client, then read and roll it back in the other | Both see the same version history. Invalid submissions leave the active version unchanged. |
 | Change the default, then restart | New automatic text turns on both clients use the new model. A pinned task and voice override keep their choices. Clearing the override restores inheritance. |
 | Run one turn with a temporary model and force a retry | The assistant reports the actual model. The next automatic turn still follows the saved settings. |
 | Renew a pinned schedule | Saving, executing and renewing agree on the model. Verify the next run is scheduled as well as the current run's success. |
 | Run two reviewers on the same model | Each sees its own brief and permitted tools. Neither inherits the other reviewer's transcript. |
 
-Start with the [routing and subagent](../tests/routing-subagents.test.ts),
+Start with the [output format](../tests/output-formats.test.ts), [routing and subagent](../tests/routing-subagents.test.ts),
 [provider](../tests/chatgpt.test.ts), [Runtime](../tests/runtime.test.ts)
 and [automation](../tests/automation.test.ts) fixtures.

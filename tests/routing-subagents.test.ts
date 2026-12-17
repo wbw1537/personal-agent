@@ -1288,6 +1288,11 @@ test('QQ and Console share owner tools, live model settings and isolated profile
     if (last.role === 'user' && plain(last.content).includes('Use independent evidence')) {
       return sseReply(res, body.model, undefined, [{ name: 'history_search', args: { query: 'irrelevant' } }]);
     }
+    if (prompt === 'force render') {
+      return sseReply(res, body.model, undefined, [{ name: 'render_a2ui', args: { messages: [
+        { version: '1.0', createSurface: { surfaceId: 'channel-check', components: [{ id: 'root', component: 'Text', text: 'Ready' }] } },
+      ] } }]);
+    }
     if (prompt === 'retry status') {
       if (body.model === 'old') return res.writeHead(503).end('overloaded');
       return sseReply(res, body.model, undefined, [{ name: 'runtime', args: { action: 'status' } }]);
@@ -1323,7 +1328,8 @@ test('QQ and Console share owner tools, live model settings and isolated profile
   const browser = { ...qq, 'sec-fetch-site': 'same-origin' };
   const post = (headers: HeadersInit, text: string, extra = {}) => fetch(base + '/v1/turn', {
     method: 'POST', headers, body: JSON.stringify({ version: 1, principalId: 'owner', request: 'chat',
-      sessionId: headers === browser ? 'web-console' : 'astrbot-qq', replyModes: ['text'], text, ...extra }),
+      sessionId: headers === browser ? 'web-console' : 'astrbot-qq',
+      originSurfaceId: headers === browser ? 'web-console' : 'astrbot-qq-official', replyModes: ['text'], text, ...extra }),
   });
   const ask = async (headers: HeadersInit, text: string, extra = {}) => {
     const start = requests.length;
@@ -1350,11 +1356,38 @@ test('QQ and Console share owner tools, live model settings and isolated profile
   assert.equal(status[0]!.reasoning_effort, 'high');
   assert.match(JSON.stringify(status[0]!.messages), /astrbot-qq/);
   const current = JSON.parse(plain(status[1]!.messages.at(-1)!.content)).current;
-  assert.deepEqual(current, { model: 'p/strong', thinking: 'high', selected: 'p/strong', selection: 'default' });
+  assert.deepEqual(current, { model: 'p/strong', thinking: 'high', selected: 'p/strong', selection: 'default',
+    channel: 'console', formats: ['text', 'markdown', 'a2ui'] });
   const retry = await ask(qq, 'retry status', { model: 'text' });
   assert.deepEqual(retry.map(q => q.model), ['old', 'quick', 'quick']);
   const retried = JSON.parse(plain(retry[2]!.messages.at(-1)!.content)).current;
-  assert.deepEqual(retried, { model: 'p/quick', thinking: 'off', selected: 'text', selection: 'explicit' });
+  assert.deepEqual(retried, { model: 'p/quick', thinking: 'off', selected: 'text', selection: 'explicit',
+    channel: 'qq', formats: ['text', 'markdown'] });
+  assert.doesNotMatch(JSON.stringify(retry), /a2ui_protocol:/);
+  const forceRender = async (headers: HeadersInit, allowed: boolean) => {
+    const start = requests.length;
+    const response = await post(headers, 'force render');
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    assert.equal(result.text, 'ok:strong');
+    assert.equal(result.a2ui?.length ?? 0, allowed ? 1 : 0);
+    const [before, after] = requests.slice(start);
+    const prompt = plain(before!.messages.at(-1)!.content);
+    assert.equal(prompt.includes('a2ui_protocol:'), allowed);
+    assert.equal(prompt.includes('Use render_a2ui'), allowed);
+    if (!allowed) assert.match(plain(after!.messages.at(-1)!.content), /unavailable for this turn/);
+    assert.deepEqual(names(before!), names(published[0]!));
+  };
+  await forceRender(qq, false);
+  await forceRender(browser, true);
+  await run.resources!.submit('formats.json', { 'formats.json': JSON.stringify({
+    default: ['markdown', 'a2ui'], overrides: { console: ['markdown'], qq: ['a2ui'] },
+  }) }, signal);
+  await forceRender(browser, false);
+  const restricted = await ask(qq, 'status');
+  assert.deepEqual(JSON.parse(plain(restricted[1]!.messages.at(-1)!.content)).current.formats, ['text']);
+  assert.match(plain(restricted[0]!.messages.at(-1)!.content), /Use plain text/);
+  assert.doesNotMatch(JSON.stringify(restricted), /a2ui_protocol:/);
   assert.equal((await ask(qq, 'reply'))[0]!.model, 'strong');
   assert.equal((await ask(qq, 'voice', { inputMode: 'speech' }))[0]!.model, 'quick');
   assert.equal((await ask(browser, 'explicit', { inputMode: 'speech', model: 'text' }))[0]!.model, 'old');

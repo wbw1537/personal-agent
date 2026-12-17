@@ -1,4 +1,5 @@
 import { ModelSelectionError } from './turn.js';
+import { defaultFormats, supportedFormats } from './output-formats.js';
 import type { ModelPool } from './models.js';
 import { randomUUID } from 'node:crypto';
 import { defineTool } from '@earendil-works/pi-coding-agent';
@@ -24,16 +25,22 @@ export class Resources {
   ) {
     this.db = store.db;
     this.initialize();
-    const row = this.rows("path='models.json' AND state='active'")[0];
-    if (row) {
-      const item = resource(row);
-      if (item.kind === 'models') this.models.setSettings(item.settings);
-    } else {
-      const files = JSON.stringify({ 'models.json': JSON.stringify(this.models.settings, null, 2) });
-      this.db.prepare("INSERT INTO runtime_versions(id,principal,path,files,created,state) VALUES(?,?,'models.json',?,?,'active')")
-        .run(randomUUID(), this.owner, files, Date.now());
+    for (const [path, defaults] of [['models.json', models.settings], ['formats.json', defaultFormats]] as const) {
+      const row = this.rows("path=? AND state='active'", path)[0];
+      if (row) {
+        const item = resource(row);
+        if (item.kind === 'models') this.models.setSettings(item.settings);
+        if (item.kind === 'formats') this.formatSettings = item.settings;
+      } else {
+        const files = JSON.stringify({ [path]: JSON.stringify(defaults, null, 2) });
+        this.db.prepare("INSERT INTO runtime_versions(id,principal,path,files,created,state) VALUES(?,?,?,?,?,'active')")
+          .run(randomUUID(), this.owner, path, files, Date.now());
+      }
     }
   }
+
+  private formatSettings = defaultFormats;
+  get formats() { return this.formatSettings; }
 
   private initialize() {
     const exists = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
@@ -92,7 +99,8 @@ export class Resources {
   }
 
   revision() {
-    const ids = this.active().map((row) => row.id);
+    // Formats are captured per delivery. Changing them never rebuilds the tool catalog.
+    const ids = this.active().filter(row => row.path !== 'formats.json').map((row) => row.id);
     return JSON.stringify([ids, this.versions(), this.mcp.credentialRevision]);
   }
 
@@ -104,6 +112,7 @@ export class Resources {
     return {
       active: this.active().map(brief),
       models: this.models.settings,
+      formats: this.formats, supportedFormats,
       catalog: this.models.configuredModels.map(({ id, thinkingLevels }) => ({ id, thinkingLevels })),
       presets: this.models.configuredPresets,
       extensions: this.versions(),
@@ -130,7 +139,7 @@ export class Resources {
       for (const [id, s] of Object.entries(candidate.servers)) this.mcp.resolve(id, s);
     }
     const active = this.active();
-    if (active.filter(row => row.path !== 'models.json').length >= 64 && !active.some((r) => r.path === path)) throw Error('Resource limit');
+    if (active.filter(row => row.path !== 'models.json' && row.path !== 'formats.json').length >= 64 && !active.some((r) => r.path === path)) throw Error('Resource limit');
     return candidate;
   }
 
@@ -196,6 +205,7 @@ export class Resources {
         ORDER BY rowid DESC LIMIT -1 OFFSET 20)`).run(this.owner, path);
       this.db.exec('COMMIT');
       if (item.kind === 'models') this.models.setSettings(item.settings);
+      if (item.kind === 'formats') this.formatSettings = item.settings;
       return brief(row);
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -208,7 +218,7 @@ export class Resources {
       name: 'runtime',
       label: 'Runtime resources',
       description:
-        'Edit /workspace/.agent/ via bash. status lists active paths, current execution, configured model IDs, presets and defaults. read gets published files. check or submit one relative path: models.json, mcp.json, skills/<name>/SKILL.md, agents/<name>.json or extensions/<name> (manifest.json + handler.js). submit validates and publishes immediately. rollback restores the previous published version. Never put secrets in drafts.',
+        'Edit /workspace/.agent/ via bash. status lists active paths, current execution, configured model IDs, presets and defaults. read gets published files. check or submit one relative path: models.json, formats.json, mcp.json, skills/<name>/SKILL.md, agents/<name>.json or extensions/<name> (manifest.json + handler.js). submit validates and publishes immediately. rollback restores the previous published version. Never put secrets in drafts.',
       parameters: Type.Object(
         { action: Type.String(), path: Type.Optional(Type.String({ maxLength: 140 })) },
         { additionalProperties: false },

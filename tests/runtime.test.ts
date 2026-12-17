@@ -39,7 +39,7 @@ test('check does not publish, submit is immediate and durable, rollback restores
   };
   assert.equal(typeof (await invoke('submit', false)).error, 'string');
   assert.equal((await invoke('check')).valid, true);
-  assert.deepEqual(r.snapshot().map(x => x.kind), ['models']);
+  assert.deepEqual(r.snapshot().map(x => x.kind), ['formats', 'models']);
   const initial = await invoke('submit');
   assert.equal(initial.state, 'active');
   assert.deepEqual(await invoke('submit'), initial);
@@ -185,12 +185,12 @@ test('owner input is separate from snapshots, bound to URL and tool scope, and n
   };
   const files = (patch: object) => ({ 'mcp.json': JSON.stringify({ servers: { demo: { ...spec, ...patch } } }) });
   await assert.rejects(r.submit('mcp.json', files({}), signal));
-  assert.deepEqual(r.snapshot().map(x => x.kind), ['models']);
+  assert.deepEqual(r.snapshot().map(x => x.kind), ['formats', 'models']);
   const token = 'temporary-fixture-only-value';
   const revision = r.revision();
   mcp.setCredential({ id:'demo', url:spec.url, tools:spec.tools, token });
   assert.notEqual(revision, r.revision());
-  assert.deepEqual(r.snapshot().map(x => x.kind), ['models']);
+  assert.deepEqual(r.snapshot().map(x => x.kind), ['formats', 'models']);
   assert.equal(mcp.resolve('demo', spec).token, token);
   assert.equal(mcp.resolve('demo', { ...spec, url: 'https://other.example/api' }).token, undefined);
   assert.equal(mcp.resolve('demo', { ...spec, tools: ['write'] }).token, undefined);
@@ -217,6 +217,34 @@ test('a cancelled or stale MCP verification cannot overwrite a later submission'
   verify.resolve([]);
   await assert.rejects(first, /changed during validation/);
   await assert.rejects(cancelled, /abort/i);
-  assert.deepEqual(r.status().active.filter(v => v.path !== 'models.json'), [latest]);
+  assert.deepEqual(r.status().active.filter(v => v.path !== 'models.json' && v.path !== 'formats.json'), [latest]);
   assert.deepEqual(r.status().recent, []);
+});
+
+test('formats are versioned, strict and independent of the live tool revision', async t => {
+  const store = new ExtensionStore();
+  const mcp = new ExternalMcp(tmpdir(), 'http://127.0.0.1:1');
+  t.after(async () => { store.close(); await mcp.close(); });
+  const path = 'formats.json';
+  const config = { default: ['markdown'], overrides: { qq: [], console: ['a2ui'] } };
+  const draft = { [path]: JSON.stringify(config) };
+  const open = () => new Resources('owner', store, mcp, async () => draft, models);
+  const r = open();
+  const revision = r.revision();
+  const invoke = async (action: string) => JSON.parse((await r.tool(() => signal)
+    .execute('call', { action, path }, signal, undefined, {} as never)).content[0]!.text);
+  assert.equal((await invoke('check')).valid, true);
+  assert.deepEqual(JSON.parse((await invoke('read'))[path]), { default: ['markdown', 'a2ui'] });
+  assert.equal((await invoke('submit')).state, 'active');
+  assert.deepEqual(open().formats, config);
+  assert.deepEqual((await invoke('status')).supportedFormats.qq, ['text', 'markdown']);
+  for (const invalid of [{}, { default: ['markdown', 'markdown'] }, { default: ['mermaid'] },
+    { default: ['inline_svg'] }, { default: [], overrides: { typo: [] } }, { default: [], prompt: 'injected' }]) {
+    await assert.rejects(r.submit(path, { [path]: JSON.stringify(invalid) }, signal));
+  }
+  assert.deepEqual(r.status().formats, config);
+  assert.equal(r.revision(), revision);
+  assert.equal((await invoke('rollback')).state, 'active');
+  assert.deepEqual(open().formats, { default: ['markdown', 'a2ui'] });
+  assert.equal(r.revision(), revision);
 });

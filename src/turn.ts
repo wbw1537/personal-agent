@@ -1,5 +1,8 @@
 import type { RoutedModel } from './models.js';
+import { resolveOutput, resolveReplyModes } from './output-formats.js';
 import type { Turn } from './contract.js';
+
+export { resolveReplyModes } from './output-formats.js';
 
 export type TurnErrorCategory = 'model_error' | 'timeout' | 'aborted' | 'capacity' | 'empty_turn';
 
@@ -34,10 +37,6 @@ export function resolvePrincipalId(turn: Turn, defaultPrincipal?: string) {
     ? turn.sessionId : defaultPrincipal || turn.sessionId);
 }
 
-export function resolveReplyModes(turn: Turn) {
-  return turn.replyModes ?? ['text', 'speech'];
-}
-
 function formatter(timeZone: string) {
   if (/^[+-]/.test(timeZone)) return;
   try {
@@ -61,7 +60,8 @@ function formatA2uiAction({ action }: NonNullable<Turn['a2uiAction']>) {
   return ['<a2ui_action>', json, '</a2ui_action>'];
 }
 
-export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimezone?: string, now = new Date(), routed?: RoutedModel) {
+export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimezone?: string, now = new Date(),
+  routed?: RoutedModel, output = resolveOutput(turn)) {
   const format = (turn.timezone && formatter(turn.timezone)) || (defaultTimezone && formatter(defaultTimezone))
     || formatter('Asia/Shanghai')!;
   const parts = Object.fromEntries(format.formatToParts(now).map(({ type, value }) => [type, value]));
@@ -90,6 +90,14 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
     ...(model ? [(model.includes('/') ? 'model_id: ' : 'model_alias: ') + model] : []),
     ...(routed ? ['physical_model: ' + routed.provider + '/' + routed.modelId, 'model_selection: ' + routed.selection] : []),
     ...(thinking ? ['thinking_level: ' + thinking] : []),
+    'channel: ' + output.channel,
+    'output_formats: ' + output.formats.join(','),
+    'output_guidance: ' + [
+      output.formats.includes('markdown') ? 'Use Markdown when it improves readability.' : 'Use plain text for the reply.',
+      output.formats.includes('a2ui')
+        ? 'Use render_a2ui for requested dashboards, controls or forms. Update the same surface for an action.'
+        : 'Describe visuals in words. Do not call render_a2ui.',
+    ].join(' '),
     ...(turn.a2uiAction ? formatA2uiAction(turn.a2uiAction) : []),
     '</turn_meta>',
     turn.text,

@@ -577,12 +577,12 @@ test('the model sees a byte-stable prefix and runtime guards honor each delivery
   });
   for (const request of requests) assert.equal(prefix(request), prefix(requests[0]!));
   assert.deepEqual(requests[0]?.tools.map(tool => tool.function.name).sort(), staticTools);
-  assert.match(latestUser(requests[0]!), /<turn_meta>\ntime: .*\+08:00 .*\ntimezone: Asia\/Shanghai\nprincipal: wbw1537\nsource: homeview:desk-main\nkind: user_turn\ninput_mode: text\nreply_modes: text\nrequest: chat\nmodel_alias: default\nphysical_model: homeview-compatible\/fixture\nmodel_selection: default\nthinking_level: off\n<\/turn_meta>/);
+  assert.match(latestUser(requests[0]!), /<turn_meta>\ntime: .*\+08:00 .*\ntimezone: Asia\/Shanghai\nprincipal: wbw1537\nsource: homeview:desk-main\nkind: user_turn\ninput_mode: text\nreply_modes: text\nrequest: chat\nmodel_alias: default\nphysical_model: homeview-compatible\/fixture\nmodel_selection: default\nthinking_level: off\nchannel: other\noutput_formats: text\noutput_guidance: Use plain text.*\n<\/turn_meta>/);
   assert.match(latestUser(requests[2]!), /timezone: America\/New_York[\s\S]*homeview:second-screen\nkind: user_turn\ninput_mode: speech\nreply_modes: text,speech\nrequest: temporary\norigin_surface_id: second-screen/);
   assert.match(latestUser(requests[4]!), /timezone: Asia\/Shanghai[\s\S]*homeview:third-screen[\s\S]*request: preview\norigin_surface_id: third-screen/);
   const toolResults = (index: number) => requests[index]!.messages.filter(message => message.role === 'tool');
   assert.deepEqual(toolResults(1).map(message => plainText(message.content)), [
-    'A2UI delivery requires an interactive visual surface or action.', 'Speech is unavailable for this turn.', '{}',
+    'A2UI is unavailable for this turn. Reply in text.', 'Speech is unavailable for this turn.', '{}',
   ]);
   assert(toolResults(3).some(message => /842/.test(plainText(message.content))));
 });

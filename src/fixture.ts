@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { A2UI_BASIC_CATALOG_ID, type A2uiAgentMessage } from './a2ui.js';
 import type { Output, Runner } from './contract.js';
+import { resolveOutput } from './output-formats.js';
 import { resolvePrincipalId, resolveReplyModes } from './turn.js';
 
 const airOverview: A2uiAgentMessage = {
@@ -19,7 +20,7 @@ const airOverview: A2uiAgentMessage = {
 
 export const fixtureRunner: Runner = async (turn, signal, onEvent) => {
   signal.throwIfAborted();
-  const visual = !turn.trigger && (turn.originSurfaceId || turn.a2uiAction) && turn.request !== 'chat';
+  const visual = turn.request !== 'chat' && resolveOutput(turn).formats.includes('a2ui');
   const replyModes = resolveReplyModes(turn);
   const reading = turn.state['air.co2'];
   const ppm = typeof reading?.value === 'number' ? reading.value : 620;

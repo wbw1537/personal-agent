@@ -282,9 +282,10 @@ open.
 
 The console discovers A2UI v1.0 and its basic catalog ID from
 `GET /v1/console/bootstrap`. For interactive requests, supply the
-client’s `originSurfaceId` such as `web-console` or `desk-main`. An
-`a2uiAction` also enables visual responses. Triggers and subagents cannot
-render surfaces. Each successful `render_a2ui` call emits an
+client’s `originSurfaceId` such as `web-console` or `desk-main`. The
+[output formats](#runtime-output-formats) resolved for this delivery must
+include `a2ui`. An action cannot override the channel or published settings.
+Triggers and subagents cannot render surfaces. Each successful `render_a2ui` call emits an
 `a2ui` event with `{ messages }`. The JSON turn response and SSE `done` include
 the accepted messages in `a2ui`, in delivery order. Console episode history
 replays these messages from the assistant's saved tool results.
@@ -550,12 +551,13 @@ The `runtime` tool takes an action and relative path. Use `status` to list publi
 versions, `read` for the live files and `check` for a preview. A draft is mutable
 and has no effect on its own. **`submit` reads the draft again, validates that
 snapshot and publishes it immediately.** It does not wait for a second human or
-model decision. Inspect the result with `read`. The next owner turn refreshes the
-tool catalog in the same episode. Use `rollback` to restore the preceding published
+model decision. Inspect the result with `read`. Tool catalog changes load on the next owner
+turn in the same episode. Use `rollback` to restore the preceding published
 version directly. Neither action rewrites the draft.
 
 | Path | Contents |
 | --- | --- |
+| `formats.json` | [Default reply formats and optional channel overrides](#runtime-output-formats). |
 | `models.json` | [Default model and optional execution overrides](#runtime-model-settings). |
 | `mcp.json` | Complete map such as `{"servers":{"docs":{"url":"https://example.org/mcp","tools":["search"],"auth":"bearer"}}}`. Omit auth for public HTTPS. Set enabled false to disconnect. Only named tools are registered in owner codemode. |
 | `skills/report/SKILL.md` | YAML front matter with name matching folder and description, followed by Markdown. The catalog includes metadata. Load instructions on demand with runtime read. |
@@ -587,6 +589,42 @@ delegated review grants stay inert in the old journal. New publications keep up 
 a consistent pre-upgrade database backup if reverting the software. The old
 `/v1/console/runtime` endpoint is retired. Only the credential form posts to
 `/v1/console/mcp-credentials`.
+
+### Runtime output formats
+
+Runtime seeds `formats.json` with `{"default":["markdown","a2ui"]}`. Text
+is always available. From either QQ or Console ask the Agent to read
+`formats.json`, edit `/workspace/.agent/formats.json`, check, submit and
+read back the result. For example, to keep Console cards and use plain
+text on QQ, publish this file.
+
+```json
+{
+  "default": ["markdown", "a2ui"],
+  "overrides": { "qq": [] }
+}
+```
+
+Each override replaces the entire default list. Remove it to inherit again.
+Allowed names are `text`, `markdown` and `a2ui`, once each. An empty list
+requests plain text. Unknown keys, duplicate entries and unimplemented
+formats fail validation. The server intersects each list with the client
+capabilities and reply modes.
+
+| Override | v1 client | Available presentation |
+| --- | --- | --- |
+| `qq` | AstrBot `astrbot-qq-official` or `astrbot-qq` | Text, Markdown in the text stream |
+| `console` | `web-console` | Text, Markdown, A2UI v1.0 |
+| `homeview` | HomeView group on temporary/preview turns, desktop surfaces and legacy actions | Text, A2UI overlay |
+
+`runtime status` shows published `formats`, the `supportedFormats` matrix
+and this turn's `current.channel` and `current.formats`. Submit or rollback
+takes effect on the next delivery, including in the same conversation.
+Requesting A2UI on QQ cannot enable it. Markdown is a writing preference.
+The Agent keeps code and literal text intact. A2UI is checked at execution.
+Speech delivery excludes Markdown. A mixed text and speech delivery can
+still show a separate HomeView overlay. A voice message answered in QQ
+text can use Markdown. See the [design rationale](docs/agent-design.md#resolve-presentation-per-delivery).
 
 ### Runtime model settings
 

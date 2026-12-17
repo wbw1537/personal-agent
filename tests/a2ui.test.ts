@@ -258,9 +258,11 @@ test('Pi streams validated A2UI, repairs invalid batches, accepts desktop turns 
   assert.equal(content(requests[1]?.messages.at(-1)), unknownComponentError);
   const renderDeclaration = requests[0]?.tools.find(tool => tool.function.name === 'render_a2ui');
   assert(renderDeclaration);
-  assert.match(renderDeclaration.function.description, /Omit catalogId to use the default https:\/\/a2ui.org/);
-  assert.match(renderDeclaration.function.description, /"body" or "caption"/);
-  assert.match(renderDeclaration.function.description, /desk-main or dev-preview/);
+  assert.match(renderDeclaration.function.description, /output_formats/);
+  const visualPrompt = content(requests[0]?.messages.at(-1));
+  assert.match(visualPrompt, /Omit catalogId to use the default https:\/\/a2ui.org/);
+  assert.match(visualPrompt, /"body" or "caption"/);
+  assert.match(visualPrompt, /desk-main or dev-preview/);
   assert(!requests[0]?.tools.some(tool => tool.function.name === 'present_scene'));
   for (const request of requests) assert.deepEqual(request.tools.find(tool => tool.function.name === 'render_a2ui'), renderDeclaration);
 
