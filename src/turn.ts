@@ -61,7 +61,7 @@ function formatA2uiAction({ action }: NonNullable<Turn['a2uiAction']>) {
 }
 
 export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimezone?: string, now = new Date(),
-  routed?: RoutedModel, output = resolveOutput(turn)) {
+  routed?: RoutedModel, output = resolveOutput(turn), browser = false) {
   const format = (turn.timezone && formatter(turn.timezone)) || (defaultTimezone && formatter(defaultTimezone))
     || formatter('Asia/Shanghai')!;
   const parts = Object.fromEntries(format.formatToParts(now).map(({ type, value }) => [type, value]));
@@ -96,8 +96,10 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
     'output_guidance: ' + [
       ...(output.channel === 'qq' ? ['Answer simple requests directly. For longer work, send brief user-facing commentary before using tools and when meaningful progress changes what the user should know. Each update is a separate chat message. Finish with one self-contained final answer covering the result, key evidence and anything unfinished. Do not print phase labels.'] : []),
       output.formats.includes('markdown') ? 'Use Markdown when it improves readability.' : 'Use plain text for the reply.',
+      ...(output.channel === 'console' && browser ? ['When showing the remote browser or asking for manual input, mention 远程浏览器. Console supplies the private live view. Never print its URL or credentials. While a human has control, stop browser work and ask them to hand it back.'] : []),
       output.formats.includes('a2ui')
         ? 'Use render_a2ui for requested dashboards, controls or forms. Update the same surface for an action.'
+        : output.formats.some(f => f === 'svg' || f === 'mermaid') ? 'Do not call render_a2ui.'
         : 'Describe visuals in words. Do not call render_a2ui.',
     ].join(' '),
     ...(turn.a2uiAction ? formatA2uiAction(turn.a2uiAction) : []),

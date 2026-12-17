@@ -1,0 +1,16 @@
+# Overlay the standalone agent-browser project, not personal-agent.
+services:
+  chrome-cdp-proxy:
+    image: ${HOMEVIEW_AGENT_IMAGE:?Use the same pinned image as personal-agent}
+    user: "10001:10001"
+    command: ["node", "dist/browser-relay.js"]
+    mem_limit: 256m
+    volumes:
+      - type: bind
+        source: /run/homeview-browser
+        target: /run/browser
+        bind:
+          create_host_path: false
+  browser-ui-proxy:
+    # Retain the upstream Selkies password, remove its direct LAN listener.
+    ports: !reset []

@@ -25,6 +25,7 @@ export function buildSpeechPayload(input: string) {
 
 export function sanitizeSpeechText(text: string): string {
   return text
+    .replace(/^ {0,3}(`{3,}|~{3,})(?:svg|mermaid)\b[\s\S]*?(?:^ {0,3}\1[ \t]*$|(?![\s\S]))/gim, ' 图示 ')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')

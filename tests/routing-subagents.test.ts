@@ -1357,7 +1357,7 @@ test('QQ and Console share owner tools, live model settings and isolated profile
   assert.match(JSON.stringify(status[0]!.messages), /astrbot-qq/);
   const current = JSON.parse(plain(status[1]!.messages.at(-1)!.content)).current;
   assert.deepEqual(current, { model: 'p/strong', thinking: 'high', selected: 'p/strong', selection: 'default',
-    channel: 'console', formats: ['text', 'markdown', 'a2ui'] });
+    channel: 'console', formats: ['text', 'markdown', 'a2ui', 'svg', 'mermaid'] });
   const retry = await ask(qq, 'retry status', { model: 'text' });
   assert.deepEqual(retry.map(q => q.model), ['old', 'quick', 'quick']);
   const retried = JSON.parse(plain(retry[2]!.messages.at(-1)!.content)).current;

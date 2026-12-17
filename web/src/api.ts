@@ -11,6 +11,8 @@ export type ToolCall = {
 };
 
 export type Message = {
+  diagrams?: string[];
+  browserSince?: number;
   id: string;
   role: 'user' | 'assistant';
   text: string;

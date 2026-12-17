@@ -1,0 +1,21 @@
+# Add to the personal-agent project after the sandbox overlay.
+services:
+  personal-agent:
+    environment:
+      HOMEVIEW_BROWSER_SOCKET: /run/browser/console.sock
+    volumes:
+      - type: bind
+        source: /run/homeview-browser
+        target: /run/browser
+        read_only: true
+        bind:
+          create_host_path: false
+  agent-sandbox:
+    networks: [sandbox-ipc, browser-backend]
+    environment:
+      NO_PROXY: agent-browser,egress-proxy,agent-sandbox,127.0.0.1,localhost
+      no_proxy: agent-browser,egress-proxy,agent-sandbox,127.0.0.1,localhost
+networks:
+  browser-backend:
+    external: true
+    name: homeview-browser-backend

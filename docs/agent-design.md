@@ -69,6 +69,29 @@ Keep Markdown as guidance so a request for source code can return literal
 syntax. Rendering new content such as diagrams requires an implemented
 renderer, tests and a capability entry before adding a Runtime option.
 
+### Console drawings and browser access
+
+SVG and Mermaid are fenced diagrams for Console text deliveries. Their
+availability follows the same Runtime selection as the turn header. Include
+the selected guide only in the current model input. Preserve the effective
+format names for SSE and history replay. A2UI remains the interactive UI
+protocol. For example, show a simple data flow in Mermaid, a custom
+cross-section in SVG, and a form in A2UI. Scoping a turn to `text` leaves
+diagram fences as copyable code. Never inject model XML into the page.
+
+A partial XML token is not a drawable element. Parse a bounded subset
+incrementally, resolving colors and adding validated elements at most once
+per frame. Test a split attribute and an interrupted group. Reject unsafe
+attributes before drawing. Layout an entire Mermaid block once it closes
+because a new edge can move every node. Compare live and replayed output
+and test narrow screens, malformed diagrams and source-only replies.
+
+[Browser access](console.md#private-browser-deployment) belongs to the
+logged-in Console. A mention offers an entry point. Recent CDP activity
+gates automatic previews. Test a disconnected relay, a second device
+during takeover, a sensitive page, explicit release and history replay.
+A saved message must never fetch a current screenshot.
+
 ## QQ progress and pictures
 
 A QQ stream once displayed only the first character of a pre-tool message

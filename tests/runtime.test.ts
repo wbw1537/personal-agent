@@ -234,17 +234,17 @@ test('formats are versioned, strict and independent of the live tool revision', 
   const invoke = async (action: string) => JSON.parse((await r.tool(() => signal)
     .execute('call', { action, path }, signal, undefined, {} as never)).content[0]!.text);
   assert.equal((await invoke('check')).valid, true);
-  assert.deepEqual(JSON.parse((await invoke('read'))[path]), { default: ['markdown', 'a2ui'] });
+  assert.deepEqual(JSON.parse((await invoke('read'))[path]), { default: ['markdown', 'a2ui', 'svg', 'mermaid'] });
   assert.equal((await invoke('submit')).state, 'active');
   assert.deepEqual(open().formats, config);
   assert.deepEqual((await invoke('status')).supportedFormats.qq, ['text', 'markdown']);
-  for (const invalid of [{}, { default: ['markdown', 'markdown'] }, { default: ['mermaid'] },
+  for (const invalid of [{}, { default: ['markdown', 'markdown'] }, { default: ['html'] },
     { default: ['inline_svg'] }, { default: [], overrides: { typo: [] } }, { default: [], prompt: 'injected' }]) {
     await assert.rejects(r.submit(path, { [path]: JSON.stringify(invalid) }, signal));
   }
   assert.deepEqual(r.status().formats, config);
   assert.equal(r.revision(), revision);
   assert.equal((await invoke('rollback')).state, 'active');
-  assert.deepEqual(open().formats, { default: ['markdown', 'a2ui'] });
+  assert.deepEqual(open().formats, { default: ['markdown', 'a2ui', 'svg', 'mermaid'] });
   assert.equal(r.revision(), revision);
 });

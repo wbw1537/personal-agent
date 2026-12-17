@@ -6,6 +6,11 @@ import { renderMarkdown } from '../src/markdown.ts';
 
 const html = text => renderToStaticMarkup(createElement(Fragment, null, renderMarkdown(text)));
 
+test('opens the Console browser in a new tab and keeps other relative links inert', () => {
+  const output = html('[查看](/browser) [其他](/browser?target=x) [接口](/v1/console/browser)');
+  assert.match(output, /<a href="\/browser" target="_blank" rel="noopener noreferrer">查看<\/a> 其他 接口/);
+});
+
 test('escapes raw HTML and blocks unsafe link protocols', () => {
   const output = html([
     '<script>alert(1)</script><img src=x onerror=alert(2)>',

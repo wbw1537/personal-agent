@@ -1,0 +1,109 @@
+# Personal Agent Console
+
+## On a phone
+
+Tap the model name to select a model or preset and reasoning level. The
+ellipsis opens remote browser access and account tools when available. Enter
+adds a newline on touch devices. Use Send to submit, or Stop with an empty
+draft to cancel. A new message during generation can interrupt the reply.
+Drafts stay in session storage for this tab. Explicit logout clears them.
+
+Scrolling away from the end pauses automatic following. Tap the down arrow
+to catch up. The page follows the visual viewport as the keyboard opens.
+An open stream continues across a tab switch while the browser keeps it
+alive. A killed tab can recover saved history but cannot reattach to a lost
+turn stream. Avoid resending a task with side effects until checking history.
+
+## Diagrams
+
+Fresh installations enable both diagram formats for Console text replies.
+Upgrading preserves published Runtime settings. Read `formats.json` and
+add `svg` and `mermaid` to the effective Console list through Runtime
+check, submit and readback. Keep any existing overrides. Before downgrading
+to a binary that predates these formats, publish a compatible list.
+
+Ask for a diagram in natural language. For example, ask for a vertical
+sequence diagram showing how a phone opens a remote tab. Ask for XML
+or a plain text code block to see literal source. Tap a diagram to enlarge,
+use the zoom controls or native pinch, and pan. SVG source and download
+controls appear only in the enlarged view. Source and copy remain
+available when the renderer cannot display a diagram.
+
+* Use a single idea, a short text takeaway and direct labels. A 340-unit
+  wide viewBox, 14-unit labels, 12-unit notes, 8-unit corners and one
+  accent are good starting points. Place the main shapes first. Keep
+  adjacent text clear of connectors. Use vertical layouts on phones.
+* A fenced `svg` begins with a viewBox. The incremental parser accepts
+  title, desc, g, rect, circle, ellipse, line, polygon, polyline, path,
+  text and tspan. For fill and stroke use ink, muted, surface, line, soft,
+  accent, success, warning or none. Console resolves semantic colors
+  before export. Limit a diagram to 480 elements, 12 levels and 48,000
+  characters. No scripts, styles, URLs, external fonts, HTML or events.
+* A fenced `mermaid` supports flowcharts, sequences, state, class and ER
+  diagrams through beautiful-mermaid. Avoid custom styles, directives,
+  links and HTML. Layout starts at the closing fence. The worker limits
+  each graph to 160 lines, 12,000 characters and six seconds. Rendered
+  output is sanitized and displayed as an image. Source is always text.
+* Interactive forms and controls continue to use the A2UI v1.0 catalog.
+
+## Private browser deployment
+
+The Console displays web page content from the persistent Chrome profile.
+The Agent keeps using the Playwright CDP relay. The private HTTPS origin
+and its existing `/v1/console/` proxy carry the new route. No browser
+password, remote desktop login, CDP URL or additional listener is sent
+to the phone. This gives Console users access to the logged-in profile.
+Only enable the integration on an origin restricted to trusted devices.
+
+The two Compose files are overlays for **different projects**. Use the
+same pinned Personal Agent release image for both. The matching
+[standalone browser project](https://github.com/wbw1537/My_Server/tree/main/services/agent-browser)
+must already exist. Preserve its profile, environment, egress proxy and
+internal network. The host needs a private socket directory. For the
+standard UID mapping, install the following tmpfiles.d rule and create the
+directory before starting either project.
+
+```text
+d /run/homeview-browser 0700 10001 10001 -
+```
+
+1. Add [agent-browser-console.compose.yml](../deploy/agent-browser-console.compose.yml)
+   last in the standalone browser project. It runs the new relay in Chrome's
+   network namespace, retaining internal CDP port 9223 and removing the
+   LAN mapping on 4187. Use Compose with `!reset` support. Keep the
+   original Selkies credentials protected for rollback.
+2. Add [debian-browser-console.compose.yml](../deploy/debian-browser-console.compose.yml)
+   after the personal-agent sandbox overlay. It includes the sandbox
+   browser network binding and mounts the socket read-only in the Agent.
+   The Agent runs without browser UI when `HOMEVIEW_BROWSER_SOCKET` is unset.
+3. Validate merged configurations with `docker compose config --quiet`.
+   Confirm no public UI or CDP mapping, and matching UID 10001 access
+   to the socket. Roll out the browser relay, then the Agent. Verify
+   the private Console can view a benign page and select a tab. Take
+   control, confirm automation disconnects, then return control and
+   reconnect Playwright. Check that the previous LAN port is closed.
+4. To roll back, restore the preceding Compose lists and pinned images
+   for both projects. The old browser UI will require Basic Auth again.
+
+Use the **远程浏览器** card or **更多 → 远程浏览器** to open the read-only
+viewer in a new browser tab. The same-origin `/browser` page uses the Console
+session and leaves the conversation in its original tab. Choose the remote
+tab by host. The live viewer
+refreshes JPEG frames at most twice a second. Tap **接管** for click,
+scroll, text and keyboard controls. It disconnects existing Playwright
+sockets and prevents new attachments. Interrupted Playwright commands
+may need to be retried after **交还控制**. This does not stop unrelated
+tools or scripts already running inside a website. An abandoned control
+lease expires after 60 seconds without a viewer heartbeat.
+
+The relay accepts typed actions through a private Unix socket. The HTTP
+route requires a Console cookie, an allowed Origin and same-origin Fetch
+Metadata. Model text alone can show a link but cannot authorize a
+snapshot. Automatic previews require recent relay activity since the
+turn began. Common password, login, OTP, payment and embedded frames are
+suppressed heuristically. Sensitive content on other pages can still
+appear. Previews stay in client memory for up to two minutes. Manual
+control suppresses automatic previews. The selected viewer continues to
+receive transient frames during control. No frames, form input or
+browser credentials enter conversation history, telemetry or model context
+through this feature.

@@ -1,8 +1,10 @@
+import { browserLink, newTab } from './links.ts';
 import { createElement as element, type ReactNode } from 'react';
 
-type CodeRenderer = (code: string, language: string, key: number) => ReactNode;
+type CodeRenderer = (code: string, language: string, key: number, closed: boolean) => ReactNode;
 
 function safeLink(destination: string) {
+  if (destination === browserLink.href) return destination;
   if (!/^https?:\/\//i.test(destination) || /[\s\p{Cc}]/u.test(destination)) return;
   try {
     const url = new URL(destination);
@@ -26,7 +28,7 @@ function inline(text: string, insideLink = false, depth = 0): ReactNode[] {
     } else if (label && !image && !insideLink) {
       const href = safeLink(destination.replace(/^<|>$/g, ''));
       const children = inline(label, true, depth + 1);
-      result.push(href ? element('a', { key, href, target: '_blank', rel: 'noopener noreferrer' }, children) : children);
+      result.push(href ? element('a', { key, href, ...newTab }, children) : children);
     } else if (mark) {
       const children = inline(emphasis, insideLink, depth + 1);
       result.push(mark.length === 3 ? element('strong', { key }, element('em', null, children))
@@ -106,8 +108,9 @@ function blocks(lines: string[], renderCode: CodeRenderer, depth = 0): ReactNode
       const close = new RegExp('^ {0,3}' + code[1][0] + '{' + code[1].length + ',}[ \\t]*$');
       const content: string[] = [];
       while (index < lines.length && !close.test(lines[index])) content.push(lines[index++]);
-      if (index < lines.length) index++;
-      result.push(renderCode(content.join('\n'), code[2].trim().split(/\s+/, 1)[0], start));
+      const closed = index < lines.length;
+      if (closed) index++;
+      result.push(renderCode(content.join('\n'), code[2].trim().split(/\s+/, 1)[0], start, closed));
     } else if (title) {
       result.push(element('h' + title[1].length, { key: start }, inline(title[2].replace(/(?:^|[ \t]+)#+[ \t]*$/, '').trim())));
     } else if (quote.test(line)) {

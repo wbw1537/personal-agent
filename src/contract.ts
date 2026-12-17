@@ -214,7 +214,7 @@ export type Output = {
   a2ui?: A2uiAgentMessage[]; usage?: TurnUsage; superseded?: true;
 };
 export type TurnStreamEvent =
-  | { type: 'meta'; turnId: string; principalId: string; sessionId: string; replyModes: string[] }
+  | { type: 'meta'; turnId: string; principalId: string; sessionId: string; replyModes: string[]; diagrams?: string[]; startedAt?: number }
   | { type: 'status'; phase: 'queued' | 'thinking' | 'tool_start' | 'tool_end'; tool?: string; isError?: boolean;
     summary?: string; durationMs?: number }
   | { type: 'tool_preamble'; text: string }
@@ -227,11 +227,12 @@ export type TurnStreamEvent =
   | { type: 'speech_cancel' }
   | { type: 'superseded'; output: Output };
 export type ConsoleBootstrap = Pick<ModelPool, 'presets' | 'routes'> & {
-  principalId: string; audioEnabled: boolean; runtimeAccess?: boolean;
+  principalId: string; audioEnabled: boolean; browser?: boolean; runtimeAccess?: boolean;
   timezone: string; lifecycle: 'episode' | 'timeline'; models: ModelPool['catalog'];
   a2ui: { version: typeof A2UI_PROTOCOL_VERSION; catalogId: string };
 };
 export type ConsoleMessage = {
+  diagrams?: string[];
   id: string; role: 'user' | 'assistant'; text: string; timestamp: number;
   source?: string; model?: string; thinkingLevel?: Turn['thinkingLevel'];
   toolCalls?: { id: string; name: string; summary: string; isError: boolean }[];

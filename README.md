@@ -610,7 +610,12 @@ a consistent pre-upgrade database backup if reverting the software. The old
 
 ### Runtime output formats
 
-Runtime seeds `formats.json` with `{"default":["markdown","a2ui"]}`. Text
+See the [Console guide](docs/console.md) for mobile controls, diagram
+examples and the two private browser overlays. Existing Runtime settings
+survive upgrades. Enable the new diagram names in the Console list to
+use them in an existing installation.
+
+Runtime seeds `formats.json` with `{"default":["markdown","a2ui","svg","mermaid"]}`. Text
 is always available. From either QQ or Console ask the Agent to read
 `formats.json`, edit `/workspace/.agent/formats.json`, check, submit and
 read back the result. For example, to keep Console cards and use plain
@@ -618,13 +623,13 @@ text on QQ, publish this file.
 
 ```json
 {
-  "default": ["markdown", "a2ui"],
+  "default": ["markdown", "a2ui", "svg", "mermaid"],
   "overrides": { "qq": [] }
 }
 ```
 
 Each override replaces the entire default list. Remove it to inherit again.
-Allowed names are `text`, `markdown` and `a2ui`, once each. An empty list
+Allowed names are `text`, `markdown`, `a2ui`, `svg` and `mermaid`, once each. An empty list
 requests plain text. Unknown keys, duplicate entries and unimplemented
 formats fail validation. The server intersects each list with the client
 capabilities and reply modes.
@@ -632,7 +637,7 @@ capabilities and reply modes.
 | Override | v1 client | Available presentation |
 | --- | --- | --- |
 | `qq` | AstrBot `astrbot-qq-official` or `astrbot-qq` | Text, Markdown in the text stream |
-| `console` | `web-console` | Text, Markdown, A2UI v1.0 |
+| `console` | `web-console` | Text, Markdown, SVG, Mermaid, A2UI v1.0 |
 | `homeview` | HomeView group on temporary/preview turns, desktop surfaces and legacy actions | Text, A2UI overlay |
 
 `runtime status` shows published `formats`, the `supportedFormats` matrix

@@ -1,9 +1,12 @@
+import { Icon } from './Icon.tsx';
+import { BrowserContext, BrowserViewer, useBrowser } from './Browser.tsx';
 import { McpCredential } from './McpCredential.tsx';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useA2uiSurfaces } from './a2ui.tsx';
+import { browserLink } from './links.ts';
 import { episodePage, HttpError, json, jsonPost, request, type A2uiActionMessage, type Auth, type Episode, type Message, type Proactive } from './api.ts';
 import { usesPlan, retainThinking, turnSelection, type Bootstrap, type ThinkingLevel } from './models.ts';
-import { Brand, clockFor, Composer, EpisodeSection, Icon, MessageView, Notification } from './presentation.tsx';
+import { Brand, clockFor, Composer, EpisodeSection, ModelPicker, MessageView, Notification } from './presentation.tsx';
 import { readTurnEvents, type Status } from './sse.ts';
 import { useVoice } from './voice.ts';
 
@@ -80,7 +83,18 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
   const [loadError, setLoadError] = useState(false);
   const [historyError, setHistoryError] = useState(false);
   const [live, setLive] = useState<Entry[]>([]);
-  const [draft, setDraft] = useState('');
+  const [draft, setDraft] = useState(() => {
+    try { return sessionStorage.getItem('console-draft') ?? ''; } catch { return ''; }
+  });
+  const settings = useRef<HTMLDialogElement>(null);
+  const [showLatest, setShowLatest] = useState(false);
+  const browser = useBrowser(!!bootstrap?.browser);
+  useEffect(() => {
+    try {
+      if (draft) sessionStorage.setItem('console-draft', draft);
+      else sessionStorage.removeItem('console-draft');
+    } catch { /* Private browsing may disable storage. */ }
+  }, [draft]);
   const [model, setModel] = useState('');
   const [thinking, setThinking] = useState<ThinkingLevel | ''>('');
   const [feedback, setFeedback] = useState('');
@@ -177,7 +191,24 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
       if (follow.current) scroller.scrollTop = scroller.scrollHeight;
     });
     resize.observe(scroller);
-    return () => resize.disconnect();
+    if (scroller.firstElementChild) resize.observe(scroller.firstElementChild);
+    const screen = window.visualViewport;
+    const shell = scroller.parentElement!;
+    function fit() {
+      if (!screen || screen.scale !== 1) return;
+      shell.style.height = screen.height + 'px';
+      shell.style.top = screen.offsetTop + 'px';
+    }
+    fit();
+    screen?.addEventListener('resize', fit);
+    screen?.addEventListener('scroll', fit);
+    document.addEventListener('visibilitychange', fit);
+    return () => {
+      resize.disconnect();
+      screen?.removeEventListener('resize', fit);
+      screen?.removeEventListener('scroll', fit);
+      document.removeEventListener('visibilitychange', fit);
+    };
   }, []);
 
   async function loadEarlier() {
@@ -211,6 +242,7 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     setLoggingOut(true);
     try {
       await request(authPath, { method: 'DELETE', signal });
+      try { sessionStorage.removeItem('console-draft'); } catch { /* Storage disabled. */ }
       if (!signal.aborted) locked();
     } catch (error) {
       if (!signal.aborted) reportError(error, '退出失败');
@@ -250,6 +282,7 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     if (!a2uiAction) setDraft('');
     setFeedback('');
     follow.current = true;
+    setShowLatest(false);
     const timestamp = Date.now();
     setLive(previous => [...previous,
       { kind: 'message', message: { id: 'user-' + sequence, role: 'user', text, timestamp } },
@@ -272,7 +305,7 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
         signal.throwIfAborted();
         switch (event.type) {
           case 'meta':
-            update(id, message => ({ ...message, turnId: event.turnId }));
+            update(id, message => ({ ...message, turnId: event.turnId, diagrams: event.diagrams, browserSince: event.startedAt }));
             break;
           case 'status':
             update(id, message => updateTools(message, event));
@@ -344,19 +377,29 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     surfaces={surfaces.get(message.id)} />,
   [clock, bootstrap?.audioEnabled, voice.speaking, voice.speak, surfaces]);
 
-  return <div className="console">
+  return <BrowserContext.Provider value={browser}><div className="console">
     <header className="topbar">
       <Brand />
-      {bootstrap?.runtimeAccess && <McpCredential />}
-      {bootstrap?.chatgpt && <button type="button" className="plan-refresh" disabled={refreshing || active}
-        onClick={refreshModels}>{refreshing ? '正在刷新…' : bootstrap.chatgpt === 'connected'
-          ? '刷新 ChatGPT 模型' : 'ChatGPT 不可用 · 重试'}</button>}
-      {showLogout && <button type="button" className="icon-button logout" aria-label="退出" title="退出"
-        onClick={logout} disabled={loggingOut}><Icon name="logout" /></button>}
+      {bootstrap && <ModelPicker bootstrap={bootstrap} model={model} thinking={thinking} setThinking={setThinking}
+        changeModel={selection => { setModel(selection); setThinking(level => retainThinking(bootstrap, selection, level)); }} />}
+      {(bootstrap?.runtimeAccess || bootstrap?.chatgpt || showLogout || bootstrap?.browser) && <>
+        <button type="button" className="icon-button more" aria-label="更多" aria-haspopup="dialog"
+          onClick={() => settings.current?.showModal()}><Icon name="more" /></button>
+        <dialog ref={settings} className="sheet" aria-label="更多">
+          <div className="sheet-title">更多<button onClick={() => settings.current?.close()}>完成</button></div>
+          {bootstrap?.browser && <a {...browserLink} onClick={() => settings.current?.close()}><Icon name="browser" />远程浏览器</a>}
+          {bootstrap?.runtimeAccess && <McpCredential />}
+          {bootstrap?.chatgpt && <button type="button" disabled={refreshing || active}
+            onClick={refreshModels}><Icon name="refresh" />{refreshing ? '正在刷新…' : bootstrap.chatgpt === 'connected'
+              ? '刷新 ChatGPT 模型' : 'ChatGPT 不可用 · 重试'}</button>}
+          {showLogout && <button type="button" onClick={logout} disabled={loggingOut}><Icon name="logout" />退出</button>}
+        </dialog>
+      </>}
     </header>
     <main ref={viewport} className="viewport" aria-label="对话" onScroll={event => {
       const element = event.currentTarget;
       follow.current = element.scrollHeight - element.scrollTop - element.clientHeight < 90;
+      setShowLatest(!follow.current);
     }}>
       <div className="conversation">
         {loading && <p className="load-status" role="status">加载中…</p>}
@@ -376,13 +419,17 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
           : <Notification key={'notice-' + entry.event.id} event={entry.event} clock={clock} />)}
       </div>
     </main>
-    {bootstrap ? <Composer bootstrap={bootstrap} draft={draft} setDraft={setDraft} model={model}
-      changeModel={selection => { setModel(selection); setThinking(level => retainThinking(bootstrap, selection, level)); }}
-      thinking={thinking} setThinking={setThinking} active={active} submit={submit}
+    <div className="composer-dock">
+    {showLatest && <button className="latest" aria-label="回到最新消息" onClick={() => {
+      const element = viewport.current;
+      if (element) element.scrollTop = element.scrollHeight;
+    }}>↓</button>}
+    {bootstrap ? <Composer bootstrap={bootstrap} draft={draft} setDraft={setDraft} model={model} active={active} submit={submit}
       record={() => { setFeedback(''); void voice.record(); }} recording={voice.recording}
       feedback={draft.length > 32_000 ? '消息过长' : feedback} />
       : feedback && <p className="feedback load-status" role="status">{feedback}</p>}
-  </div>;
+    </div>
+  </div></BrowserContext.Provider>;
 }
 
 export function App() {
@@ -403,6 +450,7 @@ export function App() {
     return () => controller.abort();
   }, [attempt]);
 
+  if (auth === 'unlocked' && location.pathname === browserLink.href) return <BrowserViewer locked={locked} />;
   if (auth === 'unlocked') return <Console locked={locked} showLogout={!trustedLan} />;
   if (auth === 'locked') return <Unlock unlocked={() => setAuth('unlocked')} />;
   return <main className="unlock">

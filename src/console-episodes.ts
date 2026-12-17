@@ -53,14 +53,29 @@ function userTurn(id: string, timestamp: number, text: string): ConsoleTurn {
     ...(level.success && { thinkingLevel: level.data }) };
 }
 
-function transcriptTurn(entry: Transcript): ConsoleTurn {
-  return entry.role === 'user' ? userTurn(entry.entry_id, entry.timestamp, entry.text)
-    : { id: entry.entry_id, timestamp: entry.timestamp, role: 'assistant', text: visibleText(entry.text) };
+function recordedDiagrams(text: string) {
+  return splitTurnEnvelope(text).meta.output_formats?.split(',').filter(f => f === 'svg' || f === 'mermaid');
+}
+
+function transcriptTurns(entries: Transcript[]) {
+  let diagrams: string[] | undefined;
+  const turns: ConsoleTurn[] = [];
+  for (const entry of entries) {
+    if (entry.role === 'user') {
+      diagrams = recordedDiagrams(entry.text);
+      turns.push(userTurn(entry.entry_id, entry.timestamp, entry.text));
+    } else {
+      turns.push({ id: entry.entry_id, timestamp: entry.timestamp, role: 'assistant',
+        ...(diagrams && { diagrams }), text: visibleText(entry.text) });
+    }
+  }
+  return turns.filter(turn => turn.text);
 }
 
 function parseTurns(entries: readonly unknown[]) {
   const turns: ConsoleTurn[] = [];
   let reply: ConsoleTurn | undefined;
+  let diagrams: string[] | undefined;
   const calls = new Map<string, ConsoleToolCall>();
   const a2ui: A2uiAgentMessage[] = [];
   function flush() {
@@ -95,6 +110,7 @@ function parseTurns(entries: readonly unknown[]) {
       const turn = userTurn(entry.id, timestamp, text);
       if (turn.text) {
         flush();
+        diagrams = recordedDiagrams(text);
         turns.push(turn);
       }
       continue;
@@ -102,7 +118,7 @@ function parseTurns(entries: readonly unknown[]) {
     if (message.stopReason === 'error' || message.stopReason === 'aborted') continue;
     const visible = visibleText(text);
     const combined = [reply?.text, visible].filter(Boolean).join('\n\n');
-    reply = { id: visible || !reply ? entry.id : reply.id, role: 'assistant',
+    reply = { ...(diagrams && { diagrams }), id: visible || !reply ? entry.id : reply.id, role: 'assistant',
       text: combined, timestamp: visible || !reply ? timestamp : reply.timestamp };
     for (const block of blocks) {
       if (block?.type !== 'toolCall' || typeof block.id !== 'string' || typeof block.name !== 'string') continue;
@@ -142,7 +158,7 @@ export function consoleEpisodeReader(memory: MemoryManager, bootstrap: ConsoleRe
           ?? (directory ? await readEpisodeFile(directory, principal, episode) : []);
         const fromBranch = parseTurns(branch);
         const turns = fromBranch.length ? fromBranch
-          : memory.readEpisodeTranscripts(principal, episode.episode_id, 200).map(transcriptTurn).filter(turn => turn.text);
+          : transcriptTurns(memory.readEpisodeTranscripts(principal, episode.episode_id, 200));
         return { ...record, turns };
       }));
       const hasMore = rows.length > limit;

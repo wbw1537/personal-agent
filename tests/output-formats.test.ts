@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { turnInput, type Turn } from '../src/contract.js';
 import { fixtureRunner } from '../src/fixture.js';
-import { formatSettings, resolveOutput } from '../src/output-formats.js';
+import { diagramGuidance, formatSettings, resolveOutput } from '../src/output-formats.js';
 import { formatTurnEnvelope, splitTurnEnvelope } from '../src/turn.js';
 
 const qq = turnInput.parse({ version: 1, sessionId: 'astrbot-' + 'a'.repeat(64), originSurfaceId: 'astrbot-qq-official',
@@ -12,7 +12,7 @@ const homeview: Turn = { ...consoleTurn, request: 'temporary', sessionId: 'desk'
 
 test('the delivery mode, adapter and published preference jointly select reply formats', () => {
   assert.deepEqual(resolveOutput(qq), { channel: 'qq', formats: ['text', 'markdown'] });
-  assert.deepEqual(resolveOutput(consoleTurn), { channel: 'console', formats: ['text', 'markdown', 'a2ui'] });
+  assert.deepEqual(resolveOutput(consoleTurn), { channel: 'console', formats: ['text', 'markdown', 'a2ui', 'svg', 'mermaid'] });
   assert.deepEqual(resolveOutput({ ...consoleTurn, replyModes: ['speech'] }).formats, ['text']);
   assert.deepEqual(resolveOutput({ ...homeview, replyModes: ['text', 'speech'] }).formats, ['text', 'a2ui']);
   assert.deepEqual(resolveOutput({ ...consoleTurn, trigger: { source: 'ha', kind: 'test', quietHours: false } }).formats, ['text']);
@@ -56,4 +56,19 @@ test('image-only and captioned QQ turns use bounded inline images without URLs i
   }
   const big = { ...image, data: Buffer.concat([Buffer.from(image.data,'base64'), Buffer.alloc(2 * 1024 * 1024)]).toString('base64') };
   assert.ok(!turnInput.safeParse({ ...raw, images: [big, big] }).success);
+});
+
+test('diagram guidance follows delivery, including literal source and type-specific overrides', () => {
+  const output = resolveOutput(consoleTurn, { default: ['svg', 'mermaid'], overrides: { console: ['svg'] } });
+  const prompt = formatTurnEnvelope(consoleTurn, 'owner', undefined, new Date(), undefined, output, true);
+  assert.doesNotMatch(prompt, /fenced svg/);
+  const guide = diagramGuidance(output.formats);
+  assert.match(guide, /fenced svg/);
+  assert.match(guide, /literal source/);
+  assert.match(prompt, /远程浏览器/);
+  assert.doesNotMatch(guide, /mermaid/);
+  for (const turn of [qq, homeview, { ...consoleTurn, replyModes: ['text','speech'] as Turn['replyModes'] }]) {
+    assert.equal(diagramGuidance(resolveOutput(turn).formats), '');
+    assert.doesNotMatch(formatTurnEnvelope(turn, 'owner'), /fenced svg|mermaid|远程浏览器/);
+  }
 });

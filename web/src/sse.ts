@@ -10,7 +10,7 @@ export type Status = {
 };
 
 export type TurnEvent =
-  | { type: 'meta'; turnId: string }
+  | { type: 'meta'; turnId: string; diagrams?: string[]; startedAt?: number }
   | Status
   | { type: 'text_delta'; delta: string }
   | { type: 'a2ui'; messages: A2uiAgentMessage[] }

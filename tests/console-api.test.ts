@@ -286,6 +286,7 @@ test('console episodes read the saved branch and fallback transcripts without in
   let modelRequests = 0;
   const model = await modelFixture(t, (body, res) => {
     modelRequests++;
+    assert.match(JSON.stringify(body.messages), /diagram_guidance: .*fenced svg/);
     const call = body.messages.at(-1)?.role === 'user'
       ? { name: 'codemode', arguments: { code: '/* fixture secret comment */ return await tools.mcp__knowledge__knowledge_overview({});' } }
       : undefined;
@@ -300,9 +301,13 @@ test('console episodes read the saved branch and fallback transcripts without in
   const first = await piRunner(env);
   t.after(() => first.close?.());
   const firstBase = await listen(t, agentServer(first, token, undefined, { defaultPrincipal: principal }));
-  const turn = await postTurn(firstBase, { text: 'Check knowledge', model: 'homeview-compatible/console-fixture', thinkingLevel: 'off' },
+  const turn = await postTurn(firstBase, { sessionId: 'web-console', text: 'Check knowledge', model: 'homeview-compatible/console-fixture', thinkingLevel: 'off' },
     { ...bearer, Accept: 'text/event-stream' });
-  const statuses = sseEvents(await turn.text(), 'status');
+  const stream = await turn.text();
+  const [meta] = sseEvents(stream, 'meta');
+  assert.deepEqual(meta.diagrams, ['svg', 'mermaid']);
+  assert.ok(meta.startedAt > 0);
+  const statuses = sseEvents(stream, 'status');
   const started = statuses.find(event => event.phase === 'tool_start' && event.tool === 'codemode');
   const ended = statuses.find(event => event.phase === 'tool_end' && event.tool === 'codemode');
   assert.equal(started.summary, 'knowledge_overview');
@@ -347,7 +352,8 @@ test('console episodes read the saved branch and fallback transcripts without in
   assert.equal(page.episodes[0].turn_count, 1);
   const [user, assistant] = page.episodes[0].turns;
   assert.deepEqual({ role: user.role, text: user.text, model: user.model, source: user.source, thinkingLevel: user.thinkingLevel },
-    { role: 'user', text: 'Check knowledge', model: 'homeview-compatible/console-fixture', source: 'homeview:desk', thinkingLevel: 'off' });
+    { role: 'user', text: 'Check knowledge', model: 'homeview-compatible/console-fixture', source: 'homeview:web-console', thinkingLevel: 'off' });
+  assert.deepEqual(assistant.diagrams, ['svg', 'mermaid']);
   assert.equal(assistant.text, 'Knowledge checked.');
   assert.deepEqual(assistant.toolCalls, [{ id: 'console_call', name: 'codemode', summary: started.summary, isError: false }]);
   assert.doesNotMatch(JSON.stringify(page), /<turn_meta>|episode_bootstrap|homeview_state|homeview_inbox|private tool payload|fixture secret|jsonl_path/);
@@ -480,4 +486,23 @@ test('trusted-lan console auth admits same-origin LAN browsers without tokens wh
   // Origin-free Bearer clients remain unaffected.
   assert.equal((await postTurn(base, { text: 'bearer', principalId: 'other-client' }, bearer)).status, 200);
   assert.deepEqual(seen, [principal, 'other-client']);
+});
+
+test('browser access requires Console cookie and origin and validates action before contacting its private socket', async t => {
+  const origin = 'https://console.lan:4443';
+  const base = await listen(t, agentServer(async () => ({ version: 1, text: '' }), token, undefined, {
+    allowedOrigins: origin, consoleAuthMode: 'trusted-lan', browserSocket: join(await tempDir(t), 'offline.sock'),
+  }));
+  const auth = await fetch(base + '/v1/console/auth');
+  const Cookie = auth.headers.get('set-cookie')!.split(';')[0]!;
+  const post = (headers: Record<string,string>, input: object = { action: 'view' }) =>
+    fetch(base + '/v1/console/browser', { method: 'POST', headers: { ...jsonHeaders, ...headers }, body: JSON.stringify(input) });
+  const headers = { Origin: origin, Cookie, 'Sec-Fetch-Site': 'same-origin' };
+  assert.equal((await post({ ...headers, ...bearer })).status, 403);
+  assert.equal((await post({ ...headers, Cookie: '' })).status, 403);
+  assert.equal((await post({ ...headers, Origin: 'https://elsewhere.invalid' })).status, 403);
+  assert.equal((await post({ ...headers, 'Sec-Fetch-Site': 'same-site' })).status, 403);
+  assert.equal((await post(headers, { action: 'view', url: 'https://example.org' })).status, 400);
+  assert.equal((await post(headers, { action: 'click', target: 'page', x: 2, y: 0 })).status, 400);
+  assert.equal((await post(headers)).status, 503);
 });

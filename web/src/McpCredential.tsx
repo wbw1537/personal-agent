@@ -1,3 +1,4 @@
+import { Icon } from './Icon.tsx';
 import { useRef, useState, type FormEvent } from 'react';
 import { json, jsonPost } from './api.ts';
 
@@ -29,13 +30,9 @@ export function McpCredential() {
   }
 
   return <>
-    <button className="icon-button credential-open" type="button" aria-label="MCP 凭据" title="MCP 凭据" aria-haspopup="dialog" disabled={busy}
+    <button type="button" aria-label="MCP 凭据" title="MCP 凭据" aria-haspopup="dialog" disabled={busy}
       onClick={() => { setNotice(''); dialog.current?.showModal(); }}>
-      <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none"
-        stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M14 14a6 6 0 1 0-4-4L3 17v4h4v-3h3v-2z" />
-        <circle cx="16.5" cy="7.5" r="1" />
-      </svg>
+      <Icon name="key" />MCP 凭据
     </button>
     <dialog ref={dialog} className="credential" aria-label="MCP 凭据" onClose={e => e.currentTarget.querySelector("form")?.reset()}>
       <form onSubmit={save} autoComplete="off">

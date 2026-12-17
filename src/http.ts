@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { browserCommand, browserRequest } from './browser.js';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { compactInput, defaultAgentPrincipal, principalPattern, triggerInput, turnInput,
@@ -186,7 +187,7 @@ function outboxStream(store: AutomationStore) {
 type AutomationOptions = {
   triggerToken?: string; defaultPrincipal?: string; schedulerTickMs?: number; automation?: AutomationStore;
   sseTurnTimeoutMs?: number; jsonTurnTimeoutMs?: number; subagentTimeoutMs?: number;
-  allowedOrigins?: string; consoleDir?: string; consoleAuthMode?: ConsoleAuthMode;
+  browserSocket?: string; allowedOrigins?: string; consoleDir?: string; consoleAuthMode?: ConsoleAuthMode;
 };
 
 export function parseSseTurnTimeoutMs(value: string | number = 90_000) {
@@ -233,6 +234,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
   const consoleAuthMode = parseConsoleAuthMode(options.consoleAuthMode ?? process.env.HOMEVIEW_CONSOLE_AUTH_MODE, allowedOrigins);
   const httpsOrigin = [...allowedOrigins].some(origin => origin.startsWith('https:'));
   const sessions = new ConsoleSessionStore(defaultPrincipal);
+  const browserSocket = options.browserSocket ?? process.env.HOMEVIEW_BROWSER_SOCKET;
   const serveConsole = consoleStatic(options.consoleDir ?? (process.env.HOMEVIEW_CONSOLE_DIR || undefined));
   const store = run.automation ?? options.automation ?? new AutomationStore();
   const events = outboxStream(store);
@@ -273,10 +275,11 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     const isTurn = req.method === 'POST' && req.url === '/v1/turn';
     const isConsoleAuth = path === '/v1/console/auth';
     const isCredential = path === '/v1/console/mcp-credentials' && req.method === 'POST';
+    const isBrowser = req.method === 'POST' && req.url === '/v1/console/browser';
     const isBootstrap = req.method === 'GET' && path === '/v1/console/bootstrap';
     const isEpisodes = req.method === 'GET' && path === '/v1/console/episodes';
     const audioPath = isAudioPath(req.url) ? req.url : undefined;
-    if (!isOutbox && !outboxAudioId && !isCompact && !isTurn && !isConsoleAuth && !isCredential && !isBootstrap && !isEpisodes
+    if (!isBrowser && !isOutbox && !outboxAudioId && !isCompact && !isTurn && !isConsoleAuth && !isCredential && !isBootstrap && !isEpisodes
       && !(audioPath && req.method === 'POST')) {
       try {
         if (await serveConsole(req, res, path)) return;
@@ -348,6 +351,17 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     // The trusted LAN admits both the Console and sender-checked QQ turns.
     // Identity comes from the ingress, never from a client-supplied principal or surface.
     const runtimeAccess = Boolean(run.resources && trustedLanAuth);
+    if (isBrowser) {
+      if (!browserSocket) return json(res, 404, { error: 'Unavailable' });
+      if (!cookieSession || !origin || !cookie.id || fetchSite !== 'same-origin') return json(res, 403, { error: 'Console session required' });
+      if (req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'JSON required' });
+      const command = browserCommand.safeParse(await body(req, true, 8192).catch(() => null));
+      if (!command.success) return json(res, 400, { error: 'Invalid browser action' });
+      try {
+        const result = await browserRequest(browserSocket, hash(cookie.id).toString('hex'), command.data);
+        return json(res, result.status, result.data);
+      } catch { return json(res, 503, { error: 'Browser unavailable' }); }
+    }
     if (isCredential) {
       if (!runtimeAccess || !run.resources || !origin) return json(res, 403, { error: 'Trusted LAN required' });
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'JSON required' });
@@ -362,7 +376,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       if (!run.console) return json(res, 503, { error: 'Console unavailable' });
       const { timezone, lifecycle, models, presets, routes, a2ui } = run.console.bootstrap;
       const bootstrap: ConsoleBootstrap = {
-        ...(runtimeAccess && { runtimeAccess: true }),
+        ...(runtimeAccess && { runtimeAccess: true }), ...(browserSocket && defaultPrincipalAuth && { browser: true }),
         principalId: defaultPrincipal, timezone, lifecycle,
         audioEnabled: Boolean(audio), models, presets, routes, a2ui };
       if (plan) {

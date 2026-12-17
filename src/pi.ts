@@ -33,7 +33,7 @@ import { abortError, AgentTurnError, ModelSelectionError, formatSubagentEnvelope
   resolveReplyModes } from './turn.js';
 import { toolSummary } from './tool-summary.js';
 import { createMcpLimiters, homeviewMcpExtension, loadMcpConfigFromEnv, McpInvoker } from './mcp.js';
-import { resolveOutput } from './output-formats.js';
+import { diagramGuidance, resolveOutput } from './output-formats.js';
 import { Resources } from './runtime.js';
 import { readDraft } from './runtime-files.js';
 import { ExternalMcp } from './runtime-mcp.js';
@@ -182,7 +182,9 @@ function toolPreamble(tool: string) {
 function emitMeta(current: Delivery, principal: string) {
   if (!current.onEvent) return;
   emit(current, { type: 'meta', turnId: randomUUID(), principalId: principal, sessionId: current.turn.sessionId,
-    replyModes: resolveReplyModes(current.turn) });
+    replyModes: resolveReplyModes(current.turn),
+    ...(current.presentation.channel === 'console' && { startedAt: Date.now(),
+      diagrams: current.presentation.formats.filter(f => f === 'svg' || f === 'mermaid') }) });
 }
 
 function deliveryOutput(current: Delivery): Output {
@@ -509,7 +511,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     catch { /* Keep observation errors out of Pi. */ }
     const presentation = resolveOutput(turn, principal === defaultPrincipal ? resources?.formats : undefined);
     return { turn, signal, presentation,
-      envelope: formatTurnEnvelope(turn, principal, env.HOMEVIEW_TIMEZONE, undefined, routed, presentation),
+      envelope: formatTurnEnvelope(turn, principal, env.HOMEVIEW_TIMEZONE, undefined, routed, presentation, Boolean(env.HOMEVIEW_BROWSER_SOCKET)),
       output: { version: 1, text: '' }, model: routed, telemetry, onEvent };
   }
 
@@ -821,11 +823,18 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       // Attach the catalog only to the current model input. Do not save a copy
       // with every visual turn or carry it into the next QQ request.
       pi.on('context', ({ messages }) => {
-        if (!permitted()?.presentation.formats.includes('a2ui')) return;
+        const formats = permitted()?.presentation.formats;
+        if (!formats) return;
+        const diagrams = diagramGuidance(formats);
+        const guidance = [
+          formats.includes('a2ui') && 'a2ui_protocol: ' + renderA2uiGuidance,
+          diagrams && 'diagram_guidance: ' + diagrams,
+        ].filter(Boolean).join('\n');
+        if (!guidance) return;
         const user = messages.slice().reverse().find(message => message.role === 'user');
         if (!user) return;
         const guide = (text: string) => text.replace('\n</turn_meta>', () =>
-          '\na2ui_protocol: ' + renderA2uiGuidance + '\n</turn_meta>');
+          '\n' + guidance + '\n</turn_meta>');
         user.content = typeof user.content === 'string' ? guide(user.content)
           : user.content.map(part => part.type === 'text' ? { ...part, text: guide(part.text) } : part);
         return { messages };
