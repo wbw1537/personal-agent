@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { desktopFile, desktopStream } from './browser-desktop.js';
 import { browserCommand, browserRequest } from './browser.js';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -288,6 +289,17 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     const outboxAudioId = req.method === 'GET' ? /^\/v1\/events\/([a-f0-9-]{1,80})\/audio$/.exec(path)?.[1] : undefined;
     const isCompact = req.method === 'POST' && path === '/v1/compact';
     const isTurn = req.method === 'POST' && req.url === '/v1/turn';
+    if (path.startsWith('/browser/')) {
+      if (!browserSocket || req.method !== 'GET') return json(res, 404, { error: 'Unavailable' });
+      const site = req.headers['sec-fetch-site'];
+      if (site === 'cross-site' || site === 'same-site' || req.headers.authorization !== undefined)
+        return json(res, 403, { error: 'Forbidden' });
+      if (!sessions.authenticate(consoleCookie(req.headers, httpsOrigin).id)) {
+        if (path === '/browser/') return res.writeHead(302, { Location: '/browser', 'Cache-Control': 'no-store' }).end();
+        return json(res, 401, { error: 'Console session required' });
+      }
+      return desktopFile(req, res, { socketPath: browserSocket });
+    }
     const isPush = path === '/v1/console/push' && ['GET', 'POST', 'DELETE'].includes(req.method ?? '');
     const isConsoleAuth = path === '/v1/console/auth';
     const isCredential = path === '/v1/console/mcp-credentials' && req.method === 'POST';
@@ -400,7 +412,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       const command = browserCommand.safeParse(await body(req, true, 8192).catch(() => null));
       if (!command.success) return json(res, 400, { error: 'Invalid browser action' });
       try {
-        const result = await browserRequest(browserSocket, hash(cookie.id).toString('hex'), command.data);
+        const result = await browserRequest(browserSocket, command.data);
         return json(res, result.status, result.data);
       } catch { return json(res, 503, { error: 'Browser unavailable' }); }
     }
@@ -541,6 +553,20 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
         });
       }
     }
+  });
+  if (browserSocket) server.on('upgrade', (req, socket, head) => {
+    const address = server.address();
+    const id = consoleCookie(req.headers, httpsOrigin).id;
+    if (!address || typeof address === 'string' || req.headers.host !== '127.0.0.1:' + address.port ||
+        !req.headers.origin || !allowedOrigins.has(req.headers.origin) || req.headers.authorization !== undefined ||
+        !sessions.authenticate(id)) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    const check = setInterval(() => { if (!sessions.authenticate(id, false)) socket.destroy(); }, 15_000);
+    socket.once('close', () => clearInterval(check));
+    req.socket.setTimeout(60_000, () => socket.destroy());
+    desktopStream(req, socket, head, { socketPath: browserSocket });
   });
   server.once('listening', () => {
     if (!store.signal.aborted) {

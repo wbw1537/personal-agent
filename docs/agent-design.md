@@ -93,7 +93,11 @@ For an inline card, require both a live browser command and relay activity
 since that command began. Pi sends only the timestamp on tool completion
 so a redacted URL can still qualify. Test unrelated bash commands, discussion
 of agent-browser, a disconnected relay, a second device
-during takeover, a sensitive page, explicit release and history replay.
+during takeover, a sensitive page, disconnect and history replay.
+Use the native Selkies client for the live desktop. Stretching a CDP
+screenshot to the viewport loses resolution and bypasses native input.
+Hold exclusive control for the lifetime of the authenticated stream.
+Thumbnails remain separate from interaction.
 A saved message must never fetch a current screenshot.
 
 ## Finish accepted turns across disconnects

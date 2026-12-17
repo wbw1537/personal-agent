@@ -1,5 +1,5 @@
 import { Icon } from './Icon.tsx';
-import { BrowserContext, BrowserViewer, useBrowser } from './Browser.tsx';
+import { BrowserContext, OpenDesktop, useBrowser } from './Browser.tsx';
 import { CompletionNotifications } from './CompletionNotifications.tsx';
 import { McpCredential } from './McpCredential.tsx';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
@@ -500,7 +500,7 @@ export function App() {
     return () => controller.abort();
   }, [attempt]);
 
-  if (auth === 'unlocked' && location.pathname === browserLink.href) return <BrowserViewer locked={locked} />;
+  if (auth === 'unlocked' && location.pathname === browserLink.href) return <OpenDesktop />;
   if (auth === 'unlocked') return <Console locked={locked} showLogout={!trustedLan} />;
   if (auth === 'locked') return <Unlock unlocked={() => setAuth('unlocked')} />;
   return <main className="unlock">

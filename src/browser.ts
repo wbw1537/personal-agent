@@ -1,22 +1,11 @@
 import { request } from 'node:http';
 import { z } from 'zod';
 
-const point = { x: z.number().min(0).max(1), y: z.number().min(0).max(1) };
-const target = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
-export const browserCommand = z.discriminatedUnion('action', [
-  z.strictObject({ action: z.literal('preview'), since: z.number().int().nonnegative() }),
-  z.strictObject({ action: z.literal('view'), target: target.optional() }),
-  z.strictObject({ action: z.literal('take') }),
-  z.strictObject({ action: z.literal('release') }),
-  z.strictObject({ action: z.literal('click'), target, ...point }),
-  z.strictObject({ action: z.literal('scroll'), target, ...point, dy: z.number().min(-2000).max(2000) }),
-  z.strictObject({ action: z.literal('text'), target, text: z.string().min(1).max(1024) }),
-  z.strictObject({ action: z.literal('key'), target, key: z.enum(['Enter', 'Backspace', 'Tab', 'Escape']) }),
-]);
+export const browserCommand = z.strictObject({ action: z.literal('preview'), since: z.number().int().nonnegative() });
 export type BrowserCommand = z.infer<typeof browserCommand>;
 
 // The only peer is the isolated relay. Never forward URLs, cookies, CDP or headers.
-export function browserRequest(socketPath: string, owner: string, command: BrowserCommand) {
+export function browserRequest(socketPath: string, command: BrowserCommand) {
   return new Promise<{status: number; data: unknown}>((resolve, reject) => {
     const req = request({ socketPath, path: '/', method: 'POST', signal: AbortSignal.timeout(5500) }, res => {
       const chunks: Buffer[] = [];
@@ -32,6 +21,6 @@ export function browserRequest(socketPath: string, owner: string, command: Brows
       });
     });
     req.on('error', reject);
-    req.end(JSON.stringify({ owner, command }));
+    req.end(JSON.stringify(command));
   });
 }

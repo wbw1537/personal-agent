@@ -4,6 +4,8 @@ services:
     image: ${HOMEVIEW_AGENT_IMAGE:?Use the same pinned image as personal-agent}
     user: "10001:10001"
     command: ["node", "dist/browser-relay.js"]
+    # Same protected credentials as Chrome. Only the relay authenticates to loopback.
+    env_file: /etc/homelab/agent-browser/agent-browser.env
     mem_limit: 256m
     volumes:
       - type: bind

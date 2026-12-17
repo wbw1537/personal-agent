@@ -352,7 +352,7 @@ details[open] > summary .icon { transform: rotate(90deg); }
 .credential h2 { font-size: 18px; }
 .credential p { font-size: 14px; color: var(--secondary); }
 .credential label { margin-top: 8px; font-size: 14px; }
-.credential input, .browser-input input {
+.credential input {
   min-width: 0;
   min-height: var(--touch);
   padding-inline: 12px;
@@ -399,7 +399,7 @@ details[open] > summary .icon { transform: rotate(90deg); }
   box-shadow: 0 2px 8px #0001;
 }
 .sheet::backdrop, .viewer::backdrop, .credential::backdrop { background: #0b16324d; }
-.sheet-title, .viewer-bar, .diagram-bar, .browser-card, .browser-input, .selectors label {
+.sheet-title, .viewer-bar, .diagram-bar, .browser-card, .selectors label {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -420,7 +420,7 @@ details[open] > summary .icon { transform: rotate(90deg); }
 .push-state { margin-left: auto; color: var(--secondary); font-size: 14px; }
 .sheet button[aria-checked="true"] .push-state { color: var(--blue); }
 .selectors label + label { margin-top: 4px; }
-.selectors select, .browser-view select {
+.selectors select {
   margin-left: auto;
   border: none;
   background: var(--surface);
@@ -467,7 +467,7 @@ details[open] > summary .icon { transform: rotate(90deg); }
   padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
   border-radius: 0;
 }
-.viewer[open], .browser-view { display: flex; flex-direction: column; }
+.viewer[open] { display: flex; flex-direction: column; }
 .viewer-bar { justify-content: end; padding-inline: 10px; flex: none; }
 .viewer-bar button:last-child { color: var(--blue); }
 .pan { overflow: auto; flex: 1; min-height: 0; overscroll-behavior: contain; }
@@ -489,10 +489,6 @@ details[open] > summary .icon { transform: rotate(90deg); }
 .browser-info small { color: var(--secondary); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; }
 .browser-open { display: flex; align-items: center; gap: 4px; margin-left: auto; flex: none; color: var(--blue); padding-right: 4px; }
 .browser-open .icon { width: 16px; height: 16px; }
-.browser-view select { margin: 0 auto 0 0; min-width: 0; flex: 1; }
-.browser-view p { margin: 4px 12px 10px; color: var(--secondary); font-size: 12px; }
-.browser-input { flex-wrap: wrap; padding: 8px; justify-content: center; }
-.browser-input input { min-width: 0; flex: 1 1 180px; padding: 10px; font-size: 16px; }
 @media (max-width: 639px) {
   .sheet {
     margin: auto 0 0;
@@ -523,5 +519,3 @@ details[open] > summary .icon { transform: rotate(90deg); }
   }
   .send:not(:disabled), .unlock-button { color: #10273a; }
 }
-
-.browser-view { position: fixed; inset: 0; }

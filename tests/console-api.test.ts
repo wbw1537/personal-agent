@@ -497,7 +497,7 @@ test('browser access requires Console cookie and origin and validates action bef
   }));
   const auth = await fetch(base + '/v1/console/auth');
   const Cookie = auth.headers.get('set-cookie')!.split(';')[0]!;
-  const post = (headers: Record<string,string>, input: object = { action: 'view' }) =>
+  const post = (headers: Record<string,string>, input: object = { action: 'preview', since: 0 }) =>
     fetch(base + '/v1/console/browser', { method: 'POST', headers: { ...jsonHeaders, ...headers }, body: JSON.stringify(input) });
   const headers = { Origin: origin, Cookie, 'Sec-Fetch-Site': 'same-origin' };
   assert.equal((await post({ ...headers, ...bearer })).status, 403);

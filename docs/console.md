@@ -75,9 +75,9 @@ available when the renderer cannot display a diagram.
 
 ## Private browser deployment
 
-The Console displays web page content from the persistent Chrome profile.
+The browser link opens the native Selkies desktop for the persistent Chrome profile.
 The Agent keeps using the Playwright CDP relay. The private HTTPS origin
-and its existing `/v1/console/` proxy carry the new route. No browser
+serves the desktop at `/browser/` and the preview API at `/v1/console/browser`. No browser
 password, remote desktop login, CDP URL or additional listener is sent
 to the phone. This gives Console users access to the logged-in profile.
 Only enable the integration on an origin restricted to trusted devices.
@@ -98,39 +98,40 @@ d /run/homeview-browser 0700 10001 10001 -
    last in the standalone browser project. It runs the new relay in Chrome's
    network namespace, retaining internal CDP port 9223 and removing the
    LAN mapping on 4187. Use Compose with `!reset` support. Keep the
-   original Selkies credentials protected for rollback.
+   existing protected CUSTOM_USER and PASSWORD in the browser project.
+   Only the local relay uses them to reach Selkies on loopback port 3000.
+   Keep them out of the Agent service and the client.
 2. Add [debian-browser-console.compose.yml](../deploy/debian-browser-console.compose.yml)
    after the personal-agent sandbox overlay. It includes the sandbox
    browser network binding and mounts the socket read-only in the Agent.
    The Agent runs without browser UI when `HOMEVIEW_BROWSER_SOCKET` is unset.
-3. Validate merged configurations with `docker compose config --quiet`.
-   Confirm no public UI or CDP mapping, and matching UID 10001 access
-   to the socket. Roll out the browser relay, then the Agent. Verify
-   the private Console can view a benign page and select a tab. Take
-   control, confirm automation disconnects, then return control and
-   reconnect Playwright. Check that the previous LAN port is closed.
-4. To roll back, restore the preceding Compose lists and pinned images
-   for both projects. The old browser UI will require Basic Auth again.
+3. On the private Console site, forward WebSocket upgrades only at
+   `/browser/api/websockets`. Preserve the Origin, Cookie, Host override and
+   forwarded scheme used by the Console proxy. See the
+   [private Nginx site](https://github.com/wbw1537/My_Server/blob/main/services/homeview-agent/nginx/homeview-agent-private.conf).
+4. Validate both projects with `docker compose config --quiet` and the site
+   with `nginx -t`. Check socket access, absence of external CDP and 4187
+   mappings, and a working Console session. Roll out the relay, Agent and
+   site together. To revert, restore the previous site, selectors and overlays.
 
-Use the **远程浏览器** card or **更多 → 远程浏览器** to open the read-only
-viewer in a new browser tab. The same-origin `/browser` page uses the Console
-session and leaves the conversation in its original tab. Choose the remote
-tab by host. The live viewer
-refreshes JPEG frames at most twice a second. Tap **接管** for click,
-scroll, text and keyboard controls. It disconnects existing Playwright
-sockets and prevents new attachments. Interrupted Playwright commands
-may need to be retried after **交还控制**. This does not stop unrelated
-tools or scripts already running inside a website. An abandoned control
-lease expires after 60 seconds without a viewer heartbeat.
+Use the **远程浏览器** card or **更多 → 远程浏览器** to open a new tab.
+The `/browser` entry establishes the Console session and navigates to
+`/browser/`. Selkies controls display size, keyboard, mouse and touch.
+Use Chrome's own tabs and address bar. While connected, the desktop has
+exclusive access. Existing automation connections are disconnected and the
+relay blocks new attachments and previews. Close the desktop tab to resume
+automation. Interrupted operations may need a retry. Site scripts and
+unrelated tools continue running. Only grant access to trusted devices.
+Desktop access includes the browser profile and the container desktop.
 
-The relay accepts typed actions through a private Unix socket. The HTTP
-route requires a Console cookie, an allowed Origin and same-origin Fetch
-Metadata. A live Playwright or CDP command and recent relay activity
+The Agent verifies the Console session and the WebSocket Origin. Static
+assets and streams travel through the existing private Unix socket. The
+preview API additionally requires a same-origin POST with an allowed Origin.
+A live Playwright or CDP command and recent relay activity
 since that command started are both required for an inline card.
 History and mentions in text never trigger previews. Common password,
 login, OTP, payment and embedded frames are suppressed heuristically. Sensitive content on other pages can still
 appear. Previews stay in client memory for up to two minutes. Manual
-control suppresses automatic previews. The selected viewer continues to
-receive transient frames during control. No frames, form input or
+control suppresses automatic previews. No frames, form input or
 browser credentials enter conversation history, telemetry or model context
 through this feature.
