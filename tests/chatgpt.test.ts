@@ -189,7 +189,7 @@ test('shared model discovery, owner-only resources, Pi Responses stream and heav
   const save = (data: object) => local(endpoint, { method: 'POST', headers: owner, body: JSON.stringify(data) });
   assert.equal((await save({ ...credential, url: 'http://localhost' })).status, 400);
   assert.deepEqual(await (await save(credential)).json(), { saved: true });
-  assert.deepEqual(run.resources!.snapshot().map(x => x.kind), ['models']);
+  assert.deepEqual(run.resources!.snapshot().map(x => x.kind), ['formats', 'models']);
   const result = await run.resources!.submit('agents/sample.json', { 'agents/sample.json': JSON.stringify({
     instructions: 'Summarize', description: 'Reader', allowedTools: [],
   }) }, AbortSignal.timeout(5000));
