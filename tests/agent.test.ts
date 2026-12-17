@@ -288,6 +288,43 @@ test('hybrid MCP inlines Knowledge signatures and exposes server instructions on
     /mcp__knowledge__knowledge_resolve\(args: \{ query: string; \}\): Promise<\{ content: Array</);
 });
 
+test('hybrid MCP exposes worker session search and returns the matching turn to the model', async t => {
+  const calls: unknown[] = [];
+  const codex = await mcpFixture(t, 'codex', server => {
+    server.registerTool('worker_sessions', { inputSchema: {
+      env: z.string(), workspace: z.string().optional(), query: z.string().optional(),
+    } }, args => {
+      calls.push(args);
+      return mcpText(JSON.stringify({ sessions: [{
+        threadId: 'browser-thread', workspace: 'My_Server', taskId: 'last-task',
+        firstPrompt: '检查代理', latestPrompt: '再验证一次', summary: 'Chrome 已恢复',
+        match: { taskId: 'earlier-task', snippet: '修复浏览器连接' },
+      }], hasMore: false, nextCursor: null }));
+    });
+  });
+  const requests: ModelRequest[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    requests.push(request);
+    if (request.messages.at(-1)?.role === 'user') {
+      const code = 'return await tools.mcp__codex__worker_sessions({env:"dev",workspace:"My_Server",query:"浏览器"});';
+      return streamReply(res, undefined, [{ name: 'codemode', args: { code } }]);
+    }
+    streamReply(res, '找到浏览器会话。');
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...codex.env });
+  t.after(() => run.close?.());
+  await run({ ...turn, request: 'chat', text: '找一下上次修复浏览器的 Codex 会话' }, AbortSignal.timeout(8000));
+  assert.deepEqual(calls, [{ env: 'dev', workspace: 'My_Server', query: '浏览器' }]);
+  const system = requests[0]!.messages.filter(m => m.role === 'system').map(m => plainText(m.content)).join('\n');
+  assert.match(system, /worker_sessions[\s\S]*mode="resume"[\s\S]*read-only/);
+  const result = plainText(requests[1]!.messages.at(-1)!.content);
+  assert.match(result, /browser-thread/);
+  assert.match(result, /修复浏览器连接/);
+  assert.match(result, /Chrome 已恢复/);
+});
+
 test('hybrid MCP discovers Colab tools and executes list_runtimes from codemode', async t => {
   let calls = 0;
   const colab = await mcpFixture(t, 'colab', server => {

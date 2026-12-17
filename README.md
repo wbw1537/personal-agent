@@ -204,6 +204,17 @@ codemode signatures during initial discovery. Later connections can supply
 callable tools without changing the prompt prefix. Restart the Agent to refresh them. Known tools use
 the current session's connection when available.
 
+To find a previous worker conversation, the Agent can call
+`mcp__codex__worker_sessions` with an environment, a short query such as
+`浏览器`, and an optional workspace alias. The Worker Orchestrator searches
+saved task prompts and final answers, including intermediate tasks in a
+resumed thread. The Agent can continue an identified owned thread with
+`worker_submit` using its workspace and thread ID. If several threads fit,
+the Agent asks which one to use. Read-only browsing of native Codex titles
+and previews requires the operator to enable specific workspace aliases
+in the [Worker Orchestrator](https://github.com/wbw1537/worker-orchestrator-mcp).
+Upgrade the worker endpoint first and restart the Agent to refresh discovery.
+
 Sandbox Bash runs in `/workspace` through a private HTTP or HTTPS endpoint.
 With no Sandbox URL the `bash` tool is absent. For web search, setting
 `HOMEVIEW_WEB_SEARCH_PROVIDER=deepseek` selects DeepSeek's Search API
