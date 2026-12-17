@@ -414,7 +414,8 @@ test('JSON turn completes after more than one stall interval on progress and ret
   assert.equal(JSON.parse(String(log.mock.calls[0]!.arguments[0])).status, 504);
 });
 
-test('queued SSE turns report their status before executing', { timeout: 8000 }, async t => {
+test('queued SSE turns report status and can wait longer than their execution watchdog', { timeout: 8000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const started = gate();
   const release = gate();
   t.after(() => release.resolve());
@@ -427,11 +428,12 @@ test('queued SSE turns report their status before executing', { timeout: 8000 },
     }
     return { version: 1, text: input.text };
   };
-  const origin = await listen(t, agentServer(run, token));
+  const origin = await listen(t, agentServer(run, token, undefined, { sseTurnTimeoutMs: 10_000 }));
   const first = postTurn(origin, { text: 'active' }, 'application/json');
   await started.promise;
   const queued = frames(await postTurn(origin, { text: 'queued' }));
   assert.deepEqual((await queued.next()).value, { name: 'status', data: { phase: 'queued' } });
+  t.mock.timers.tick(15_000);
   release.resolve();
   const active = await first;
   assert.deepEqual(await active.json(), { version: 1, text: 'active' });
@@ -622,20 +624,18 @@ test('Pi steer cancels old speech on acceptance, then switches stream events at 
   assert(providerPrefixes.every(prefix => prefix === providerPrefixes[0]));
 });
 
-test('an SSE client disconnect immediately aborts Voice Gateway synthesis', { timeout: 8000 }, async t => {
+test('an SSE disconnect stops Voice Gateway synthesis while the model continues', { timeout: 8000 }, async t => {
   const started = gate();
   const closed = gate();
   const audio = await gateway(t, (_input, res) => {
     res.once('close', () => { if (!res.writableEnded) closed.resolve(); });
     started.resolve();
   });
-  const modelAborted = gate();
+  const completed = Promise.withResolvers<boolean>();
   const origin = await listen(t, agentServer(async (_turn, signal, emit) => {
     emit?.({ type: 'text_delta', delta: 'A complete sentence. ' });
-    await new Promise<void>(resolve => signal.addEventListener('abort', () => {
-      modelAborted.resolve();
-      resolve();
-    }, { once: true }));
+    await closed.promise;
+    completed.resolve(!signal.aborted);
     return { version: 1, text: 'A complete sentence.' };
   }, token, audio));
   const controller = new AbortController();
@@ -645,7 +645,7 @@ test('an SSE client disconnect immediately aborts Voice Gateway synthesis', { ti
   assert.equal((await stream.next()).value?.name, 'text_delta');
   await started.promise;
   controller.abort();
-  await Promise.all([closed.promise, modelAborted.promise]);
+  assert.equal(await completed.promise, true);
   await assert.rejects(stream.next(), { name: 'AbortError' });
 });
 

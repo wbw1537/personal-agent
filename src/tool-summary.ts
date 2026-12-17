@@ -41,6 +41,13 @@ function homeAssistantSummary(args: Record<string, unknown>) {
   }).join(', ');
 }
 
+// Inspect before redaction so opening a URL need not expose it to the Console.
+export function isBrowserCommand(tool: string, input: unknown) {
+  const command = asRecord(input)?.command;
+  return tool === 'bash' && typeof command === 'string'
+    && /\b(?:playwright(?:-cli)?|connectOverCDP|connect_over_cdp|agent-browser:9223)\b/i.test(command);
+}
+
 export function toolSummary(tool: string, input: unknown): string | undefined {
   const args = asRecord(input);
   if (!args) return;

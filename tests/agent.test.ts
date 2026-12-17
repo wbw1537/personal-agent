@@ -703,15 +703,16 @@ test('Pi steering resolves both HTTP callers and switches source, speech, and A2
   assert.match(requests[1]!, /source: homeview:new-screen/);
 });
 
-test('a queued HTTP disconnect is logged and never executes', async t => {
+test('a queued JSON turn executes once after the client disconnects', { timeout: 8000 }, async t => {
   const starting = latch();
   const queued = latch();
-  const disconnected = latch();
+  const executed = latch();
   const release = latch();
   const called: string[] = [];
-  const log = t.mock.method(console, 'error', () => disconnected.resolve());
+
   const run: Runner = async input => {
     called.push(input.text);
+    if (input.text === 'queued') executed.resolve();
     starting.resolve();
     await release.promise;
     return { version: 1, text: input.text };
@@ -730,11 +731,10 @@ test('a queued HTTP disconnect is logged and never executes', async t => {
   await Promise.race([queued.promise, second]);
   stop.abort();
   await assert.rejects(second, { name: 'AbortError' });
-  await disconnected.promise;
   release.resolve();
   assert.equal((await first).status, 200);
-  assert.deepEqual(called, ['active']);
-  assert.equal(JSON.parse(String(log.mock.calls[0]?.arguments[0])).status, 499);
+  await executed.promise;
+  assert.deepEqual(called, ['active', 'queued']);
 });
 
 test('turn error details redact credentials and fit on one bounded line', () => {

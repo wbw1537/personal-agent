@@ -87,10 +87,31 @@ because a new edge can move every node. Compare live and replayed output
 and test narrow screens, malformed diagrams and source-only replies.
 
 [Browser access](console.md#private-browser-deployment) belongs to the
-logged-in Console. A mention offers an entry point. Recent CDP activity
-gates automatic previews. Test a disconnected relay, a second device
+logged-in Console. A discussion of browser tooling can contain the same
+words as a request to take over a live page. Keep manual access in More.
+For an inline card, require both a live browser command and relay activity
+since that command began. Pi sends only the timestamp on tool completion
+so a redacted URL can still qualify. Test unrelated bash commands, discussion
+of agent-browser, a disconnected relay, a second device
 during takeover, a sensitive page, explicit release and history replay.
 A saved message must never fetch a current screenshot.
+
+## Finish accepted turns across disconnects
+
+Mobile tabs can suspend or lose their transport between two model events.
+The mailbox owns accepted work in both JSON and SSE paths. Count stalls
+during execution, including after a disconnect. A slow earlier turn can
+occupy the principal for several watchdog intervals. Drop outstanding speech
+when its listener disappears. Only an explicit stop should cancel a request
+on behalf of the Console.
+
+Test closing a page while queued and while Pi is using tools. Reopen it
+before and after completion. The Console checks the existing request and
+reads saved history to avoid repeating side effects. Stop a queued request
+and an active one separately. Preserve steering semantics. Send one optional
+Web Push on successful final output to the originating Console session.
+Suppress it on supersession, cancellation and failure. Notification delivery
+can fail independently of saving the reply.
 
 ## QQ progress and pictures
 

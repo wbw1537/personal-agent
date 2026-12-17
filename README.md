@@ -225,13 +225,15 @@ and 32 waiting principals. JSON turns (`HOMEVIEW_JSON_TURN_TIMEOUT_MS`, 120
 seconds by default, valid range 10,000–300,000 ms) and SSE turns
 (`HOMEVIEW_SSE_TURN_TIMEOUT_MS`, 90 seconds by default, 180 seconds in the
 Debian Colab Compose configuration, valid range 10,000–300,000 ms) both use an
-inactivity watchdog that starts when the request is accepted, including queue
-time (`POST /v1/compact` retains the `HOMEVIEW_JSON_TURN_TIMEOUT_MS` deadline).
+inactivity watchdog that starts when execution begins, after queueing
+(`POST /v1/compact` retains the `HOMEVIEW_JSON_TURN_TIMEOUT_MS` deadline).
 Turn output, status changes, and internal Pi model and tool activity reset it.
 An idle interval that reaches the threshold ends the turn with a `timeout`
 error (HTTP 504 for JSON or a `timeout` error event for SSE). SSE keepalive
 comments leave the watchdog running.
-Disconnecting removes a queued request. A full mailbox returns HTTP 429 for
+The server continues accepted work across client disconnects, including queued
+turns. An explicit stop, an execution error, a stall or server shutdown can
+still end a turn. A full mailbox returns HTTP 429 for
 JSON and a `capacity` error event for SSE.
 
 Spawned subagents and trigger subagents use their own inactivity watchdog.
@@ -296,6 +298,15 @@ it arrives. The stream ends with `done`, which includes the final turn output,
 `turnId` and model token usage when available, or an `error` with a category
 and message. A keepalive comment is sent every 15 seconds while the stream is
 open.
+
+The [Web Console](docs/console.md#completion-notifications) sends a random
+32-character lowercase hexadecimal `X-Console-Request-Id` on each turn.
+Authenticated Console clients can check `GET /v1/console/turns/<id>` for
+`pending`, `done` or `error` and send `DELETE` to stop pending work. The
+latest episodes page includes pending request IDs while work is outstanding.
+The server keeps the latest 32 results in memory for up to 15 minutes and
+rejects duplicate IDs with HTTP 409 during that window. Pi history remains
+the long-term record. This does not provide crash recovery for in-flight work.
 
 QQ private delivery uses SSE internally with complete `commentary` events
 carrying `{ "text": "…" }` and one final `done.text`. The Pi runner suppresses

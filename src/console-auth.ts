@@ -1,3 +1,4 @@
+import type { PushSubscription } from 'web-push';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingHttpHeaders } from 'node:http';
 
@@ -7,7 +8,7 @@ const absoluteTtl = 24 * 60 * 60 * 1000;
 const maxAge = absoluteTtl / 1000;
 export const hash = (value: string) => createHash('sha256').update(value).digest();
 
-type Session = { principalId: string; idleUntil: number; expiresAt: number };
+type Session = { push?: PushSubscription; principalId: string; idleUntil: number; expiresAt: number };
 export type ConsoleAuthMode = 'token' | 'trusted-lan';
 export type ConsoleAuth =
   | { authenticated: false }
@@ -68,6 +69,15 @@ export class ConsoleSessionStore {
       this.sessions.set(key, session);
     }
     return authStatus(session);
+  }
+
+  setPush(id: string, subscription?: PushSubscription) {
+    const session = this.sessions.get(hash(id).toString('hex'));
+    if (session) session.push = subscription;
+  }
+
+  push(id: string) {
+    return this.authenticate(id, false) && this.sessions.get(hash(id).toString('hex'))?.push;
   }
 
   revoke(id: string | undefined) {

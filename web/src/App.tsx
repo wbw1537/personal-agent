@@ -1,5 +1,6 @@
 import { Icon } from './Icon.tsx';
 import { BrowserContext, BrowserViewer, useBrowser } from './Browser.tsx';
+import { CompletionNotifications } from './CompletionNotifications.tsx';
 import { McpCredential } from './McpCredential.tsx';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useA2uiSurfaces } from './a2ui.tsx';
@@ -7,7 +8,8 @@ import { browserLink } from './links.ts';
 import { episodePage, HttpError, json, jsonPost, request, type A2uiActionMessage, type Auth, type Episode, type Message, type Proactive } from './api.ts';
 import { usesPlan, retainThinking, turnSelection, type Bootstrap, type ThinkingLevel } from './models.ts';
 import { Brand, clockFor, Composer, EpisodeSection, ModelPicker, MessageView, Notification } from './presentation.tsx';
-import { readTurnEvents, type Status } from './sse.ts';
+import type { Status } from './sse.ts';
+import { followTurn, requestId, stopTurn } from './turns.ts';
 import { useVoice } from './voice.ts';
 
 const authPath = '/v1/console/auth';
@@ -65,7 +67,7 @@ function updateTools(message: Message, event: Status): Message {
   };
   if (index < 0) calls.push(call);
   else calls[index] = call;
-  return { ...message, toolCalls: calls };
+  return { ...message, toolCalls: calls, browserSince: event.browserSince ?? message.browserSince };
 }
 
 function finishTools(message: Message): Message {
@@ -101,7 +103,9 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
   const [active, setActive] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const lifetime = useRef<AbortController | null>(null);
-  const streams = useRef(new Map<string, AbortController>());
+  const streams = useRef(new Set<string>());
+  const [restoring, setRestoring] = useState(false);
+  const [refreshHistory, setRefreshHistory] = useState(false);
   const nextMessage = useRef(0);
   const viewport = useRef<HTMLElement>(null);
   const follow = useRef(true);
@@ -144,6 +148,26 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
       setBootstrap(config);
       setEpisodes([...page.episodes].reverse());
       setNextBefore(page.hasMore ? page.nextBefore : undefined);
+      if (page.pending?.length) {
+        setRestoring(true);
+        setLoading(false);
+        for (const id of page.pending) streams.current.add(id);
+        setActive(true);
+        await Promise.all(page.pending.map(async id => {
+          try {
+            await followTurn(id, signal, event => {
+              if (event.type === 'error') setFeedback(event.category === 'aborted' ? '已停止' : '回复失败');
+            });
+          } catch (error) {
+            if (!signal.aborted) reportError(error, '连接已中断，请核对最后一条消息');
+          } finally { streams.current.delete(id); }
+        }));
+        if (!signal.aborted) {
+          setRestoring(false);
+          setActive(streams.current.size > 0);
+          setRefreshHistory(true);
+        }
+      }
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof HttpError && error.status === 401) locked();
@@ -151,7 +175,7 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     } finally {
       if (!signal.aborted) setLoading(false);
     }
-  }, [locked]);
+  }, [locked, reportError]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -160,6 +184,13 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     const pending = streams.current;
     void load(signal);
 
+    function openReply(event: MessageEvent) {
+      if (event.data?.type !== 'open-reply') return;
+      follow.current = true;
+      setShowLatest(false);
+      setRefreshHistory(true);
+    }
+    navigator.serviceWorker?.addEventListener('message', openReply, { signal });
     const source = new EventSource('/v1/events/stream');
     const seen = new Set<string>();
     source.addEventListener('proactive', (message: MessageEvent<string>) => {
@@ -179,10 +210,30 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     return () => {
       controller.abort();
       source.close();
-      for (const stream of pending.values()) stream.abort();
       pending.clear();
     };
   }, [load, locked]);
+
+  // A new page opened mid-turn already contains part of the Pi transcript.
+  // Refresh it once all overlapping submissions settle to avoid duplicate bubbles.
+  useEffect(() => {
+    if (!refreshHistory || active) return;
+    const controller = new AbortController();
+    void episodePage(controller.signal).then(page => {
+      if (controller.signal.aborted || streams.current.size) return;
+      setEpisodes(previous => {
+        const fresh = [...page.episodes].reverse();
+        const overlap = previous.findIndex(episode => episode.episode_id === fresh[0]?.episode_id);
+        return overlap > 0 ? [...previous.slice(0, overlap), ...fresh] : fresh;
+      });
+      setNextBefore(previous => page.hasMore ? previous ?? page.nextBefore : undefined);
+      setLive(previous => previous.filter(entry => entry.kind === 'notification'));
+      setRefreshHistory(false);
+    }).catch(error => {
+      if (!controller.signal.aborted) reportError(error, '未能刷新对话，请重新加载');
+    });
+    return () => controller.abort();
+  }, [refreshHistory, active, reportError]);
 
   useEffect(() => {
     const scroller = viewport.current;
@@ -259,7 +310,9 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
   function submit() {
     const text = draft.trim();
     if (!text) {
-      for (const stream of streams.current.values()) stream.abort();
+      for (const id of streams.current) {
+        void stopTurn(id).catch(error => reportError(error, '未能停止，请重试'));
+      }
       return;
     }
     if (draft.length <= 32_000) void submitTurn(text);
@@ -272,12 +325,11 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
 
   async function submitTurn(text: string, a2uiAction?: A2uiActionMessage) {
     if (!bootstrap || !lifetime.current || lifetime.current.signal.aborted) return;
-    const interrupt = [...streams.current.values()].some(stream => !stream.signal.aborted);
+    const interrupt = streams.current.size > 0;
     const sequence = ++nextMessage.current;
-    const id = 'assistant-' + sequence;
-    const controller = new AbortController();
-    const { signal } = controller;
-    streams.current.set(id, controller);
+    const id = requestId();
+    const { signal } = lifetime.current;
+    streams.current.add(id);
     setActive(true);
     if (!a2uiAction) setDraft('');
     setFeedback('');
@@ -295,17 +347,10 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
         ...(a2uiAction && { a2uiAction }),
         ...turnSelection(bootstrap, model, thinking),
       });
-      const response = await request('/v1/turn', {
-        ...payload, headers: { ...payload.headers, Accept: 'text/event-stream' }, signal,
-      });
-      if (!response.body || !response.headers.get('Content-Type')?.startsWith('text/event-stream')) {
-        throw new Error('Turn response is missing an event stream');
-      }
-      for await (const event of readTurnEvents(response.body)) {
-        signal.throwIfAborted();
+      await followTurn(id, signal, event => {
         switch (event.type) {
           case 'meta':
-            update(id, message => ({ ...message, turnId: event.turnId, diagrams: event.diagrams, browserSince: event.startedAt }));
+            update(id, message => ({ ...message, turnId: event.turnId, diagrams: event.diagrams }));
             break;
           case 'status':
             update(id, message => updateTools(message, event));
@@ -330,22 +375,25 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
             update(id, message => ({ ...finishTools(message), pending: false,
               notice: event.message === 'chatgpt_limit' ? 'ChatGPT 额度受限，请查看用量或选择其他模型'
                 : event.category === 'capacity' ? '助手正忙，请稍后重试'
-                : event.category === 'timeout' ? '回复超时' : '回复失败' }));
+                : event.category === 'aborted' ? '已停止' : event.category === 'timeout' ? '回复超时' : '回复失败' }));
             return;
         }
-      }
-      throw new Error('Turn ended without a result');
+      }, payload);
     } catch (error) {
       if (lifetime.current?.signal.aborted) return;
       if (error instanceof HttpError && error.status === 401) {
         locked();
         return;
       }
+      if (error instanceof HttpError && error.status === 404) {
+        setRefreshHistory(true);
+        setFeedback('已尝试从历史记录恢复，请核对最后一条消息');
+      }
       const unavailable = usesPlan(bootstrap, model) && error instanceof HttpError && [403, 503].includes(error.status);
       const invalid = error instanceof HttpError && (error.status === 400 || unavailable);
       if (invalid && !a2uiAction && sequence === nextMessage.current) setDraft(current => current || text);
       update(id, message => ({ ...finishTools(message), pending: false,
-        notice: signal.aborted ? '已停止' : unavailable ? '请检查 ChatGPT 授权并刷新模型' : invalid ? (a2uiAction ? '无法执行此操作' : '请检查模型和思考级别') : '回复失败' }));
+        notice: unavailable ? '请检查 ChatGPT 授权并刷新模型' : invalid ? (a2uiAction ? '无法执行此操作' : '请检查模型和思考级别') : '无法确认回复，请查看历史记录' }));
     } finally {
       streams.current.delete(id);
       if (!lifetime.current?.signal.aborted) setActive(streams.current.size > 0);
@@ -382,13 +430,14 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
       <Brand />
       {bootstrap && <ModelPicker bootstrap={bootstrap} model={model} thinking={thinking} setThinking={setThinking}
         changeModel={selection => { setModel(selection); setThinking(level => retainThinking(bootstrap, selection, level)); }} />}
-      {(bootstrap?.runtimeAccess || bootstrap?.chatgpt || showLogout || bootstrap?.browser) && <>
+      {bootstrap && <>
         <button type="button" className="icon-button more" aria-label="更多" aria-haspopup="dialog"
           onClick={() => settings.current?.showModal()}><Icon name="more" /></button>
         <dialog ref={settings} className="sheet" aria-label="更多">
           <div className="sheet-title">更多<button onClick={() => settings.current?.close()}>完成</button></div>
           {bootstrap?.browser && <a {...browserLink} onClick={() => settings.current?.close()}><Icon name="browser" />远程浏览器</a>}
-          {bootstrap?.runtimeAccess && <McpCredential />}
+          <CompletionNotifications />
+          {bootstrap.runtimeAccess && <McpCredential />}
           {bootstrap?.chatgpt && <button type="button" disabled={refreshing || active}
             onClick={refreshModels}><Icon name="refresh" />{refreshing ? '正在刷新…' : bootstrap.chatgpt === 'connected'
               ? '刷新 ChatGPT 模型' : 'ChatGPT 不可用 · 重试'}</button>}
@@ -417,6 +466,7 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
           episode={episode} clock={clock} renderMessage={renderMessage} />)}
         {live.map(entry => entry.kind === 'message' ? renderMessage(entry.message)
           : <Notification key={'notice-' + entry.event.id} event={entry.event} clock={clock} />)}
+        {restoring && <p className="turn-notice" role="status">正在等待服务端回复…</p>}
       </div>
     </main>
     <div className="composer-dock">

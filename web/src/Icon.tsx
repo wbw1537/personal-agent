@@ -1,4 +1,5 @@
 const glyphs = {
+  bell: <path d="M18 9a6 6 0 0 0-12 0c0 6-2 6-2 8h16c0-2-2-2-2-8M10 20a2.5 2.5 0 0 0 4 0" />,
   send: <path d="M12 20V4m-7 7 7-7 7 7" />,
   stop: <rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor" stroke="none" />,
   mic: <><rect x="8.5" y="2" width="7" height="13" rx="3.5" /><path d="M5 11a7 7 0 0 0 14 0M12 18v4" /></>,

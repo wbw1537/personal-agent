@@ -9,6 +9,8 @@ import { audioError, audioFromEnv, isAudioPath, type AudioProxy } from './audio.
 import { AutomationStore } from './automation.js';
 import { bearerMatches, consoleCookie, ConsoleSessionStore, hash, parseAllowedOrigins, parseConsoleAuthMode,
   type ConsoleAuthMode } from './console-auth.js';
+import { ConsolePush, pushSubscription } from './console-push.js';
+import { ConsoleTurns, type ConsoleResult } from './console-turns.js';
 import { consoleStatic } from './console-static.js';
 import { PrincipalMailbox } from './mailbox.js';
 import { privateMemoryDirectory } from './private-storage.js';
@@ -37,28 +39,32 @@ async function body(req: IncomingMessage, allowChunked = false, limit = maxBodyB
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
 }
 
-async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: Turn, timeoutMs: number, audio?: AudioProxy) {
-  if (res.destroyed) return;
+async function deliverTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: Turn, controller: AbortController,
+  timeoutMs: number, stream: boolean, audio?: AudioProxy): Promise<ConsoleResult> {
   const started = performance.now();
-  const controller = new AbortController();
   const { signal } = controller;
   const speechStop = new AbortController();
-  const disconnect = () => controller.abort();
-  res.once('close', disconnect);
+  // Closing a transport retires its speech and writes only. The mailbox
+  // still needs activity events, supersession and the final result.
+  const disconnect = () => speechStop.abort();
   const watchdog = stallWatchdog(controller, timeoutMs);
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store',
-    Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
-  });
-  res.flushHeaders();
-  const keepalive = setInterval(() => {
-    if (!res.destroyed && !res.writableEnded) res.write(': keepalive\n\n');
-  }, 15_000);
+  let keepalive: NodeJS.Timeout | undefined;
+  if (stream && !res.destroyed) {
+    res.once('close', disconnect);
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store',
+      Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders();
+    keepalive = setInterval(() => {
+      if (!res.destroyed && !res.writableEnded) res.write(': keepalive\n\n');
+    }, 15_000);
+  }
   const send = (name: string, data: unknown) => {
-    if (!res.destroyed && !res.writableEnded) res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+    if (stream && !res.destroyed && !res.writableEnded) res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
   };
   const modes = resolveReplyModes(turn);
-  const speech = modes.includes('speech') && audio?.synthesize
+  const speech = stream && !res.destroyed && modes.includes('speech') && audio?.synthesize
     ? new OrderedSpeechPipeline(audio.synthesize.bind(audio), chunk => send('audio_chunk', chunk),
       AbortSignal.any([signal, speechStop.signal])) : undefined;
   let speechOverride: string | undefined;
@@ -74,14 +80,15 @@ async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: 
   const superseded = new Promise<Output>(resolve => { completeSuperseded = resolve; });
   try {
     const onEvent: TurnEventListener = event => {
-      if (signal.aborted || res.writableEnded || res.destroyed) return;
+      if (signal.aborted) return;
       const { type } = event;
       if (type === 'speech_cancel' || type === 'superseded') {
         speechStop.abort();
         if (type === 'superseded') completeSuperseded({ ...event.output, superseded: true });
         return;
       }
-      watchdog.progress(type === 'activity' ? event.waitMs : 0);
+      if (type === 'status' && event.phase === 'queued') watchdog.stop();
+      else watchdog.progress(type === 'activity' ? event.waitMs : 0);
       if (type === 'activity') return;
       if (type === 'meta') {
         if (turnId) return;
@@ -94,28 +101,34 @@ async function streamTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn: 
       if (type === 'text_delta') speech?.push(event.delta);
       if (type === 'speech_override') speechOverride = event.text;
     };
-    const pending = mailbox.submit(turn, signal, 'interactive', onEvent);
-    void pending.catch(() => {});
-    const output = await Promise.race([pending, superseded]);
+    const pending = mailbox.submit(turn, signal, 'interactive', onEvent, watchdog.progress);
+    const output = await (stream ? Promise.race([pending, superseded]) : pending);
     if (output.superseded) speechStop.abort();
     if (speech) await speech.finish(15_000, speechOverride ?? output.speech);
     if (signal.aborted) throw abortError(signal);
     const { version, text, speech: spoken, a2ui, superseded: wasSuperseded, usage } = output;
-    send('done', { version, turnId: ensureMeta(), text, speech: spoken, ...(a2ui?.length && { a2ui }),
-      superseded: wasSuperseded, usage });
+    const done = { version, turnId: ensureMeta(), text, speech: spoken, ...(a2ui?.length && { a2ui }),
+      superseded: wasSuperseded, usage };
+    if (stream) send('done', done);
+    else if (!res.destroyed) json(res, 200, { version, text, speech: spoken, a2ui });
+    return { type: 'done', ...done };
   } catch (error) {
     speechStop.abort();
     const category = error instanceof AgentTurnError ? error.category : signal.aborted ? abortError(signal).category : 'model_error';
     const status = category === 'capacity' ? 429 : category === 'timeout' ? 504 : category === 'aborted' ? 499 : 502;
     console.error(JSON.stringify({ event: 'turn_error', category, status, durationMs: Math.round(performance.now() - started),
-      principalId: mailbox.principalId(turn), stream: true }));
+      principalId: mailbox.principalId(turn), ...(stream && { stream }) }));
     const limited = error instanceof AgentTurnError && error.detail === 'chatgpt_limit';
-    send('error', { category, message: limited ? 'chatgpt_limit' : category === 'capacity' ? 'Agent busy' : 'Agent model unavailable' });
+    const message = category === 'capacity' ? 'Agent busy' : 'Agent model unavailable';
+    const failure = { category, message: limited ? 'chatgpt_limit' : message };
+    if (stream) send('error', failure);
+    else if (!res.destroyed) json(res, status, { error: message });
+    return { type: 'error', ...failure };
   } finally {
     clearInterval(keepalive);
     watchdog.stop();
     res.off('close', disconnect);
-    if (!res.destroyed) res.end();
+    if (!res.destroyed && !res.writableEnded) res.end();
   }
 }
 
@@ -187,7 +200,7 @@ function outboxStream(store: AutomationStore) {
 type AutomationOptions = {
   triggerToken?: string; defaultPrincipal?: string; schedulerTickMs?: number; automation?: AutomationStore;
   sseTurnTimeoutMs?: number; jsonTurnTimeoutMs?: number; subagentTimeoutMs?: number;
-  browserSocket?: string; allowedOrigins?: string; consoleDir?: string; consoleAuthMode?: ConsoleAuthMode;
+  push?: ConsolePush; browserSocket?: string; allowedOrigins?: string; consoleDir?: string; consoleAuthMode?: ConsoleAuthMode;
 };
 
 export function parseSseTurnTimeoutMs(value: string | number = 90_000) {
@@ -234,9 +247,11 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
   const consoleAuthMode = parseConsoleAuthMode(options.consoleAuthMode ?? process.env.HOMEVIEW_CONSOLE_AUTH_MODE, allowedOrigins);
   const httpsOrigin = [...allowedOrigins].some(origin => origin.startsWith('https:'));
   const sessions = new ConsoleSessionStore(defaultPrincipal);
+  const turns = new ConsoleTurns();
   const browserSocket = options.browserSocket ?? process.env.HOMEVIEW_BROWSER_SOCKET;
   const serveConsole = consoleStatic(options.consoleDir ?? (process.env.HOMEVIEW_CONSOLE_DIR || undefined));
   const store = run.automation ?? options.automation ?? new AutomationStore();
+  const push = options.push ?? new ConsolePush(store.directory);
   const events = outboxStream(store);
   if (audio?.synthesize) store.setSynthesizer(audio.synthesize.bind(audio));
   const mailbox = new PrincipalMailbox(run);
@@ -273,13 +288,17 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     const outboxAudioId = req.method === 'GET' ? /^\/v1\/events\/([a-f0-9-]{1,80})\/audio$/.exec(path)?.[1] : undefined;
     const isCompact = req.method === 'POST' && path === '/v1/compact';
     const isTurn = req.method === 'POST' && req.url === '/v1/turn';
+    const isPush = path === '/v1/console/push' && ['GET', 'POST', 'DELETE'].includes(req.method ?? '');
     const isConsoleAuth = path === '/v1/console/auth';
     const isCredential = path === '/v1/console/mcp-credentials' && req.method === 'POST';
     const isBrowser = req.method === 'POST' && req.url === '/v1/console/browser';
+    const consoleTurn = /^\/v1\/console\/turns\/([a-f0-9]{32})$/.exec(path)?.[1];
+    const isConsoleTurn = consoleTurn && (req.method === 'GET' || req.method === 'DELETE');
     const isBootstrap = req.method === 'GET' && path === '/v1/console/bootstrap';
     const isEpisodes = req.method === 'GET' && path === '/v1/console/episodes';
     const audioPath = isAudioPath(req.url) ? req.url : undefined;
-    if (!isBrowser && !isOutbox && !outboxAudioId && !isCompact && !isTurn && !isConsoleAuth && !isCredential && !isBootstrap && !isEpisodes
+    if (!isPush && !isConsoleTurn && !isBrowser && !isOutbox && !outboxAudioId && !isCompact
+      && !isTurn && !isConsoleAuth && !isCredential && !isBootstrap && !isEpisodes
       && !(audioPath && req.method === 'POST')) {
       try {
         if (await serveConsole(req, res, path)) return;
@@ -351,6 +370,29 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     // The trusted LAN admits both the Console and sender-checked QQ turns.
     // Identity comes from the ingress, never from a client-supplied principal or surface.
     const runtimeAccess = Boolean(run.resources && trustedLanAuth);
+    if (isPush) {
+      if (!cookieSession || !cookie.id) return json(res, 403, { error: 'Console session required' });
+      if (req.method === 'GET') {
+        try { return json(res, 200, { publicKey: push.publicKey() }); }
+        catch { return json(res, 503, { error: 'Notifications unavailable' }); }
+      }
+      if (req.method === 'DELETE') {
+        sessions.setPush(cookie.id);
+        return json(res, 200, { enabled: false });
+      }
+      if (req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'JSON required' });
+      const subscription = pushSubscription.safeParse(await body(req, true, 4096).catch(() => null));
+      if (!subscription.success) return json(res, 400, { error: 'Invalid push subscription' });
+      sessions.setPush(cookie.id, subscription.data);
+      return json(res, 200, { enabled: true });
+    }
+    if (isConsoleTurn) {
+      if (!defaultPrincipalAuth) return json(res, 403, { error: 'Console required' });
+      const state = turns.status(consoleTurn);
+      if (!state) return json(res, 404, { error: 'Unknown turn' });
+      if (req.method === 'DELETE') turns.stop(consoleTurn);
+      return json(res, 200, state);
+    }
     if (isBrowser) {
       if (!browserSocket) return json(res, 404, { error: 'Unavailable' });
       if (!cookieSession || !origin || !cookie.id || fetchSite !== 'same-origin') return json(res, 403, { error: 'Console session required' });
@@ -395,8 +437,11 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       if (!/^(?:[1-9]|10)$/.test(rawLimit) || before !== null && !/^[a-z0-9-]{1,100}$/i.test(before)) {
         return json(res, 400, { error: 'Invalid episode cursor or limit' });
       }
-      try { return json(res, 200, await run.console.episodes(defaultPrincipal, Number(rawLimit), before)); }
-      catch { return json(res, 500, { error: 'Episode history unavailable' }); }
+      const pending = defaultPrincipalAuth && !before ? turns.pending() : [];
+      try {
+        const page = await run.console.episodes(defaultPrincipal, Number(rawLimit), before);
+        return json(res, 200, pending.length ? { ...page, pending } : page);
+      } catch { return json(res, 500, { error: 'Episode history unavailable' }); }
     }
     if (isOutbox || outboxAudioId) {
       const params = new URLSearchParams(query);
@@ -477,30 +522,24 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       if (error instanceof AgentTurnError && error.detail === 'chatgpt_unavailable') return json(res, 503, { error: 'ChatGPT unavailable' });
       return json(res, 500, { error: 'Agent model unavailable' });
     }
-    if (req.headers.accept?.split(',').some(value => value.split(';', 1)[0]?.trim().toLowerCase() === 'text/event-stream')) {
-      return streamTurn(res, mailbox, turn, sseTurnTimeoutMs, audio);
-    }
-    const started = performance.now();
+    const stream = !!req.headers.accept?.split(',').some(value => value.split(';', 1)[0]?.trim().toLowerCase() === 'text/event-stream');
+    const id = req.headers['x-console-request-id'];
     const controller = new AbortController();
-    const { signal } = controller;
-    const disconnect = () => controller.abort();
-    res.once('close', disconnect);
-    if (res.destroyed) disconnect();
-    const watchdog = stallWatchdog(controller, jsonTurnTimeoutMs);
-    try {
-      const { usage: _usage, superseded: _superseded, ...output } = await mailbox.submit(turn, signal, 'interactive', event => {
-        watchdog.progress(event.type === 'activity' ? event.waitMs : 0);
-      });
-      if (!res.destroyed) json(res, 200, output);
-    } catch (error) {
-      const category = error instanceof AgentTurnError ? error.category : signal.aborted ? abortError(signal).category : 'model_error';
-      const status = category === 'capacity' ? 429 : category === 'timeout' ? 504 : category === 'aborted' ? 499 : 502;
-      console.error(JSON.stringify({ event: 'turn_error', category, status, durationMs: Math.round(performance.now() - started),
-        principalId: mailbox.principalId(turn) }));
-      if (!res.destroyed) json(res, status, { error: category === 'capacity' ? 'Agent busy' : 'Agent model unavailable' });
-    } finally {
-      watchdog.stop();
-      res.off('close', disconnect);
+    if (id !== undefined) {
+      if (!defaultPrincipalAuth || turn.sessionId !== 'web-console' || typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) {
+        return json(res, 400, { error: 'Invalid Console request' });
+      }
+      if (!turns.start(id, controller)) return json(res, 409, { error: 'Duplicate request' });
+    }
+    const result = await deliverTurn(res, mailbox, turn, controller, stream ? sseTurnTimeoutMs : jsonTurnTimeoutMs, stream, audio);
+    if (id) {
+      turns.finish(id, result);
+      if (result.type === 'done' && !result.superseded && cookieSession && cookie.id && origin) {
+        const subscription = sessions.push(cookie.id);
+        if (subscription) void push.completed(subscription, origin, id).catch(() => {
+          console.warn(JSON.stringify({ event: 'console_push_failed' }));
+        });
+      }
     }
   });
   server.once('listening', () => {

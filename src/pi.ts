@@ -31,7 +31,7 @@ import { defaultSubagentStallTimeoutMs, piActivity, stallWatchdog } from './stal
 import { observeExtensionRun, observeTurn, TelemetryExporter } from './telemetry.js';
 import { abortError, AgentTurnError, ModelSelectionError, formatSubagentEnvelope, formatTurnEnvelope, resolvePrincipalId, resolveTimezone,
   resolveReplyModes } from './turn.js';
-import { toolSummary } from './tool-summary.js';
+import { isBrowserCommand, toolSummary } from './tool-summary.js';
 import { createMcpLimiters, homeviewMcpExtension, loadMcpConfigFromEnv, McpInvoker } from './mcp.js';
 import { diagramGuidance, resolveOutput } from './output-formats.js';
 import { Resources } from './runtime.js';
@@ -1252,7 +1252,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     shutdown.signal.addEventListener('abort', abort, { once: true });
     let cycleStarted = 0;
     let pendingThinking = false;
-    const toolStarts = new Map<string, number>();
+    const toolStarts = new Map<string, { start: number; browserSince?: number }>();
     const records: { entry: Parameters<MemoryStore['recordTranscript']>[0]; tokens: number }[] = [];
     const retry = piModelRetry(session, first.turn.trigger ? 'trigger' : 'foreground', retryDelaysMs);
     function indexRecords() {
@@ -1302,7 +1302,8 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         pendingThinking = false;
       }
       if (event.type === 'tool_execution_start') {
-        toolStarts.set(event.toolCallId, performance.now());
+        const browser = current.presentation.channel === 'console' && isBrowserCommand(event.toolName, event.args);
+        toolStarts.set(event.toolCallId, { start: performance.now(), ...(browser && { browserSince: Date.now() }) });
         const summary = toolSummary(event.toolName, event.args);
         emit(current, { type: 'status', phase: 'tool_start', tool: event.toolName, ...(summary && { summary }) });
       }
@@ -1312,8 +1313,9 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         }
         const started = toolStarts.get(event.toolCallId);
         toolStarts.delete(event.toolCallId);
-        const durationMs = started === undefined ? event.durationMs : Math.round(performance.now() - started);
+        const durationMs = started === undefined ? event.durationMs : Math.round(performance.now() - started.start);
         emit(current, { type: 'status', phase: 'tool_end', tool: event.toolName, isError: Boolean(event.isError),
+          ...(started?.browserSince && { browserSince: started.browserSince }),
           ...(durationMs !== undefined && { durationMs }) });
       }
       const qq = current.presentation.channel === 'qq';

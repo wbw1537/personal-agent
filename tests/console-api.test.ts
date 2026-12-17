@@ -11,7 +11,9 @@ import type { Runner } from '../src/contract.js';
 import { agentServer } from '../src/http.js';
 import { MemoryManager } from '../src/memory.js';
 import { piRunner } from '../src/pi.js';
-import { toolSummary } from '../src/tool-summary.js';
+import { ConsolePush } from '../src/console-push.js';
+import { generateRequestDetails, generateVAPIDKeys } from 'web-push';
+import { isBrowserCommand, toolSummary } from '../src/tool-summary.js';
 
 const token = 'homeview-console-test-token';
 const bearer = { Authorization: 'Bearer ' + token };
@@ -505,4 +507,115 @@ test('browser access requires Console cookie and origin and validates action bef
   assert.equal((await post(headers, { action: 'view', url: 'https://example.org' })).status, 400);
   assert.equal((await post(headers, { action: 'click', target: 'page', x: 2, y: 0 })).status, 400);
   assert.equal((await post(headers)).status, 503);
+});
+
+test('only live browser commands qualify for a relay preview, even when the URL is redacted', () => {
+  const args = { command: 'playwright-cli open https://private.example/' };
+  assert.equal(toolSummary('bash', args), '[redacted]');
+  assert.equal(isBrowserCommand('bash', args), true);
+  assert.equal(isBrowserCommand('bash', { command: 'git status' }), false);
+  assert.equal(isBrowserCommand('spawn_subagent', { task: 'Compare remote browsers' }), false);
+  assert.equal(isBrowserCommand('web_search', { query: 'agent-browser' }), false);
+});
+
+test('Console disconnect leaves Pi running, writes history and notifies only the submitting device once',
+  { timeout: 15_000 }, async t => {
+    const dir = await tempDir(t);
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const sent = Promise.withResolvers<void>();
+    const notifications: unknown[] = [];
+    const push = new ConsolePush(dir, async (subscription, payload, options) => {
+      const details = generateRequestDetails(subscription, payload, options);
+      assert.equal(details.headers['Content-Encoding'], 'aes128gcm');
+      notifications.push(JSON.parse(String(payload)));
+      sent.resolve();
+      return { statusCode: 201, body: '', headers: {} };
+    });
+    const model = await modelFixture(t, (body, res) => {
+      started.resolve();
+      void release.promise.then(() => modelReply(res, body.model, 'Private final answer'));
+    });
+    t.after(() => release.resolve());
+    const run = await piRunner({
+      HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'console-fixture',
+      HOMEVIEW_PI_BASE_URL: model, HOMEVIEW_PI_API_KEY: 'fixture-test-key',
+      HOMEVIEW_PI_SESSION_DIR: dir, HOMEVIEW_DEFAULT_PRINCIPAL: principal,
+    });
+    t.after(() => run.close?.());
+    const Origin = 'https://console.lan';
+    const base = await listen(t, agentServer(run, token, undefined, { allowedOrigins: Origin, push }));
+    const auth = await fetch(base + '/v1/console/auth', { method: 'POST', headers: { ...bearer, Origin } });
+    const Cookie = auth.headers.get('set-cookie')!.split(';')[0]!;
+    const headers = { Origin, Cookie, ...jsonHeaders };
+    const subscribe = base + '/v1/console/push';
+    const key = await (await fetch(subscribe, { headers })).json();
+    assert.deepEqual(key, { publicKey: new ConsolePush(dir).publicKey() });
+    const keys = { auth: Buffer.alloc(16).toString('base64url'), p256dh: generateVAPIDKeys().publicKey };
+    for (const endpoint of ['https://127.0.0.1/fcm/send/unsafe', 'https://fcm.googleapis.com.evil.test/fcm/send/unsafe',
+      'https://fcm.googleapis.com:444/fcm/send/unsafe', 'https://fcm.googleapis.com/other']) {
+      assert.equal((await fetch(subscribe, { method: 'POST', headers, body: JSON.stringify({ endpoint, keys }) })).status, 400);
+    }
+    const subscription = JSON.stringify({ endpoint: 'https://fcm.googleapis.com/fcm/send/device', keys });
+    assert.equal((await fetch(subscribe, { method: 'POST', headers, body: subscription })).status, 200);
+    const id = 'a'.repeat(32);
+    const receipt = base + '/v1/console/turns/' + id;
+    const submit = () => postTurn(base, { sessionId: 'web-console', text: 'Private question' },
+      { ...headers, Accept: 'text/event-stream', 'X-Console-Request-Id': id });
+    const response = await submit();
+    await started.promise;
+    await response.body!.cancel();
+    assert.equal((await submit()).status, 409);
+    assert.equal((await fetch(receipt)).status, 401);
+    assert.equal((await fetch(receipt, { headers: bearer })).status, 403);
+    assert.deepEqual(await (await fetch(receipt, { headers })).json(), { type: 'pending' });
+    const history = async () => (await fetch(base + '/v1/console/episodes', { headers })).json();
+    assert.deepEqual((await history()).pending, [id]);
+    release.resolve();
+    await sent.promise;
+    const result = await (await fetch(receipt, { headers })).json();
+    assert.equal(result.type, 'done');
+    assert.equal(result.text, 'Private final answer');
+    const page = await history();
+    assert.equal(page.pending, undefined);
+    assert.deepEqual(page.episodes[0].turns.map((turn: { text: string }) => turn.text), ['Private question', 'Private final answer']);
+    assert.equal((await submit()).status, 409);
+    assert.deepEqual(notifications, [{ id }]);
+  });
+
+test('explicit Console stop cancels only the selected job and suppresses completion push', { timeout: 8000 }, async t => {
+  let pushes = 0;
+  const push = new ConsolePush(undefined, async () => {
+    pushes++;
+    return { statusCode: 201, headers: {}, body: '' };
+  });
+  const Origin = 'https://console.lan';
+  const run: Runner = async (turn, signal) => {
+    if (turn.text === 'superseded') return { version: 1, text: 'partial', superseded: true };
+    if (turn.text === 'failure') throw new Error('no output');
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    return { version: 1, text: 'stopped' };
+  };
+  const base = await listen(t, agentServer(run, token, undefined, { allowedOrigins: Origin, push }));
+  const auth = await fetch(base + '/v1/console/auth', { method: 'POST', headers: { ...bearer, Origin } });
+  const Cookie = auth.headers.get('set-cookie')!.split(';')[0]!;
+  const headers = { Origin, Cookie, ...jsonHeaders };
+  assert.equal((await fetch(base + '/v1/console/push', { method: 'POST', headers, body: JSON.stringify({
+    endpoint: 'https://web.push.apple.com/device', keys: { auth: 'A'.repeat(22), p256dh: generateVAPIDKeys().publicKey },
+  }) })).status, 200);
+  const submit = (letter: string, text: string) => postTurn(base, { sessionId: 'web-console', text },
+    { ...headers, Accept: 'text/event-stream', 'X-Console-Request-Id': letter.repeat(32) });
+  const first = await submit('a', 'active');
+  const second = await submit('b', 'queued');
+  const receipt = (letter: string) => base + '/v1/console/turns/' + letter.repeat(32);
+  assert.equal((await fetch(receipt('a'), { method: 'DELETE', headers: { Cookie } })).status, 403);
+  for (const [letter, response] of [['b', second], ['a', first]] as const) {
+    assert.deepEqual(await (await fetch(receipt('a'), { headers })).json(), { type: 'pending' });
+    assert.equal((await fetch(receipt(letter), { method: 'DELETE', headers })).status, 200);
+    assert.equal(sseEvents(await response.text(), 'error')[0].category, 'aborted');
+    assert.equal((await (await fetch(receipt(letter), { headers })).json()).category, 'aborted');
+  }
+  await (await submit('c', 'superseded')).text();
+  await (await submit('d', 'failure')).text();
+  assert.equal(pushes, 0);
 });

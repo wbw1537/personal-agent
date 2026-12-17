@@ -6,6 +6,7 @@ export type Status = {
   tool?: string;
   summary?: string;
   durationMs?: number;
+  browserSince?: number;
   isError?: boolean;
 };
 

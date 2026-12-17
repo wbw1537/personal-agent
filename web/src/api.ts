@@ -33,6 +33,7 @@ export type Episode = {
 
 export type EpisodePage = {
   episodes: Episode[];
+  pending?: string[];
   hasMore: boolean;
   nextBefore?: string;
 };
@@ -48,8 +49,10 @@ export type Proactive = {
 export type Auth = { authenticated: boolean; authMode?: 'token' | 'trusted-lan' };
 
 export class HttpError extends Error {
-  constructor(readonly status: number) {
+  readonly status: number;
+  constructor(status: number) {
     super(`HTTP ${status}`);
+    this.status = status;
   }
 }
 

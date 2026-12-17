@@ -13,6 +13,8 @@
 !web/tsconfig.json
 !web/vite.config.ts
 !web/index.html
+!web/public/
+!web/public/**
 !web/src/
 !web/src/**
 web/node_modules/

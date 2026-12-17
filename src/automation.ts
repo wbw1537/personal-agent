@@ -286,7 +286,7 @@ export class AutomationStore {
     catch { throw new AutomationInputError('Unknown configured model.'); }
   }
 
-  constructor(directory?: string, readonly now: () => number = Date.now,
+  constructor(readonly directory?: string, readonly now: () => number = Date.now,
     private readonly validateModel?: (model: string) => void) {
     const path = directory ? join(directory, 'automation.sqlite3') : ':memory:';
     if (directory) initializeFile(path);

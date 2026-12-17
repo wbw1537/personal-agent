@@ -216,7 +216,7 @@ export type Output = {
 export type TurnStreamEvent =
   | { type: 'meta'; turnId: string; principalId: string; sessionId: string; replyModes: string[]; diagrams?: string[]; startedAt?: number }
   | { type: 'status'; phase: 'queued' | 'thinking' | 'tool_start' | 'tool_end'; tool?: string; isError?: boolean;
-    summary?: string; durationMs?: number }
+    summary?: string; durationMs?: number; browserSince?: number }
   | { type: 'tool_preamble'; text: string }
   | { type: 'commentary'; text: string }
   | { type: 'text_delta'; delta: string }

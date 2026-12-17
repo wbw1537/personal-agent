@@ -70,7 +70,7 @@ export class PrincipalMailbox {
     });
   }
 
-  submit(turn: Turn, signal: AbortSignal, priority: Priority = 'interactive', onEvent?: TurnEventListener): Promise<Output> {
+  submit(turn: Turn, signal: AbortSignal, priority: Priority = 'interactive', onEvent?: TurnEventListener, onStart?: () => void): Promise<Output> {
     if (signal.aborted) return Promise.reject(abortError(signal));
     const principal = this.principalId(turn);
     let lane = this.lanes.get(principal);
@@ -83,7 +83,10 @@ export class PrincipalMailbox {
     }
     const current = lane;
     return new Promise((resolve, reject) => {
-      const execute = () => this.run(turn, signal, onEvent);
+      const execute = () => {
+        onStart?.();
+        return this.run(turn, signal, onEvent);
+      };
       const job: Job = { execute, signal, priority, resolve: resolve as (output: unknown) => void, reject, onAbort: () => {
         const index = current.queue.indexOf(job);
         if (index >= 0) current.queue.splice(index, 1);

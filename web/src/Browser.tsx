@@ -29,42 +29,33 @@ export function useBrowser(enabled: boolean) {
 export function BrowserCard({ message }: { message: Message }) {
   const browser = useContext(BrowserContext);
   const [preview, setPreview] = useState<Frame>();
-  const mentioned = /远程\s*(?:浏览器|browser)|remote[ -]browser|agent-browser/i.test(message.text);
-  const calls = message.toolCalls?.filter(call => call.name === 'bash' || call.name === 'spawn_subagent') ?? [];
-  const completed = calls.filter(c => !c.running).length;
-  const last = useRef(0);
-  const expired = useRef(false);
-  // Check for actual relay activity after a tool. Never re-capture a tab for old history.
+  // Only a live browser tool event carries this timestamp. History never requests a frame.
   const since = message.browserSince;
-  const finished = !message.pending;
   const initial = useRef(browser);
   const enabled = browser !== null && browser === initial.current;
   useEffect(() => {
-    if (!enabled) { expired.current = true; setPreview(undefined); return; }
-    if (expired.current || !since || !mentioned && !completed || !finished && !mentioned && Date.now() - last.current < 8000) return;
+    if (!enabled || !since) { setPreview(undefined); return; }
     const abort = new AbortController();
     const timer = setTimeout(() => {
-      last.current = Date.now();
       void command({ action: 'preview', since }, abort.signal).then(result => {
-        if (abort.signal.aborted) return;
-        setPreview(result);
+        if (!abort.signal.aborted) setPreview(result);
       }).catch(() => {});
     }, 120);
     return () => { clearTimeout(timer); abort.abort(); };
-  }, [since, mentioned, completed, finished, enabled]);
+  }, [since, enabled]);
   useEffect(() => {
     if (!preview?.image) return;
-    const timer = setTimeout(() => { expired.current = true; setPreview({ host: preview.host }); }, 120_000);
+    const timer = setTimeout(() => { setPreview({ host: preview.host }); }, 120_000);
     return () => clearTimeout(timer);
   }, [preview]);
-  if (browser === null || !mentioned && !preview?.host && !preview?.hidden) return null;
+  if (!enabled || !since || !preview?.host && !preview?.hidden) return null;
   return <a className="browser-card" {...browserLink}>
-    {preview?.image && enabled
+    {preview.image
       ? <img src={'data:image/jpeg;base64,' + preview.image} alt="浏览器快照" />
       : <span className="browser-symbol"><Icon name="browser" /></span>}
     <span className="browser-info">
       <strong>远程浏览器</strong>
-      <small>{preview?.hidden ? '敏感画面已隐藏' : preview?.host || '查看实时画面'}</small>
+      <small>{preview.hidden ? '敏感画面已隐藏' : preview.host}</small>
     </span>
     <span className="browser-open">打开<Icon name="open" /></span>
   </a>;

@@ -10,9 +10,36 @@ Drafts stay in session storage for this tab. Explicit logout clears them.
 
 Scrolling away from the end pauses automatic following. Tap the down arrow
 to catch up. The page follows the visual viewport as the keyboard opens.
-An open stream continues across a tab switch while the browser keeps it
-alive. A killed tab can recover saved history but cannot reattach to a lost
-turn stream. Avoid resending a task with side effects until checking history.
+After the server accepts a message, locking the phone or closing the page
+leaves the turn running. The Console checks for the final result on return.
+A new page shows saved history and waits for outstanding requests to finish.
+If connectivity failed before acceptance, check the last message before
+resubmitting a task with side effects.
+
+## Completion notifications
+
+Open **更多 → 回复完成通知** and grant notification permission on the
+device where you send messages. Use a secure origin with Web Push support.
+On iPhone, add the Console to the Home Screen and open it there first.
+Use the same switch to unsubscribe. The notification opens the Console
+and contains no conversation text. It requires an active Console session
+at completion. Closing the tab preserves the session. Explicit logout
+revokes it. The Console rebinds an existing browser subscription on sign-in.
+
+Serve the root files `/console-push.js`, `/manifest.json` and `/agent.svg`
+alongside the Console build. Forward the request ID header on `/v1/turn`
+and allow GET, POST and DELETE under `/v1/console/`. The Agent generates
+a VAPID key pair on first use in the private memory directory
+(`console-vapid.json`). Without persistent storage the keys last for one
+process. Preserve this file across deployments. Only the public key goes
+to the browser.
+
+Push delivery is best effort. The Agent needs outbound HTTPS to the
+browser's push provider. The allowed services are FCM, Mozilla Push,
+Apple Web Push and Windows Push. The provider sees the Console origin as
+the VAPID contact, a random delivery identifier and delivery timing. The
+encrypted payload carries only that identifier. A failed delivery logs
+`console_push_failed` and leaves the answer available in history.
 
 ## Diagrams
 
@@ -98,10 +125,10 @@ lease expires after 60 seconds without a viewer heartbeat.
 
 The relay accepts typed actions through a private Unix socket. The HTTP
 route requires a Console cookie, an allowed Origin and same-origin Fetch
-Metadata. Model text alone can show a link but cannot authorize a
-snapshot. Automatic previews require recent relay activity since the
-turn began. Common password, login, OTP, payment and embedded frames are
-suppressed heuristically. Sensitive content on other pages can still
+Metadata. A live Playwright or CDP command and recent relay activity
+since that command started are both required for an inline card.
+History and mentions in text never trigger previews. Common password,
+login, OTP, payment and embedded frames are suppressed heuristically. Sensitive content on other pages can still
 appear. Previews stay in client memory for up to two minutes. Manual
 control suppresses automatic previews. The selected viewer continues to
 receive transient frames during control. No frames, form input or
