@@ -4,21 +4,32 @@ Keep one server-hosted Web UI. Chat, model selection, voice, SVG, Mermaid,
 A2UI and browser controls ship with the same Console release. Keep the
 Agent, its sessions and the persistent Chrome profile on the server.
 
-For personal use, start with a [Chrome home screen shortcut](https://support.google.com/chrome/answer/15085120?co=GENIE.Platform%3DAndroid).
-It opens the existing site and needs no Android build or separate update.
-A shortcut can still show browser controls.
+## Signed Android app
 
-## When an APK is useful
+The [Android activity](../android/ConsoleActivity.java) loads the Console
+in a [WebView](https://developer.android.com/develop/ui/views/layout/webapps/webview)
+on Android 8 or later. Use a current system WebView. The APK includes the
+HTTPS origin and its public CA certificate. Web updates apply on reload.
+Changing the origin or CA requires a new APK. The system browser needs
+its own trust for the private certificate to download the APK or open
+the remote browser. Keep the private CA signing key off the phone.
 
-For an installed app without the browser toolbar, use one Android activity
-containing a [WebView](https://developer.android.com/develop/ui/views/layout/webapps/webview).
-Load the private Console HTTPS origin directly. Keep chat and all controls
-in the web project. Server UI releases then reach the app on reload.
-Do not copy the web bundle into the APK, embed a bearer or add a separate
-native channel. The Console already handles its cookie, same-origin
-requests and turn streams.
+Build with Bash, OpenSSL, zip, JDK 17, Android SDK Platform 35 and Build Tools
+35.0.0. Set ANDROID_HOME and use absolute paths. SIGN_DIR contains
+a PKCS12 release.p12 with alias personal-agent and a protected password
+file named password. Keep a secure backup outside the repository. Increment
+versionCode and versionName in AndroidManifest.xml before each update.
 
-Keep wrapper code limited to platform integration.
+```sh
+CONSOLE_ORIGIN=https://console.example:4443 CONSOLE_CA=/path/to/ca.pem \
+  SIGN_DIR=/path/to/signing ./android/build.sh
+```
+
+The script verifies the signature and alignment of
+`dist/android/PersonalAgent.apk`. Publish the signed file on the private
+origin. Verify its digest against the downloaded bytes.
+
+## Device checks
 
 * Restrict in-app navigation to the configured origin. Send user-initiated
   links to `/browser` and external HTTPS links to the system browser.
