@@ -8,7 +8,7 @@ type Desktop = { socketPath: string } | { host: '127.0.0.1'; port: number; auth:
 
 function route(req: IncomingMessage, desktop: Desktop) {
   const url = req.url ?? '';
-  if (req.method !== 'GET' || url.length > 2048 || !url.startsWith('/browser/')) return;
+  if (req.method !== 'GET' && req.method !== 'HEAD' || url.length > 2048 || !url.startsWith('/browser/')) return;
   return 'socketPath' in desktop ? url : url.slice('/browser'.length);
 }
 
@@ -18,7 +18,7 @@ export function desktopFile(req: IncomingMessage, res: ServerResponse, desktop: 
   if (!path || name === undefined || !/^(?:(?:assets|codecs|jsdb)\/(?:[\w.-]+\/)*[\w.-]+|index\.html|icon(?:-512)?\.png|favicon\.ico|manifest\.json|selkies(?:-core\.js|\.svg)|api\/(?:status|turn|websockets))?$/.test(name)
       || name.includes('..')) return res.writeHead(404).end();
 
-  const upstream = request({ ...desktop, path, timeout: 10000 }, reply => {
+  const upstream = request({ ...desktop, path, method: req.method, timeout: 10000 }, reply => {
     const code = reply.statusCode ?? 502;
     // Never challenge the end user for the upstream Basic password.
     if (code !== 200) {
@@ -27,6 +27,9 @@ export function desktopFile(req: IncomingMessage, res: ServerResponse, desktop: 
       return;
     }
     res.writeHead(200, {
+      // The native client probes its build on reconnect using HEAD.
+      ...(reply.headers.etag && { ETag: reply.headers.etag }),
+      ...(reply.headers['last-modified'] && { 'Last-Modified': reply.headers['last-modified'] }),
       'Content-Type': reply.headers['content-type'] ?? 'application/octet-stream',
       'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
       'Content-Security-Policy': "frame-ancestors 'none'; base-uri 'none'",
@@ -44,7 +47,7 @@ export function desktopStream(req: IncomingMessage, client: Duplex, head: Buffer
   connected?: () => void) {
   const path = route(req, desktop);
   const key = req.headers['sec-websocket-key'];
-  if (!path || req.url?.split('?')[0] !== '/browser/api/websockets' ||
+  if (!path || req.method !== 'GET' || req.url?.split('?')[0] !== '/browser/api/websockets' ||
       req.headers.upgrade?.toLowerCase() !== 'websocket' || !key || req.headers['sec-websocket-version'] !== '13') {
     client.destroy();
     return;

@@ -290,7 +290,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     const isCompact = req.method === 'POST' && path === '/v1/compact';
     const isTurn = req.method === 'POST' && req.url === '/v1/turn';
     if (path.startsWith('/browser/')) {
-      if (!browserSocket || req.method !== 'GET') return json(res, 404, { error: 'Unavailable' });
+      if (!browserSocket || (req.method !== 'GET' && req.method !== 'HEAD')) return json(res, 404, { error: 'Unavailable' });
       const site = req.headers['sec-fetch-site'];
       if (site === 'cross-site' || site === 'same-site' || req.headers.authorization !== undefined)
         return json(res, 403, { error: 'Forbidden' });

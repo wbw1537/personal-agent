@@ -37,7 +37,7 @@ test('native desktop isolates credentials and pauses CDP and previews only while
     assert.equal(req.headers.authorization, basic);
     assert.equal(req.headers.cookie, undefined);
     if (req.url !== '/') return res.writeHead(401, { 'WWW-Authenticate': 'Basic' }).end();
-    res.writeHead(200, { 'Content-Type': 'text/html', 'Set-Cookie': 'private=test' }).end('native');
+    res.writeHead(200, { 'Content-Type': 'text/html', ETag: '"fixture"', 'Set-Cookie': 'private=test' }).end('native');
   });
   desktop.on('upgrade', (req, stream) => {
     assert.equal(req.headers.authorization, basic);
@@ -65,6 +65,10 @@ test('native desktop isolates credentials and pauses CDP and previews only while
   const index = await fetch(base + '/browser/', { headers });
   assert.equal(index.headers.get('set-cookie'), null);
   assert.equal(await index.text(), 'native');
+  const probe = await fetch(base + '/browser/', { method: 'HEAD', headers });
+  assert.equal(probe.status, 200);
+  assert.equal(probe.headers.get('etag'), '"fixture"');
+  assert.equal(await probe.text(), '');
   const asset = await fetch(base + '/browser/icon.png', { headers });
   assert.equal(asset.status, 502);
   assert.equal(asset.headers.get('www-authenticate'), null);

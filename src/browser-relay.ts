@@ -129,7 +129,7 @@ export function createBrowserRelay(port = 9222, auth?: string, desktopPort = 300
 
   let frames = 0;
   const api = createServer(async (req, res) => {
-    if (req.method === 'GET' && desktop) return desktopFile(req, res, desktop);
+    if (desktop && (req.method === 'GET' || req.method === 'HEAD')) return desktopFile(req, res, desktop);
     if (req.method !== 'POST' || req.url !== '/') return res.writeHead(404).end();
     if (frames >= 3) return res.writeHead(429).end('{}');
     frames++;
