@@ -97,7 +97,8 @@ and pass the same secret to the Surface Runtime. The Agent serves
   the mailbox, accepting optional `principalId`, `sessionId`, `instructions`,
   `model`, and `keepRecentTokens`) and via the `compact_context` tool (which
   schedules post-turn compaction on the active working model).
-- Background triggers (`POST /internal/v1/triggers`, accepting any validated
+- [Worker returns](#worker-returns) resume the main conversation.
+- Other background triggers (`POST /internal/v1/triggers`, accepting any validated
   source matching `^[a-z][a-z0-9_-]{0,31}$` except reserved `schedule`) and
   `spawn_subagent` run in isolated in-memory subagents. By default
   `spawn_subagent` runs asynchronously without blocking the foreground lane;
@@ -378,13 +379,40 @@ The tests run the real Pi SDK against local model, Streamable HTTP MCP,
 sandbox and search fixtures. Proxy tests use deterministic DNS and local HTTP
 and TLS fixtures.
 
+## Worker returns
+
+Submit long work with `worker_submit(wait_seconds=0)`. Configure the
+orchestrator webhook for `http://personal-agent:4180/internal/v1/worker-events`
+using the existing trigger bearer. The previous `/internal/v1/triggers` URL
+routes the same worker tickets directly to the same queue before rule matching.
+An Agent upgrade alone is sufficient for existing installations.
+
+The Agent accepts `ticket.completed`, `ticket.failed`, `ticket.interrupted` and
+`ticket.interaction_required` from `codex`, `agy`, `acp` and `pi`. Supply
+`payload.env`, `payload.taskId` and, for an interaction, `payload.interactionId`.
+The final segment of the worker actor must match the delegating principal.
+An omitted principal uses the configured default. The response reports
+`queued_main` or `deduped` and a receipt ID. There is no worker cooldown.
+Existing worker ticket rules stay on disk for rollback and are inactive.
+
+The main conversation processes each result in order after the current turn.
+It can check the full result with `worker_task`, continue authorized work or
+finish silently. Only an explicit `notify_user` call delivers a notification.
+The internal exchange stays out of Console chat history. The main Agent can
+search its decision later with `history_search`.
+
+With persistent storage, pending callbacks survive restart in
+`automation.sqlite3`. A restart during execution can replay an unfinished
+turn. Verify external effects before repeating them. The Agent keeps the
+latest 500 settled receipts and 500 submission contexts per principal. Failures after
+model retries are recorded as failed and logged with the receipt ID.
+
 ## Automation and notifications
 
 - **L1 trigger ingress.** Set `HOMEVIEW_TRIGGER_TOKEN` or mount
   `homeview-trigger-token` in the Agent credential directory. With that
   credential, send JSON to `POST /internal/v1/triggers` with
-  `Authorization: Bearer <trigger-token>`. The Codex network can use
-  `http://personal-agent:4180/internal/v1/triggers`. Send `source` and
+  `Authorization: Bearer <trigger-token>`. For ordinary automation events send `source` and
   `kind` (or `eventType`), with optional `principal` (or `principalId`),
   `dedupeKey`, `priority`, `summary`, `timestamp` and a JSON object
   `payload` of up to 8192 serialized bytes. Actor IDs use their final
@@ -396,8 +424,7 @@ and TLS fixtures.
   and error category.
 - **Agent-managed automation.** Ask the Personal Agent to create or edit
   schedules, pause them, inspect trigger history, or tune rules and attention
-  settings. Schedules start empty. The initial Codex and HA rules are ordinary
-  editable records. Cron accepts numeric five-field expressions with
+  settings. Schedules start empty. The initial HA rule is editable. Cron accepts numeric five-field expressions with
   wildcards, lists, ranges and steps in the schedule's IANA timezone. An
   overdue recurring schedule fires once, then advances to the next future
   occurrence. A matching rule for `schedule.fired` can change admission.

@@ -173,7 +173,8 @@ export function homeviewMcpExtension(
   let directInstructions: string | undefined;
   let declarations: string | undefined;
   let codemodeServerSection: string | null | undefined;
-  return (activeSignal: () => AbortSignal | undefined): ExtensionFactory => async pi => {
+  return (activeSignal: () => AbortSignal | undefined,
+    workerSubmission?: () => ((env: string, id: string, mandate: string) => void) | undefined): ExtensionFactory => async pi => {
     if (codemode) {
       await createCodemodeExtension({ mode: 'on', models: false, inlineBudget: 0 })({
         ...pi,
@@ -230,12 +231,29 @@ export function homeviewMcpExtension(
         if (tool.exposure === 'hidden') startupTools?.delete(tool.name);
         // Use the site's exposure when building the snapshot, independent of Pi's discovery state.
         else startupTools?.set(tool.name, { ...metadata, exposure: server.exposure });
-        const guarded: ToolDefinition = { ...metadata, execute: (...args) => {
+        const guarded: ToolDefinition = { ...metadata, execute: async (...args) => {
           const turn = activeSignal();
           if (!turn || turn.aborted) throw new Error('Tool unavailable for this turn');
           const combined = args[2] ? AbortSignal.any([args[2], turn]) : turn;
           args[2] = combined;
-          return server.limit ? server.limit(combined, () => execute(...args)) : execute(...args);
+          // Capture the delegating turn before a user can steer it. Both
+          // direct and nested codemode calls pass through this registry.
+          const remember = tool.name === 'mcp__codex__worker_submit' && workerSubmission?.();
+          const result = await (server.limit ? server.limit(combined, () => execute(...args)) : execute(...args));
+          if (remember) {
+            try {
+              const block = result.content.find(item => item.type === 'text');
+              const task = JSON.parse(block?.text ?? '{}');
+              const { env, text } = args[1] as { env?: string; text?: string };
+              const id = task.id ?? task.taskId;
+              if (env && text && typeof id === 'string') remember(env, id, text);
+            } catch {
+              // A task is already running. A missing context hint must never
+              // turn a successful submission into a second submission.
+              console.warn(JSON.stringify({ event: 'worker_origin_unavailable' }));
+            }
+          }
+          return result;
         } };
         if (server.exposure === 'codemode') pi.registerTool(guarded);
         else if (tool.exposure === 'direct') direct.set(tool.name, guarded);

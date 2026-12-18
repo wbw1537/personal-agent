@@ -125,11 +125,15 @@ type QA = Pick<Transcript, 'role' | 'text'>;
 
 export function recentTail(messages: readonly QA[]) {
   const rounds: { question: string; answer?: string }[] = [];
+  let internal = false;
   for (const message of messages) {
     const text = message.text.trim();
     if (!text) continue;
-    if (message.role === 'user') rounds.push({ question: splitTurnEnvelope(text).text });
-    else {
+    if (message.role === 'user') {
+      const envelope = splitTurnEnvelope(text);
+      internal = envelope.meta.kind === 'worker_return';
+      if (!internal) rounds.push({ question: envelope.text });
+    } else if (!internal) {
       const latest = rounds.at(-1);
       if (latest) latest.answer = text;
     }

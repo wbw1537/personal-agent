@@ -1508,3 +1508,94 @@ test('owner resources reload in a live Pi episode, scoped external MCP in codemo
   const sys=requests.at(-1)!.messages.filter(m=>m.role==='system').map(m=>plainText(m.content)).join('');
   assert.doesNotMatch(sys,/mcp__demo__read/);
 });
+
+test('a worker callback resumes the main Pi conversation silently, including a nested MCP submission', async t => {
+  const codex = await mcpFixture(t, 'codex', server => {
+    server.registerTool('worker_submit', { inputSchema: { env: z.string(), text: z.string() } },
+      () => mcpText(JSON.stringify({ id: 'job-1', status: 'queued' })));
+  });
+  const requests: ModelRequest[] = [];
+  const model = createServer(async (req, res) => {
+    const input = await readJson(req) as ModelRequest;
+    requests.push(input);
+    if (requests.length === 1) {
+      const code = 'await tools.mcp__codex__worker_submit({env:"dev",text:"check the backup"}); return "submitted";';
+      return streamReply(res, undefined, [{ name: 'codemode', args: { code } }]);
+    }
+    streamReply(res, requests.length === 2 ? '已委派。' : requests.length === 3 ? 'internal decision' : '继续。');
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...codex.env, HOMEVIEW_DEFAULT_PRINCIPAL: 'owner' });
+  const triggerToken = 'worker-return-test-trigger-token';
+  const server = agentServer(run, token, undefined, { triggerToken });
+  const port = await listen(server);
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const reply = await postTurn(port, { request: 'chat', text: '调查备份，不用通知我' });
+  assert.equal((await reply.json()).text, '已委派。');
+  const result = await fetch('http://127.0.0.1:' + port + '/internal/v1/worker-events', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + triggerToken, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source: 'codex', principal: 'homeview:personal-agent:owner', kind: 'ticket.completed',
+      payload: { env: 'dev', taskId: 'job-1', finalText: 'backup verified' } }),
+  });
+  assert.equal((await result.json()).decision, 'queued_main');
+  const timeout = AbortSignal.timeout(8000);
+  while (run.automation!.workers.pending().length) await delay(10, undefined, { signal: timeout });
+  assert.equal(requests.length, 3);
+  const resumed = requests[2]!;
+  assert.match(latestUser(resumed), /kind: worker_return/);
+  assert.match(latestUser(resumed), /"mandate":"check the backup"/);
+  assert.match(latestUser(resumed), /"request":"调查备份，不用通知我"/);
+  assert.match(latestUser(resumed), /backup verified/);
+  assert.ok(resumed.messages.some(m => m.role === 'assistant' && plainText(m.content) === '已委派。'));
+  assert.equal(run.automation!.latestOutboxSeq('owner'), 0);
+  assert.equal((await (await postTurn(port, { text: '现在怎样？' })).json()).text, '继续。');
+  assert.ok(requests[3]!.messages.some(m => m.role === 'assistant' && plainText(m.content) === 'internal decision'));
+  const history = await run.console!.episodes('owner', 5, null);
+  assert.equal(history.episodes.length, 1);
+  assert.deepEqual(history.episodes[0]!.turns.map(turn => turn.text), ['调查备份，不用通知我', '已委派。', '现在怎样？', '继续。']);
+});
+
+test('an early direct MCP callback waits for submission context and lets the main agent choose to notify', async t => {
+  const triggerToken = 'worker-early-callback-fixture';
+  const requests: ModelRequest[] = [];
+  let port: number;
+  const codex = await mcpFixture(t, 'codex', server => {
+    server.registerTool('worker_submit', { inputSchema: { env: z.string(), text: z.string() } }, async args => {
+      const response = await fetch('http://127.0.0.1:' + port + '/internal/v1/triggers', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + triggerToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'pi', kind: 'ticket.interaction_required', principal: 'owner',
+          payload: { env: args.env, taskId: 'fast', interactionId: 'question' } }),
+      });
+      assert.equal((await response.json()).decision, 'queued_main');
+      assert.equal(requests.length, 1);
+      return mcpText(JSON.stringify({ id: 'fast' }));
+    });
+  });
+  const model = createServer(async (req, res) => {
+    const input = await readJson(req) as ModelRequest;
+    requests.push(input);
+    if (requests.length === 1) return streamReply(res, undefined, [
+      { name: 'mcp__codex__worker_submit', args: { env: 'dev', text: 'inspect only' } },
+    ]);
+    if (requests.length === 2) return streamReply(res, '检查中。');
+    if (requests.length === 3) return streamReply(res, undefined, [
+      { name: 'notify_user', args: { urgency: 'normal', text: '需要你选择目录。' } },
+    ]);
+    streamReply(res, 'Waiting for a decision.');
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...codex.env,
+    HOMEVIEW_DEFAULT_PRINCIPAL: 'owner', HOMEVIEW_MCP_EXPOSURE: 'direct' });
+  const server = agentServer(run, token, undefined, { triggerToken });
+  port = await listen(server);
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const reply = await postTurn(port, { request: 'chat', text: '检查目录' });
+  assert.equal((await reply.json()).text, '检查中。');
+  const timeout = AbortSignal.timeout(8000);
+  while (run.automation!.workers.pending().length) await delay(10, undefined, { signal: timeout });
+  assert.equal(requests.length, 4);
+  assert.match(latestUser(requests[2]!), /"mandate":"inspect only"/);
+  assert.match(latestUser(requests[2]!), /"request":"检查目录"/);
+  assert.equal(run.automation!.nextOutboxEvent('owner', 0)?.text, '需要你选择目录。');
+  assert.equal(run.automation!.latestOutboxSeq('owner'), 1);
+});

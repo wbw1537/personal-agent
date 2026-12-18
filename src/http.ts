@@ -17,6 +17,7 @@ import { PrincipalMailbox } from './mailbox.js';
 import { privateMemoryDirectory } from './private-storage.js';
 import { OrderedSpeechPipeline } from './speech-pipeline.js';
 import { defaultSubagentStallTimeoutMs, stallWatchdog } from './stall-watchdog.js';
+import { startWorkerReturns, workerEvent, workerTicket } from './worker-events.js';
 import { normalizeTrigger, startTriggers } from './triggers.js';
 import { abortError, AgentTurnError, ModelSelectionError, resolveReplyModes } from './turn.js';
 
@@ -257,26 +258,40 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
   if (audio?.synthesize) store.setSynthesizer(audio.synthesize.bind(audio));
   const mailbox = new PrincipalMailbox(run);
   run.bindMailbox?.(mailbox);
+  const workers = new AbortController();
+  let receiveWorker: ReturnType<typeof startWorkerReturns> | undefined;
   let triggers: ReturnType<typeof startTriggers> | undefined;
   const server = createServer({ requestTimeout: 30_000, headersTimeout: 5000 }, async (req, res) => {
     const address = server.address();
     const host = address && typeof address !== 'string' ? '127.0.0.1:' + address.port : undefined;
     const [path = '', query] = req.url?.split(/\?(.*)/s, 2) ?? [];
-    const triggerPath = path === '/internal/v1/triggers';
-    const isTrigger = req.method === 'POST' && req.url === '/internal/v1/triggers';
-    const internalHost = isTrigger && address && typeof address !== 'string' && req.headers.host === 'personal-agent:' + address.port;
+    const workerPath = path === '/internal/v1/worker-events';
+    const internalPath = workerPath || path === '/internal/v1/triggers';
+    const isCallback = req.method === 'POST' && internalPath && req.url === path;
+    const internalHost = isCallback && address && typeof address !== 'string' && req.headers.host === 'personal-agent:' + address.port;
     const origin = req.headers.origin;
     if (!host || (req.headers.host !== host && !internalHost)
-      || origin !== undefined && (triggerPath || !allowedOrigins.has(origin))) return json(res, 403, { error: 'Forbidden' });
+      || origin !== undefined && (internalPath || !allowedOrigins.has(origin))) return json(res, 403, { error: 'Forbidden' });
     if (req.method === 'GET' && req.url === '/healthz') return json(res, 200, { status: 'ready' });
-    if (isTrigger) {
-      if (!triggerBearer || !triggers || store.signal.aborted) return json(res, 503, { error: 'Trigger ingress unavailable' });
+    if (isCallback) {
+      if (!triggerBearer || store.signal.aborted) return json(res, 503, { error: 'Trigger ingress unavailable' });
       if (!bearerMatches(req.headers.authorization, triggerBearer)) return json(res, 401, { error: 'Unauthorized' });
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'JSON required' });
       let input: ReturnType<typeof triggerInput.parse>;
       try { input = triggerInput.parse(await body(req, true)); }
       catch { return json(res, 400, { error: 'Invalid trigger' }); }
       try {
+        // Older orchestrators post to /triggers. Both URLs share one worker
+        // queue and receipt identity, before any automation rule is consulted.
+        const kind = input.kind ?? input.eventType!;
+        if (workerPath || workerTicket(input.source, kind)) {
+          const actor = input.principal ?? input.principalId;
+          const parsed = workerEvent.safeParse({ ...input, kind, principal: actor?.split(':').at(-1) ?? defaultPrincipal });
+          if (!parsed.success) return json(res, 400, { error: 'Invalid worker event' });
+          if (!receiveWorker) return json(res, 503, { error: 'Worker queue unavailable' });
+          return json(res, 200, receiveWorker(parsed.data));
+        }
+        if (!triggers) return json(res, 503, { error: 'Trigger ingress unavailable' });
         const { response, job } = store.admit(normalizeTrigger(input, defaultPrincipal));
         json(res, 200, response);
         if (job) setImmediate(() => triggers?.enqueue(job));
@@ -570,11 +585,14 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
   });
   server.once('listening', () => {
     if (!store.signal.aborted) {
+      receiveWorker = startWorkerReturns(store.workers, mailbox, AbortSignal.any([workers.signal, store.signal]), jsonTurnTimeoutMs);
       triggers = startTriggers(store, mailbox, schedulerTickMs, run.runSubagent, subagentTimeoutMs,
         run.runExtension, run.recordExtensionOutcome);
     }
   });
   const stopAutomationTransport = () => {
+    workers.abort();
+    receiveWorker = undefined;
     triggers?.stop();
     triggers = undefined;
     events.close();

@@ -22,7 +22,7 @@ The decision record covers migration and regression scenarios across callers.
 | [wbw1537/homeview](https://github.com/wbw1537/homeview) | [`codex/homeview-p1`](https://github.com/wbw1537/homeview/tree/codex/homeview-p1) | Vue kiosk, local Surface Runtime, pinned Live XML scenes, A2UI v1.0 overlays, device state and audio playback | Personal Agent for turns, speech and proactive events (`audioRef`); optional local bindings for Home Assistant and Navidrome |
 | [wbw1537/voice-gateway](https://github.com/wbw1537/voice-gateway) | [`main`](https://github.com/wbw1537/voice-gateway) | Stateless speech transcription and synthesis, cloud/local provider selection (OpenRouter Qwen + SenseVoice/Kokoro fallback) and bounded queues | Personal Agent's audio proxy and configured cloud or local speech engines |
 | [wbw1537/knowledge-service](https://github.com/wbw1537/knowledge-service) | [`main`](https://github.com/wbw1537/knowledge-service) | Durable multi-domain SQLite+FTS5 graph, schema/secret validation and append-only `mutations.jsonl` rollback history | Personal Agent via MCP (sole runtime writer) |
-| [wbw1537/worker-orchestrator-mcp](https://github.com/wbw1537/worker-orchestrator-mcp) | [`main`](https://github.com/wbw1537/worker-orchestrator-mcp) | Durable multi-backend job execution (`codex`, `agy`, `pi`), SQLite task store and completion/approval webhooks | Personal Agent via MCP and `/internal/v1/triggers`, plus remote Codex/AGY/Pi worker endpoints |
+| [wbw1537/worker-orchestrator-mcp](https://github.com/wbw1537/worker-orchestrator-mcp) | [`main`](https://github.com/wbw1537/worker-orchestrator-mcp) | Durable multi-backend job execution (`codex`, `agy`, `pi`), SQLite task store and completion/approval webhooks | Personal Agent via MCP and [worker callbacks](README.md#worker-returns), plus remote Codex/AGY/Pi worker endpoints |
 | [wbw1537/astrbot_plugin_personal_agent_bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | [`main`](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | Persona-scoped channel routing, SSE streaming turn forwarding, voice transcription and `?channel=astrbot` L3 proactive delivery | Personal Agent via authenticated HTTPS and SSE |
 | [wbw1537/My_Server](https://github.com/wbw1537/My_Server) *(private)* | [`main`](https://github.com/wbw1537/My_Server) | Homelab deployment overlays, Nginx TLS ingress, [`homeview-wake`](https://github.com/wbw1537/My_Server/tree/main/services/nodedeck/wake), [`agent-browser`](https://github.com/wbw1537/My_Server/tree/main/services/agent-browser), [`colab-mcp-proxy`](https://github.com/wbw1537/My_Server/tree/main/services/colab-mcp-proxy), [`email-mcp`](https://github.com/wbw1537/My_Server/tree/main/services/email-mcp), [`agy-acp-bridge`](https://github.com/wbw1537/My_Server/tree/main/services/agy-acp-bridge), [`pi-worker`](https://github.com/wbw1537/My_Server/tree/main/services/pi-worker), Windmill/HA triggers, `homelab-cc-agent` and change history | NodeDeck, `debian-notification` and `fedora-dev` installations |
 
@@ -106,6 +106,11 @@ work can preempt reflection. SQLite commits episode closure, state revisions
 and the document journal together. The bounded `MEMORY.md` and `WORKING.md`
 hold the interactive working context. Episode summaries and transcripts form
 searchable history. The Knowledge Service owns the independent domain graph.
+
+[Worker callbacks](src/worker-events.ts) queue a private turn in the
+principal's main conversation. The MCP registry records the delegation context
+for both direct and codemode calls. The legacy trigger URL also routes worker
+tickets to this queue. Only the main conversation decides whether to notify.
 
 The automation store holds schedules, trigger admission rules, attention
 policy, audit and notification outbox. A dedicated credential authenticates L1

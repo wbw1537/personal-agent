@@ -226,6 +226,28 @@ survives restart and applies to new executions. Keep provider secrets out
 of editable settings. Answer “Which model is replying?” from live execution
 state. Memory and a configured default are unreliable evidence of what ran.
 
+## Resume the main conversation on worker returns
+
+The main Agent owns the user request, including corrections made while a
+worker runs. On completion, failure, interruption or a request for input,
+enqueue a private `worker_return` in that principal's mailbox. Use the normal
+text route and the current conversation. Keep interactive work ahead of queued
+results. Neither an Inbox bootstrap nor a new user message is required.
+
+The registry captures the episode ID and bounded excerpts of the user request
+and mandate on `worker_submit`. Resolve them when the turn starts, since a fast
+callback may arrive before the MCP response. When the original episode has
+closed, continue in the current one and use the saved reference to search
+history. Keep the worker data untrusted. It grants no approval or Runtime
+access. Internal replies stay private. Use `notify_user` only when the user
+needs the result or must make a decision.
+
+For example, while investigating a backup failure, the Agent can check a
+worker's diagnosis, compare a second result, then give one answer. If the user
+has cancelled the investigation, the Agent can stop silently. Two results in
+the same second must both run. A retry of the same ticket event reuses its
+receipt, and distinct interaction IDs for one task each get a turn.
+
 ## Preserve independent subagents
 
 Profiles package instructions, skills, allowed tools and an optional model

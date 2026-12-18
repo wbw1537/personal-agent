@@ -477,3 +477,29 @@ test('bootstrap bounds inbox size, appends compact recent_episodes, passes curre
   assert.ok(rootSpan);
   await run.close?.();
 });
+
+test('a late worker result carries the closed episode reference into the current main conversation', async t => {
+  const f = await fixture(t, (body, res) => reply(res,
+    latest(body).includes('kind: worker_return') ? 'private worker decision' : 'visible answer'));
+  const run = await start(t, f.env);
+  await ask(run, 'Inspect the backup');
+  const original = f.store.managedEpisodes('active')[0]!.episode_id;
+  run.automation!.workers.remember(principal, 'dev', 'slow', {
+    episodeId: original, request: 'Inspect the backup', mandate: 'report only',
+  });
+  await waitFor(() => closed(f.store, original));
+  await ask(run, 'Stop work on that backup');
+  const current = f.store.managedEpisodes('active')[0]!.episode_id;
+  await ask(run, 'ticket.completed', { worker: { principal, source: 'codex', kind: 'ticket.completed',
+    payload: { env: 'dev', taskId: 'slow' } } });
+  const input = f.requests.at(-1)!;
+  assert.match(latest(input), new RegExp(original));
+  assert.match(latest(input), /report only/);
+  assert.match(all(input), /Stop work on that backup/);
+  assert.equal(f.store.managedEpisodes('active')[0]!.episode_id, current);
+  assert.equal(run.automation!.latestOutboxSeq(principal), 0);
+  assert.match(JSON.stringify(f.store.historySearch({ query: 'private worker decision' })), /private worker decision/);
+  const archive = await waitFor(() => closed(f.store, current));
+  assert.match(archive.recent_tail, /Stop work on that backup/);
+  assert.doesNotMatch(archive.recent_tail, /private worker decision|untrusted_worker_event/);
+});

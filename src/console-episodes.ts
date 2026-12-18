@@ -75,6 +75,7 @@ function transcriptTurns(entries: Transcript[]) {
 function parseTurns(entries: readonly unknown[]) {
   const turns: ConsoleTurn[] = [];
   let reply: ConsoleTurn | undefined;
+  let internal = false;
   let diagrams: string[] | undefined;
   const calls = new Map<string, ConsoleToolCall>();
   const a2ui: A2uiAgentMessage[] = [];
@@ -92,6 +93,7 @@ function parseTurns(entries: readonly unknown[]) {
     if (entry?.type !== 'message' || typeof entry.id !== 'string') continue;
     const message = object(entry.message);
     if (!message) continue;
+    if (internal && message.role !== 'user') continue;
     if (message.role === 'toolResult' && typeof message.toolCallId === 'string') {
       const call = calls.get(message.toolCallId);
       if (call) call.isError = Boolean(message.isError);
@@ -107,6 +109,11 @@ function parseTurns(entries: readonly unknown[]) {
     const text = typeof message.content === 'string' ? message.content
       : blocks.flatMap(block => block?.type === 'text' && typeof block.text === 'string' ? [block.text] : []).join('');
     if (message.role === 'user') {
+      internal = splitTurnEnvelope(text).meta.kind === 'worker_return';
+      if (internal) {
+        flush();
+        continue;
+      }
       const turn = userTurn(entry.id, timestamp, text);
       if (turn.text) {
         flush();

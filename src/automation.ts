@@ -9,6 +9,7 @@ import { fallbackPolicies, handlerTypes, inboxPolicies, modelSelection, principa
   type TriggerDecision, type TriggerResponse, type TriggerSource, type Urgency } from './contract.js';
 import { extensionIdPattern, toolPatternRegex } from './extension-policy.js';
 import { defaultTimezone, localTimeFormatter, localTimeParts, nextCronOccurrence } from './cron.js';
+import { WorkerEvents, workerTicket } from './worker-events.js';
 import { initializeFile } from './private-storage.js';
 
 const hourMs = 3_600_000;
@@ -87,9 +88,6 @@ type RuleRow = {
   fallback_policy: FallbackPolicy; allowed_tools_json: string | null;
 };
 const bootstrapRules: TriggerRuleInput[] = [
-  { id: 'codex.ticket_terminal', source: 'codex', eventMatch: 'ticket.*', mode: 'auto',
-    cooldownSeconds: 10, dedupeWindowSeconds: 300, priority: 'normal',
-    instruction: 'Summarize Codex task completion, failure, or approval request concisely and call notify_user so the user sees the outcome or can approve. Pass a deterministic dedupeKey such as codex:<taskId> for the same outcome across callbacks, polls, and follow-ups.' },
   { id: 'ha.default', source: 'ha', eventMatch: '*', mode: 'observe',
     cooldownSeconds: 1800, dedupeWindowSeconds: 120, priority: 'normal',
     instruction: 'Observe Home Assistant events until the user or assistant promotes specific rules to auto.' },
@@ -275,6 +273,7 @@ async function synthesizeSpeech(synthesize: NonNullable<AudioProxy['synthesize']
 
 export class AutomationStore {
   private readonly db: DatabaseSync;
+  readonly workers: WorkerEvents;
   private readonly shutdown = new AbortController();
   private readonly outboxListeners = new Set<(event: ProactiveEvent) => void>();
   private synthesize?: AudioProxy['synthesize'];
@@ -424,6 +423,7 @@ export class AutomationStore {
           `);
         });
       }
+      this.workers = new WorkerEvents(this.db);
       this.pruneExpiredAudio();
     } catch (error) {
       this.db.close();
@@ -560,9 +560,10 @@ export class AutomationStore {
   }
 
   private saveRule(principal: string, input: TriggerRuleInput, now: number) {
+    check(!workerTicket(input.source, input.eventMatch), 'Worker tickets resume the main conversation directly.');
     const id = scopedId(principal, input.id);
     const old = this.db.prepare('SELECT * FROM trigger_rules WHERE id = ?').get(id) as RuleRow | undefined;
-    check(old || !this.db.prepare('SELECT 1 FROM trigger_rules WHERE principal = ? LIMIT 1 OFFSET 63').get(principal),
+    check((old && !workerTicket(old.source, old.event_match)) || this.activeRules(principal).length < 64,
       'Trigger rule limit reached (64).');
     const cooldown = input.cooldownSeconds ?? old?.cooldown_seconds ?? 300;
     const dedupe = input.dedupeWindowSeconds ?? old?.dedupe_window_seconds ?? 60;
@@ -608,10 +609,16 @@ export class AutomationStore {
     });
   }
 
+  private activeRules(principal: string) {
+    // Keep legacy ticket rules on disk for rollback, outside the editable quota.
+    return (this.db.prepare('SELECT * FROM trigger_rules WHERE principal = ? ORDER BY id').all(principal) as RuleRow[])
+      .filter(row => !workerTicket(row.source, row.event_match));
+  }
+
   listRules(principal: string) {
     return this.transaction(() => {
       this.seed(principal, this.now());
-      return (this.db.prepare('SELECT * FROM trigger_rules WHERE principal = ? ORDER BY id').all(principal) as RuleRow[]).map(ruleView);
+      return this.activeRules(principal).map(ruleView);
     });
   }
 
@@ -623,6 +630,7 @@ export class AutomationStore {
   }
 
   admit(event: EventInput) {
+    check(!workerTicket(event.source, event.kind), 'Use the worker callback queue.');
     check(principalPattern.test(event.principal), 'Invalid principal.');
     return this.transaction(() => this.recordAdmission(event, this.now()));
   }

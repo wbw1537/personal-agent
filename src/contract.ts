@@ -128,6 +128,7 @@ export type ProactiveEvent = {
 export type Turn = z.infer<typeof turnInput> & {
   // Internal-only metadata. The strict HTTP turn schema never accepts this field.
   runtimeAccess?: boolean;
+  worker?: import('./worker-events.js').WorkerReturn;
   trigger?: {
     source: TriggerSource; kind: string; ruleId?: string; quietHours: boolean;
     model?: string; eventId?: string; inboxPolicy?: InboxPolicy;
