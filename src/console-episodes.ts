@@ -1,6 +1,7 @@
 import { realpath } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { readA2uiMessages, type A2uiAgentMessage } from './a2ui.js';
+import { consoleAnswer } from './assistant-text.js';
 import { thinkingLevelInput, type ConsoleBootstrap, type ConsoleMessage } from './contract.js';
 import { lastJsonlEntries } from './episode-files.js';
 import type { MemoryManager, Transcript } from './memory.js';
@@ -64,7 +65,10 @@ function transcriptTurns(entries: Transcript[]) {
     if (entry.role === 'user') {
       diagrams = recordedDiagrams(entry.text);
       turns.push(userTurn(entry.entry_id, entry.timestamp, entry.text));
-    } else {
+    } else if (visibleText(entry.text)) {
+      // Legacy transcripts have no phase or stop reason. Keep the last
+      // assistant record between two user turns, as live delivery does.
+      if (turns.at(-1)?.role === 'assistant') turns.pop();
       turns.push({ id: entry.entry_id, timestamp: entry.timestamp, role: 'assistant',
         ...(diagrams && { diagrams }), text: visibleText(entry.text) });
     }
@@ -96,7 +100,11 @@ function parseTurns(entries: readonly unknown[]) {
     if (internal && message.role !== 'user') continue;
     if (message.role === 'toolResult' && typeof message.toolCallId === 'string') {
       const call = calls.get(message.toolCallId);
-      if (call) call.isError = Boolean(message.isError);
+      if (call) {
+        call.isError = Boolean(message.isError);
+        const ms = message.durationMs;
+        if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) call.durationMs = ms;
+      }
       if (reply && (message.toolName ?? call?.name) === 'render_a2ui' && !message.isError) {
         const messages = readA2uiMessages(object(message.details)?.a2ui);
         if (messages) a2ui.push(...messages);
@@ -106,9 +114,9 @@ function parseTurns(entries: readonly unknown[]) {
     if (message.role !== 'user' && message.role !== 'assistant') continue;
     const timestamp = typeof message.timestamp === 'number' ? message.timestamp : Date.parse(String(entry.timestamp));
     const blocks = Array.isArray(message.content) ? message.content.map(object) : [];
-    const text = typeof message.content === 'string' ? message.content
-      : blocks.flatMap(block => block?.type === 'text' && typeof block.text === 'string' ? [block.text] : []).join('');
     if (message.role === 'user') {
+      const text = typeof message.content === 'string' ? message.content
+        : blocks.flatMap(block => block?.type === 'text' && typeof block.text === 'string' ? [block.text] : []).join('');
       internal = splitTurnEnvelope(text).meta.kind === 'worker_return';
       if (internal) {
         flush();
@@ -122,11 +130,10 @@ function parseTurns(entries: readonly unknown[]) {
       }
       continue;
     }
-    if (message.stopReason === 'error' || message.stopReason === 'aborted') continue;
-    const visible = visibleText(text);
-    const combined = [reply?.text, visible].filter(Boolean).join('\n\n');
+    if (message.stopReason === 'error' || message.stopReason === 'aborted' || message.stopReason === 'length') continue;
+    const visible = visibleText(consoleAnswer(message.content, message.stopReason));
     reply = { ...(diagrams && { diagrams }), id: visible || !reply ? entry.id : reply.id, role: 'assistant',
-      text: combined, timestamp: visible || !reply ? timestamp : reply.timestamp };
+      text: visible || reply?.text || '', timestamp: visible || !reply ? timestamp : reply.timestamp };
     for (const block of blocks) {
       if (block?.type !== 'toolCall' || typeof block.id !== 'string' || typeof block.name !== 'string') continue;
       const summary = toolSummary(block.name, block.arguments) ?? '';

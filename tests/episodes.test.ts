@@ -163,6 +163,8 @@ test('substantive idle reflection runs once per close and safely applies documen
     if (isReflection(body)) {
       reflections++;
       assert.match(text(body.messages[0]!.content), /80% watermark/);
+      if (reflections === 1) assert.match(text(body.messages[0]!.content), /WORKING.md uses 4080 of 4096 UTF-8 bytes.*3000/);
+      else assert.doesNotMatch(text(body.messages[0]!.content), /WORKING.md uses/);
       assert.equal(body.max_completion_tokens ?? body.max_tokens, 4000);
       assert.equal(body.reasoning_effort, undefined);
       assert.equal(body.tools, undefined);
@@ -175,7 +177,8 @@ test('substantive idle reflection runs once per close and safely applies documen
       }));
     }
     if (body.messages.at(-1)?.role === 'tool') return reply(res, 'Updated.');
-    return reply(res, undefined, [{ name: 'update_state', args: { action: 'update_working', content: 'Tentative garden outline.' } }]);
+    return reply(res, undefined, [{ name: 'update_state', args: { action: 'update_working',
+      content: reflections ? 'Tentative garden outline.' : '花'.repeat(1360) } }]);
   }, 140);
   f.store.documents.patchMemory({ section: 'Identity & Profile', op: 'add', content: 'A'.repeat(5000) });
   const run = await start(t, f.env);

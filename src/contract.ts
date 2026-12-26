@@ -129,6 +129,7 @@ export type Turn = z.infer<typeof turnInput> & {
   // Internal-only metadata. The strict HTTP turn schema never accepts this field.
   runtimeAccess?: boolean;
   worker?: import('./worker-events.js').WorkerReturn;
+  workerDelivery?: import('./worker-events.js').WorkerDelivery;
   trigger?: {
     source: TriggerSource; kind: string; ruleId?: string; quietHours: boolean;
     model?: string; eventId?: string; inboxPolicy?: InboxPolicy;
@@ -236,7 +237,7 @@ export type ConsoleMessage = {
   diagrams?: string[];
   id: string; role: 'user' | 'assistant'; text: string; timestamp: number;
   source?: string; model?: string; thinkingLevel?: Turn['thinkingLevel'];
-  toolCalls?: { id: string; name: string; summary: string; isError: boolean }[];
+  toolCalls?: { id: string; name: string; summary: string; isError: boolean; durationMs?: number }[];
   a2ui?: A2uiAgentMessage[];
 };
 export const compactInput = z.strictObject({

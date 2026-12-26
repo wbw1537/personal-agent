@@ -36,6 +36,13 @@ browser requests. Any non-browser client can set it. A service bearer,
 principal string or surface name alone cannot grant Runtime access. Background
 jobs and delegated tasks retain their own tool restrictions.
 
+Console completion and history use [the same projection](../src/assistant-text.ts).
+A tool preamble can appear during streaming. After completion only the final
+answer remains, with tool records, their recorded durations and validated
+surfaces. If the provider supplies both commentary and a final answer, keep
+the final blocks. For providers without phases use the last completed reply.
+Never project reasoning blocks. QQ retains its own progress delivery policy.
+
 ## Resolve presentation per delivery
 
 An owner may ask for a dashboard in Console and continue the discussion in
@@ -247,6 +254,32 @@ worker's diagnosis, compare a second result, then give one answer. If the user
 has cancelled the investigation, the Agent can stop silently. Two results in
 the same second must both run. A retry of the same ticket event reuses its
 receipt, and distinct interaction IDs for one task each get a turn.
+
+Both webhook routes distinguish admission from successful consumption. A
+mailbox wait consumes no attempt. A failed model turn keeps the payload and
+its next due time across restarts. New tickets can run during backoff. Record
+possible effects before a tool runs. For example, after a timeout following
+a notification, an automatic retry can review the result but cannot notify
+again, even through codemode. Interrupted attempts and explicit resends of
+failed tickets also use read-only review. Old failed rows have no payload,
+so they wait for a matching resend. A completed receipt stays deduplicated.
+Only the owning principal in foreground chat can look up delivery status by
+task ID. See [recovery cases](../tests/worker-events.test.ts).
+
+## Keep active work and graph maintenance recoverable
+
+On substantive episode close, tell the reflection model the actual byte
+usage once WORKING.md reaches 80% capacity. Keep unresolved commitments
+and constraints first, and summarize completed details in the episode.
+A size target guides editing. The original document remains authoritative
+on a stale revision or invalid proposal.
+
+Use Knowledge resolution for names and IDs, and exact collection filters
+for queries. The service validates the final merged graph atomically. A
+failed batch can be corrected as a unit. An ambiguous transport failure
+requires reading the affected records before a retry. Trace only bounded
+error codes, operation indexes and per-tool call ordinals. Two writes in
+one turn need not be retries of the same operation.
 
 ## Preserve independent subagents
 

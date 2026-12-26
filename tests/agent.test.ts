@@ -288,6 +288,40 @@ test('hybrid MCP inlines Knowledge signatures and exposes server instructions on
     /mcp__knowledge__knowledge_resolve\(args: \{ query: string; \}\): Promise<\{ content: Array</);
 });
 
+test('Knowledge retries expose bounded diagnostic codes and ordinals without graph contents', async t => {
+  const collector = await collectSpans(t);
+  let attempts = 0;
+  const knowledge = await mcpFixture(t, 'knowledge', server => {
+    server.registerTool('knowledge_mutate', { inputSchema: { reason: z.string() } }, () =>
+      ++attempts === 1 ? { ...mcpText('knowledge_error=value_length ops[2] private detail'), isError: true }
+        : mcpText('ok'));
+    server.registerTool('knowledge_query', { inputSchema: { limit: z.number().max(100) } },
+      () => mcpText('none'));
+  });
+  const model = createServer(async (req, res) => {
+    const input = await readJson(req) as ModelRequest;
+    if (input.messages.at(-1)?.role !== 'user') return streamReply(res, 'reviewed');
+    const code = `
+      const mutate = tools.mcp__knowledge__knowledge_mutate;
+      try { await mutate({reason: "private fixture data"}); } catch {}
+      await mutate({reason: "changed private fixture"});
+      try { await tools.mcp__knowledge__knowledge_query({limit: 101}); } catch {}
+      return "reviewed";
+    `;
+    streamReply(res, undefined, [{ name: 'codemode', args: { code } }]);
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...knowledge.env, ...collector.env });
+  t.after(() => run.close?.());
+  await run({ ...turn, request: 'chat' }, AbortSignal.timeout(15_000));
+  await collector.waitFor(() => collector.spans.some(span => span.name === 'turn'));
+  const spans = collector.spans.map(attrs).filter(s => String(s.toolName).startsWith('mcp__knowledge__'));
+  assert.deepEqual(spans.map(s => [s['homeview.knowledge.call'], s['homeview.knowledge.error'],
+    s['homeview.knowledge.op_index']]), [['1', 'value_length', '2'], ['2', undefined, undefined],
+    ['1', 'arguments', undefined]]);
+  assert.doesNotMatch(JSON.stringify(collector.spans), /private fixture|private detail|Received arguments/);
+});
+
 test('hybrid MCP exposes worker session search and returns the matching turn to the model', async t => {
   const calls: unknown[] = [];
   const codex = await mcpFixture(t, 'codex', server => {
@@ -1553,6 +1587,48 @@ test('a worker callback resumes the main Pi conversation silently, including a n
   const history = await run.console!.episodes('owner', 5, null);
   assert.equal(history.episodes.length, 1);
   assert.deepEqual(history.episodes[0]!.turns.map(turn => turn.text), ['调查备份，不用通知我', '已委派。', '现在怎样？', '继续。']);
+});
+
+test('a failed worker receipt can be resent across URLs with read-only Pi tools and queried privately', async t => {
+  const requests: ModelRequest[] = [];
+  const model = createServer(async (req, res) => {
+    const input = await readJson(req) as ModelRequest;
+    requests.push(input);
+    if (requests.length === 1) return streamReply(res, 'reviewed');
+    if (requests.length === 2) return streamReply(res, undefined,
+      [{ name: 'history_search', args: { worker_task_id: 'fixture' } }]);
+    streamReply(res, 'checked');
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), HOMEVIEW_DEFAULT_PRINCIPAL: 'owner' });
+  const triggerToken = 'worker-recovery-fixture-token';
+  const server = agentServer(run, token, undefined, { triggerToken });
+  const port = await listen(server);
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const worker = { source: 'codex', kind: 'ticket.completed', principal: 'owner',
+    payload: { env: 'dev', taskId: 'fixture', finalText: 'private report' } } as const;
+  const store = run.automation!.workers;
+  const { eventId } = store.accept(worker);
+  store.start(store.next('owner')!.delivery);
+  store.finish(eventId, 'model_error');
+  const submit = async (path: string) => (await fetch('http://127.0.0.1:' + port + '/internal/v1/' + path, {
+    method: 'POST', headers: { Authorization: 'Bearer ' + triggerToken, 'Content-Type': 'application/json' },
+    body: JSON.stringify(worker),
+  })).json();
+  assert.deepEqual(await submit('triggers'), { accepted: true, decision: 'queued_main', eventId });
+  const timeout = AbortSignal.timeout(8000);
+  while (store.pending().length) await delay(10, undefined, { signal: timeout });
+  assert.deepEqual(await submit('worker-events'), { accepted: false, decision: 'deduped', eventId });
+  const active = requests[0]!.tools.map(tool => tool.function.name);
+  assert.ok(active.includes('history_search'));
+  assert.ok(active.every(name => ['history_search', 'attention_policy_get', 'subagent_get', 'subagent_events'].includes(name)));
+  assert.match(latestUser(requests[0]!), /worker_recovery: Read-only/);
+  assert.equal((await postTurn(port, { text: 'check delivery' })).status, 200);
+  assert.ok(requests[1]!.tools.some(tool => tool.function.name === 'notify_user'));
+  const receipt = plainText(requests[2]!.messages.at(-1)!.content);
+  assert.match(receipt, /"deliveryStatus":"completed"/);
+  assert.doesNotMatch(receipt, /private report/);
+  assert.equal(run.automation!.latestOutboxSeq('owner'), 0);
 });
 
 test('an early direct MCP callback waits for submission context and lets the main agent choose to notify', async t => {

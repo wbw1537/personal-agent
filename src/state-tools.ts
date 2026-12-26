@@ -1,7 +1,7 @@
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import Type from 'typebox';
 import type { MemoryStore } from './memory.js';
-import { memoryBytes, memorySections, StateInputError } from './state-documents.js';
+import { memoryBytes, memorySections, StateInputError, workingBytes } from './state-documents.js';
 
 const result = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data) }], details: {} });
 const errorResult = (error: string) => ({ ...result({ error }), isError: true });
@@ -18,7 +18,8 @@ export function updateStateTool(store: MemoryStore, available: () => boolean) {
   return defineTool({
     name: 'update_state',
     label: 'Update personal state',
-    description: 'Foreground-only state tool (unavailable in background triggers/subagents). Use patch_memory for one MEMORY.md bullet, consolidate_memory to atomically rewrite/deduplicate/prune MEMORY.md with its three fixed headings, or update_working to replace WORKING.md.',
+    description: 'Foreground-only state tool (unavailable in background triggers/subagents). Use patch_memory for one MEMORY.md bullet, consolidate_memory to atomically rewrite/deduplicate/prune MEMORY.md with its three fixed headings, or update_working to replace WORKING.md.'
+      + ' Keep unresolved commitments, prune completed work and aim for 3000 UTF-8 bytes (hard limit ' + workingBytes + ').',
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal('patch_memory'),
@@ -48,17 +49,30 @@ export function updateStateTool(store: MemoryStore, available: () => boolean) {
   });
 }
 
-export function historySearchTool(store: MemoryStore, available: () => boolean) {
+export function historySearchTool(store: MemoryStore, available: () => boolean, foreground: () => boolean = () => false,
+  receipts?: (taskId: string) => unknown) {
   return defineTool({
     name: 'history_search',
     label: 'Search conversation history',
-    description: 'Find earlier episodes and matching conversation text. Provide episode_id to read messages in chronological order. Use next_after as after to continue an episode.',
+    description: 'Find earlier episodes and matching conversation text. Provide episode_id to read messages in chronological order. Use next_after as after to continue an episode.'
+      + ' In foreground chat, use worker_task_id alone to check private callback delivery. Read actual results with worker_task.',
     parameters: Type.Object({
       query: Type.Optional(Type.String({ minLength: 1, maxLength: 300 })),
       episode_id: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
       after: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+      worker_task_id: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
     }, { additionalProperties: false }),
-    async execute(_id, input) { return perform(available, () => store.historySearch(input)); },
+    async execute(_id, input) {
+      return perform(available, () => {
+        if (input.worker_task_id !== undefined) {
+          if (!receipts || !foreground() || Object.keys(input).length !== 1) {
+            throw new StateInputError('Use worker_task_id alone in foreground chat.');
+          }
+          return { receipts: receipts(input.worker_task_id) };
+        }
+        return store.historySearch(input);
+      });
+    },
   });
 }

@@ -402,10 +402,15 @@ The internal exchange stays out of Console chat history. The main Agent can
 search its decision later with `history_search`.
 
 With persistent storage, pending callbacks survive restart in
-`automation.sqlite3`. A restart during execution can replay an unfinished
-turn. Verify external effects before repeating them. The Agent keeps the
-latest 500 settled receipts and 500 submission contexts per principal. Failures after
-model retries are recorded as failed and logged with the receipt ID.
+`automation.sqlite3`. After a failed turn the queue retries after 15 and 90
+seconds, letting other results through in between. A possible write or an
+interrupted execution limits recovery to a private read-only review. A
+failed receipt can be explicitly redelivered for one such review under
+its original ID. Pending and completed duplicates are acknowledged without
+another turn. Failed payloads are retained until success or receipt eviction.
+The Agent keeps the latest 500 settled receipts and 500 submission contexts
+per principal. In foreground chat, `history_search({worker_task_id: "…"})`
+returns delivery metadata only. Use `worker_task` for the actual result.
 
 ## Automation and notifications
 
@@ -477,7 +482,10 @@ Each principal has a SQLite database and a private subdirectory with
 `MEMORY.md` (6,144 UTF-8 bytes) and `WORKING.md` (4,096 UTF-8 bytes). With
 neither directory set, state lasts for the life of the process. The
 foreground `update_state` tool edits individual memory bullets or replaces
-working state. SQLite keeps the last 20 revisions of each document.
+working state. SQLite keeps the last 20 revisions of each document. At 80%
+of the working-state limit, episode reflection requests a complete, compact
+replacement targeting 3,000 bytes. Unresolved commitments take priority
+over the target. Oversized proposals leave the previous document intact.
 
 `history_search` looks up episode summaries and original transcript text,
 including turns Pi later compacts. Expanding an episode returns chronological

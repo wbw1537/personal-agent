@@ -128,7 +128,7 @@ const knownArguments: Record<string, readonly string[]> = {
   compact_context: ['instructions', 'keepRecentTokens'],
   spawn_subagent: ['task', 'model', 'contextBrief', 'notifyOnComplete', 'wait', 'waitTimeoutSeconds', 'allowedTools'],
   update_state: ['action', 'section', 'op', 'match', 'content'],
-  history_search: ['query', 'episode_id', 'limit', 'after'],
+  history_search: ['query', 'episode_id', 'limit', 'after', 'worker_task_id'],
   schedule_upsert: ['id', 'name', 'kind', 'runAt', 'delaySeconds', 'cronExpr', 'intervalSeconds', 'timezone', 'prompt', 'priority', 'enabled', 'model', 'inheritContext', 'inboxPolicy', 'handlerType', 'extensionId', 'extensionInput', 'fallbackPolicy', 'allowedTools'],
   schedule_list: ['includeDisabled'],
   schedule_delete: ['id'],
@@ -249,6 +249,20 @@ function redactedToolArguments(keys: readonly string[], args: unknown) {
     .map(key => [key, '[redacted]'])));
 }
 
+// Never copy a tool exception or any argument to telemetry. Pi validation
+// failures can include the complete submitted batch, even on nested calls.
+function knowledgeFailure(result: unknown): Attributes {
+  const blocks = (result as { content?: unknown })?.content;
+  const first = Array.isArray(blocks) && blocks.find(block => block?.type === 'text');
+  const text = typeof first?.text === 'string' ? first.text.slice(0, 512) : '';
+  const tagged = /\bknowledge_error=(value_length|value_shape|prop_count|qualifiers|summary|secret|reference|alias|role|entity|graph)\b(?: ops\[(\d{1,2})\])?/.exec(text);
+  const code = /Validation failed for tool|Input validation error|unknown field/i.test(text) ? 'arguments'
+    : tagged?.[1] ?? (/timed out|timeout/i.test(text) ? 'timeout' : 'other');
+  const index = Number(tagged?.[2]);
+  return { 'homeview.knowledge.error': code,
+    ...(code === tagged?.[1] && index < 64 && { 'homeview.knowledge.op_index': index }) };
+}
+
 export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: string, model: string,
   mcpArgumentKeys: (name: string) => readonly string[] | undefined = () => undefined,
   modelAlias?: string) {
@@ -266,6 +280,7 @@ export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: 
   let compaction: TelemetrySpan | undefined;
   let bootstrap: BootstrapMetrics | undefined;
   const tools = new Map<string, { span: TelemetrySpan; started: number }>();
+  const knowledgeCalls = new Map<string, number>();
 
   return {
     setBootstrapMetrics(metrics: BootstrapMetrics) {
@@ -314,8 +329,12 @@ export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: 
           const keys = Object.hasOwn(knownArguments, event.toolName) ? knownArguments[event.toolName]
             : /^mcp__[a-z0-9_-]+__[a-zA-Z0-9_-]+$/.test(event.toolName) ? mcpArgumentKeys(event.toolName) : undefined;
           const toolName = keys ? event.toolName : 'unrecognized';
+          const knowledge = toolName.startsWith('mcp__knowledge__knowledge_');
+          const ordinal = (knowledgeCalls.get(toolName) ?? 0) + 1;
+          if (knowledge) knowledgeCalls.set(toolName, ordinal);
           tools.set(event.toolCallId, { started, span: exporter.start('tool', {
             'langfuse.observation.type': 'tool', 'gen_ai.tool.name': toolName, toolName,
+            ...(knowledge && { 'homeview.knowledge.call': ordinal }),
             'langfuse.observation.input': redactedToolArguments(keys ?? [], event.args),
           }, root, started) });
           break;
@@ -323,6 +342,7 @@ export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: 
         case 'tool_execution_end': {
           const tool = tools.get(event.toolCallId);
           tool?.span.end({ durationMs: Math.round(event.durationMs ?? performance.now() - tool.started),
+            ...(event.isError && event.toolName.startsWith('mcp__knowledge__knowledge_') && knowledgeFailure(event.result)),
             isError: event.isError }, event.isError);
           tools.delete(event.toolCallId);
           break;

@@ -2,7 +2,7 @@ import { completeSimple } from '@earendil-works/pi-ai/compat';
 import { z } from 'zod';
 import type { CompactionTarget } from './compaction.js';
 import type { Episode, Transcript } from './memory.js';
-import { memorySections, type ReflectionState } from './state-documents.js';
+import { memorySections, workingBytes, type ReflectionState } from './state-documents.js';
 
 const memoryPatch = z.strictObject({
   section: z.enum(memorySections),
@@ -52,9 +52,13 @@ export async function reflectEpisode(target: CompactionTarget, episode: Episode,
   transcripts: readonly Transcript[], signal: AbortSignal, timezone = 'Asia/Shanghai', now = Date.now()): Promise<ReflectionOutcome> {
   const { model, apiKey } = target;
   const consolidate = Buffer.byteLength(state.memoryMd) > 4915;
+  const workingSize = Buffer.byteLength(state.workingMd);
   const systemPrompt = 'Write an episode reflection for a personal assistant. Return ONLY valid raw JSON (no markdown fences or commentary) ' +
     'with a concise episodeSummary and optionally workingMd and memoryOps. Start episodeSummary with a short [Topic] headline followed by key decisions, open questions, and useful plain-text history. ' +
-    'workingMd holds ONLY active non-scheduled focus and unresolved follow-ups (at most 4096 UTF-8 bytes): compare dates against currentTime and actively prune completed, superseded, or date-expired items. ' +
+    `workingMd holds ONLY active non-scheduled focus and unresolved follow-ups (at most ${workingBytes} UTF-8 bytes). Compare dates against currentTime and actively prune completed, superseded, or date-expired items. ` +
+    (workingSize >= workingBytes * 0.8
+      ? `WORKING.md uses ${workingSize} of ${workingBytes} UTF-8 bytes. Return a complete compacted workingMd targeting 3000 UTF-8 bytes. Merge duplicate notes and move resolved detail to episodeSummary. Preserve unresolved commitments, constraints, references and next actions even if the target cannot be reached. `
+      : '') +
     'memoryOps is an array of single-bullet changes using section, op (add, replace, remove), match and content as applicable. ' +
     'Only retain explicit lasting subjective identity, communication preferences or behavioral guardrails NOT already covered in memoryMd. ' +
     'Never duplicate existing bullets; move long operational playbooks to /workspace/memory/*.md pointers rather than bloating MEMORY.md. ' +

@@ -83,6 +83,9 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
     'principal: ' + principalId,
     'source: ' + (worker ? `worker:${worker.source}:${worker.kind}` : trigger ? `trigger:${trigger.source}:${kind}` : 'homeview:' + (turn.originSurfaceId ?? turn.sessionId)),
     'kind: ' + (worker ? 'worker_return' : trigger ? 'trigger' : 'user_turn'),
+    ...(worker && turn.workerDelivery?.reviewOnly
+      ? ['worker_recovery: Read-only review. Prior actions may have completed. Record the decision privately and identify unresolved work.']
+      : []),
     ...(trigger ? [`rule_id: ${trigger.ruleId ?? 'none'}`, `quiet_hours: ${trigger.quietHours ? 'active' : 'inactive'}`] : []),
     'input_mode: ' + (turn.inputMode ?? 'text'),
     ...(turn.images ? ['image_count: ' + turn.images.length] : []),

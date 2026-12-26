@@ -55,7 +55,7 @@ function modelReply(res: ServerResponse, model: string, text?: string, tool?: To
     choices: [{ index: 0, delta, finish_reason }],
   }) + '\n\n';
   res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-  res.write(frame(tool ? { role: 'assistant', tool_calls: [{ index: 0, id: 'console_call', type: 'function',
+  res.write(frame(tool ? { role: 'assistant', content: 'Checking before the tool.', tool_calls: [{ index: 0, id: 'console_call', type: 'function',
     function: { name: tool.name, arguments: JSON.stringify(tool.arguments) } }] } : { role: 'assistant', content: text }, null));
   res.end(frame({}, tool ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n');
 }
@@ -306,6 +306,7 @@ test('console episodes read the saved branch and fallback transcripts without in
   const turn = await postTurn(firstBase, { sessionId: 'web-console', text: 'Check knowledge', model: 'homeview-compatible/console-fixture', thinkingLevel: 'off' },
     { ...bearer, Accept: 'text/event-stream' });
   const stream = await turn.text();
+  assert.equal(sseEvents(stream, 'done')[0].text, 'Knowledge checked.');
   const [meta] = sseEvents(stream, 'meta');
   assert.deepEqual(meta.diagrams, ['svg', 'mermaid']);
   assert.ok(meta.startedAt > 0);
@@ -317,6 +318,7 @@ test('console episodes read the saved branch and fallback transcripts without in
   assert(ended.durationMs >= 0);
   assert.equal(toolCalls, 1);
   const active = await (await fetch(firstBase + '/v1/console/episodes', { headers: bearer })).json();
+  assert.equal(active.episodes[0].turns[1].text, 'Knowledge checked.');
   const id = active.episodes[0].episode_id as string;
   await first.close?.();
 
@@ -357,7 +359,8 @@ test('console episodes read the saved branch and fallback transcripts without in
     { role: 'user', text: 'Check knowledge', model: 'homeview-compatible/console-fixture', source: 'homeview:web-console', thinkingLevel: 'off' });
   assert.deepEqual(assistant.diagrams, ['svg', 'mermaid']);
   assert.equal(assistant.text, 'Knowledge checked.');
-  assert.deepEqual(assistant.toolCalls, [{ id: 'console_call', name: 'codemode', summary: started.summary, isError: false }]);
+  assert.deepEqual(assistant.toolCalls, [{ id: 'console_call', name: 'codemode', summary: started.summary,
+    isError: false, durationMs: ended.durationMs }]);
   assert.doesNotMatch(JSON.stringify(page), /<turn_meta>|episode_bootstrap|homeview_state|homeview_inbox|private tool payload|fixture secret|jsonl_path/);
   const older = await get('?limit=10&before=' + page.nextBefore);
   assert.deepEqual(older.episodes.map((ep: { episode_id: string }) => ep.episode_id), ['old-c', 'old-b', 'old-a']);
