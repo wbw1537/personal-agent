@@ -86,6 +86,22 @@ test('legacy state and transcripts migrate once, preserve private files and stag
   } finally { reopened.close(); }
 });
 
+test('compaction cannot overwrite newer working state even if the text was restored', async t => {
+  const store = new MemoryStore(principal, await directory(t), now);
+  t.after(() => store.close());
+  const docs = store.documents;
+  docs.updateWorking('open tasks');
+  const snapshot = docs.reflectionSnapshot();
+  docs.updateWorking('one more');
+  docs.updateCompactedWorking(snapshot, 'stale proposal', 'manual');
+  assert.equal(store.state().workingMd, 'one more');
+  docs.updateWorking('open tasks');
+  docs.updateCompactedWorking(snapshot, 'stale proposal', 'manual');
+  assert.equal(store.state().workingMd, 'open tasks');
+  docs.updateCompactedWorking(docs.reflectionSnapshot(), 'fresh proposal', 'manual');
+  assert.equal(store.state().workingMd, 'fresh proposal');
+});
+
 test('line patches, UTF-8 bounds, revision retention, and the consolidation shrink breaker', async t => {
   const path = await directory(t);
   const store = new MemoryStore(principal, path, now);

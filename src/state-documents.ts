@@ -6,6 +6,15 @@ export const memorySections = ['Identity & Profile', 'Communication Preferences'
 export type MemorySection = typeof memorySections[number];
 export const memoryBytes = 6144;
 export const workingBytes = 4096;
+
+export function workingStateGuidance(workingMd: string, summary: 'episodeSummary' | 'summary') {
+  const used = Buffer.byteLength(workingMd);
+  if (used < workingBytes * 0.8) return '';
+  return `WORKING.md uses ${used} of ${workingBytes} UTF-8 bytes. Return a complete compacted workingMd targeting 3000 UTF-8 bytes. `
+    + `Merge duplicate notes and move resolved detail to ${summary}. `
+    + 'Preserve unresolved commitments, constraints, references and next actions even if the target cannot be reached. ';
+}
+
 export const consolidationMinRetention = 0.35;
 export const stateMessageType = 'homeview_state';
 export const episodeBootstrapType = 'episode_bootstrap';
@@ -114,10 +123,12 @@ export class StateDocuments {
     }
   }
 
-  private update(name: DocName, reason: string, now: number, transform: (old: string) => string) {
+  private update(name: DocName, reason: string, now: number, transform: (old: string) => string | undefined) {
     const content = transaction(this.db, () => {
       this.applyPending();
-      const updated = transform(this.read(name) ?? (name === 'MEMORY.md' ? emptyMemory : ''));
+      const old = this.read(name) ?? (name === 'MEMORY.md' ? emptyMemory : '');
+      const updated = transform(old);
+      if (updated === undefined) return old;
       this.stage(name, updated, reason, now);
       return updated;
     });
@@ -145,13 +156,22 @@ export class StateDocuments {
     };
   }
 
+  private matchesSnapshot(expected: ReflectionState) {
+    const current = this.reflectionState();
+    return current.revision === expected.revision && current.memoryMd === expected.memoryMd
+      && current.workingMd === expected.workingMd;
+  }
+
+  updateCompactedWorking(expected: ReflectionState, content: string, reason: string) {
+    this.update('WORKING.md', 'compaction:' + reason, Date.now(),
+      () => this.matchesSnapshot(expected) ? content : undefined);
+  }
+
   // Inside the episode close transaction, reject stale proposals before staging any document.
   stageReflection(expected: ReflectionState, changes: ReflectionChanges, now: number) {
-    const current = this.reflectionState();
-    if (current.revision !== expected.revision || current.memoryMd !== expected.memoryMd
-      || current.workingMd !== expected.workingMd) return;
+    if (!this.matchesSnapshot(expected)) return;
     const month = utcMonth(now);
-    let memory = current.memoryMd;
+    let memory = expected.memoryMd;
     if (changes.consolidatedMemoryMd !== undefined) {
       try { memory = validateConsolidation(changes.consolidatedMemoryMd, memory, month); }
       catch (error) { if (!(error instanceof StateInputError)) throw error; }

@@ -261,15 +261,18 @@ its next due time across restarts. New tickets can run during backoff. Record
 possible effects before a tool runs. For example, after a timeout following
 a notification, an automatic retry can review the result but cannot notify
 again, even through codemode. Interrupted attempts and explicit resends of
-failed tickets also use read-only review. Old failed rows have no payload,
+failed tickets also use read-only review. Apply the review tool list after
+MCP discovery because Pi can activate codemode during startup. Check every
+tool call again at execution and keep review compaction from writing working
+state. Restore foreground tools after the turn. Old failed rows have no payload,
 so they wait for a matching resend. A completed receipt stays deduplicated.
 Only the owning principal in foreground chat can look up delivery status by
 task ID. See [recovery cases](../tests/worker-events.test.ts).
 
 ## Keep active work and graph maintenance recoverable
 
-On substantive episode close, tell the reflection model the actual byte
-usage once WORKING.md reaches 80% capacity. Keep unresolved commitments
+On substantive episode close and context compaction, tell the model the
+actual byte usage once WORKING.md reaches 80% capacity. Keep unresolved commitments
 and constraints first, and summarize completed details in the episode.
 A size target guides editing. The original document remains authoritative
 on a stale revision or invalid proposal.

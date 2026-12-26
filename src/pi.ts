@@ -151,6 +151,7 @@ type Delivery = {
   assistantFailed?: boolean;
   assistantErrorMessage?: string;
   inboxEventIds?: string[];
+  foregroundTools?: string[];
   telemetry?: ReturnType<typeof observeTurn>;
 };
 
@@ -849,7 +850,8 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       pi.on('session_before_compact', event => {
         const target = entry!.manualCompactionTarget
           ?? resolveSessionCompactionModel(entry!.session, entry?.active?.current.model);
-        return compactPersonalTimeline(event, entry?.active?.current.turn.trigger ? undefined : store, target);
+        const turn = entry?.active?.current.turn;
+        return compactPersonalTimeline(event, turn?.trigger || turn?.workerDelivery?.reviewOnly ? undefined : store, target);
       });
       pi.on('tool_call', event => {
         const current = permitted();
@@ -879,6 +881,25 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       });
     }));
     if (owner && external) extensionFactories.push(owner.mcp.extension(external,ownerSignal));
+    // The MCP extension may activate codemode or register direct tools in
+    // before_agent_start. Apply the per-turn filter after discovery and keep
+    // the discovered foreground set for the next turn, even on failure.
+    extensionFactories.push(pi => {
+      pi.on('before_agent_start', event => {
+        const current = permitted();
+        if (!current || !(current.turn.trigger || current.turn.worker)) return;
+        const review = current.turn.workerDelivery?.reviewOnly;
+        current.foregroundTools = pi.getActiveTools();
+        const selected = current.foregroundTools.filter(name =>
+          review ? workerReviewTool(name) : name !== renderA2uiName);
+        pi.setActiveTools(selected);
+        event.systemPromptOptions.selectedTools = selected;
+        if (review) {
+          delete event.systemPromptOptions.sections.mcp_servers;
+          delete event.systemPromptOptions.sections.mcp_instructions;
+        }
+      });
+    });
     const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true,
       disabledBuiltinExtensions: ['tool-search', ...(codemode ? [] : ['codemode']), ...(mcp.servers.length ? [] : ['mcp'])],
       noSkills: true, noPromptTemplates: true,
@@ -1387,10 +1408,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       try { current.telemetry?.event(event, cycleStarted); } catch { /* Keep observation errors out of Pi. */ }
     });
     let failure: unknown;
-    const foregroundTools = first.turn.trigger || first.turn.worker ? session.getActiveToolNames() : undefined;
     try {
-      if (foregroundTools) session.setActiveToolsByName(foregroundTools.filter(name =>
-        first.turn.workerDelivery?.reviewOnly ? workerReviewTool(name) : name !== renderA2uiName));
       await session.prompt(first.envelope, {
         images: first.turn.images?.map(image => ({ type: 'image', ...image })),
         expandPromptTemplates: false, preflightResult: active.abortIfUnobserved,
@@ -1398,7 +1416,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     } catch (error) {
       failure = error;
     } finally {
-      if (foregroundTools) session.setActiveToolsByName(foregroundTools);
+      if (first.foregroundTools) session.setActiveToolsByName(first.foregroundTools);
       unsubscribe();
       retry.close();
       signal.removeEventListener('abort', active.abortIfUnobserved);

@@ -976,6 +976,7 @@ test('Pi auto-compaction refreshes working state, saves the summary and indexes 
   const huge = 'Recent conversation about the garden. '.repeat(2300);
   const timeline = 'Personal timeline: may plant basil and prefers meals without cilantro.';
   const updatedTimeline = 'Personal timeline update: basil planting remains open.';
+  const initialWorking = '花'.repeat(1360);
   const workingMd = '- Decide whether to plant basil.';
   let summaries = 0;
   const model = createServer(async (req, res) => {
@@ -990,10 +991,12 @@ test('Pi auto-compaction refreshes working state, saves the summary and indexes 
       if (summaries === 2) {
         assert.equal(input.previousSummary, timeline);
         assert.equal(input.workingMd, workingMd);
+        assert.doesNotMatch(system, /WORKING.md uses/);
         return streamReply(res, JSON.stringify({ summary: updatedTimeline, workingMd: '界'.repeat(1366) }));
       }
       assert.match(input.conversation, /不要放香菜/);
-      assert.equal(input.workingMd, '- Initial garden plan.');
+      assert.equal(input.workingMd, initialWorking);
+      assert.match(system, /WORKING.md uses 4080 of 4096 UTF-8 bytes.*3000.*resolved detail to summary/);
       return streamReply(res, JSON.stringify({ summary: timeline, workingMd }));
     }
     if (user.endsWith('Discuss the garden') || user.endsWith('Discuss another garden')) {
@@ -1015,7 +1018,7 @@ test('Pi auto-compaction refreshes working state, saves the summary and indexes 
   try {
     const store = setup.store('test-compact');
     store.documents.patchMemory({ section: 'Identity & Profile', op: 'add', content: 'Enjoys gardening' });
-    store.documents.updateWorking('- Initial garden plan.');
+    store.documents.updateWorking(initialWorking);
   } finally { setup.close(); }
 
   const run = await piRunner(env);
@@ -1057,7 +1060,7 @@ test('Pi auto-compaction refreshes working state, saves the summary and indexes 
   const db = new DatabaseSync(join(directory, 'memory', 'test-compact.sqlite3'), { readOnly: true });
   try {
     const revision = db.prepare("SELECT content, reason FROM doc_revisions WHERE doc_name='WORKING.md' ORDER BY id DESC LIMIT 1").get();
-    assert.equal(revision?.content, '- Initial garden plan.');
+    assert.equal(revision?.content, initialWorking);
     assert.equal(revision?.reason, 'compaction:threshold');
   } finally { db.close(); }
 });
@@ -1587,6 +1590,66 @@ test('a worker callback resumes the main Pi conversation silently, including a n
   const history = await run.console!.episodes('owner', 5, null);
   assert.equal(history.episodes.length, 1);
   assert.deepEqual(history.episodes[0]!.turns.map(turn => turn.text), ['调查备份，不用通知我', '已委派。', '现在怎样？', '继续。']);
+});
+
+test('Worker review applies the tool filter after MCP discovery and cannot repeat a side effect', async t => {
+  const { startWorkerReturns } = await import('../src/worker-events.js');
+  const { PrincipalMailbox } = await import('../src/mailbox.js');
+  let submitted = 0;
+  let reviews = 0;
+  const codex = await mcpFixture(t, 'codex', server => {
+    server.registerTool('worker_submit', { inputSchema: { env: z.string(), text: z.string() } }, () => {
+      submitted++;
+      return mcpText(JSON.stringify({ id: 'simulated' }));
+    });
+  });
+  const requests: ModelRequest[] = [];
+  const submit = { name: 'codemode', args: {
+    code: 'return await tools.mcp__codex__worker_submit({env:"test", text:"fixture"});',
+  } };
+  const model = createServer(async (req, res) => {
+    const input = await readJson(req) as ModelRequest;
+    requests.push(input);
+    if (/worker_recovery: Read-only/.test(latestUser(input))) {
+      // Ask for the same action and an outbound message despite the restricted declaration.
+      if (++reviews === 1) return streamReply(res, undefined, [submit]);
+      if (reviews === 2) return streamReply(res, undefined,
+        [{ name: 'notify_user', args: { urgency: 'normal', text: 'fixture only' } }]);
+      return streamReply(res, 'private review');
+    }
+    if (!submitted) return streamReply(res, undefined, [submit]);
+    if (reviews) return streamReply(res, 'foreground');
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'fixture failure after action' } }));
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...codex.env, HOMEVIEW_DEFAULT_PRINCIPAL: 'owner' });
+  t.after(() => run.close?.());
+  const store = run.automation!.workers;
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const receive = startWorkerReturns(store, new PrincipalMailbox(run), controller.signal, 15_000, [20, 50]);
+  const event = { source: 'codex', kind: 'ticket.completed', principal: 'owner',
+    payload: { env: 'test', taskId: 'original', finalText: 'done' } } as const;
+  const { eventId } = receive(event);
+  const timeout = AbortSignal.timeout(20_000);
+  while (store.pending().length) await delay(10, undefined, { signal: timeout });
+  const record = store.receipts('owner', 'original')[0]!;
+  assert.equal(record.deliveryStatus, 'completed');
+  assert.equal(record.attempts, 2);
+  assert.equal(submitted, 1);
+  assert.equal(run.automation!.latestOutboxSeq('owner'), 0);
+  assert.equal(receive(event).eventId, eventId);
+  assert.ok(reviews > 0);
+  const names = (r: ModelRequest) => r.tools.map(tool => tool.function.name);
+  assert.ok(names(requests[0]!).includes('codemode'));
+  assert.ok(!names(requests[0]!).includes('render_a2ui'));
+  for (const request of requests.slice(-reviews)) {
+    assert.ok(names(request).includes('history_search'));
+    assert.ok(!names(request).some(name => ['codemode', 'notify_user', 'render_a2ui'].includes(name)));
+  }
+  await run({ ...turn, request: 'chat', principalId: 'owner', text: 'check foreground' }, AbortSignal.timeout(8000));
+  for (const name of ['notify_user', 'codemode', 'render_a2ui']) assert.ok(names(requests.at(-1)!).includes(name));
 });
 
 test('a failed worker receipt can be resent across URLs with read-only Pi tools and queried privately', async t => {

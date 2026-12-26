@@ -4,7 +4,7 @@ import { convertToLlm, serializeConversation } from '@earendil-works/pi-coding-a
 import type { SessionBeforeCompactEvent, SessionBeforeCompactResult } from '@earendil-works/pi-coding-agent';
 import { z } from 'zod';
 import type { MemoryStore } from './memory.js';
-import { episodeBootstrapType, stateMessageType, workingBytes } from './state-documents.js';
+import { episodeBootstrapType, stateMessageType, workingBytes, workingStateGuidance } from './state-documents.js';
 
 const maxCompactionTokens = 8192;
 const timeline = z.object({ summary: z.string().trim().min(1), workingMd: z.unknown().optional() });
@@ -32,10 +32,11 @@ export async function compactPersonalTimeline(event: SessionBeforeCompactEvent, 
   const turnPrefix = serializeConversation(convertToLlm(preparation.turnPrefixMessages.filter(isTimelineMessage)));
   const recentThread = convertToLlm(recentMessages).map(message => serializeConversation([message]).slice(0, 1000)).join('\n\n');
   try {
-    const state = store?.state();
+    const state = store?.documents.reflectionSnapshot();
     const workingPrompt = state
-      ? 'Optionally return workingMd (up to 4096 UTF-8 bytes) with updated non-scheduled focus and open follow-ups. ' +
-        'Keep still-relevant items and pending legacy migration references. Leave workingMd out when no update is needed. '
+      ? `Working state holds non-scheduled focus and open follow-ups (up to ${workingBytes} UTF-8 bytes). `
+        + 'Keep pending migration references. '
+        + (workingStateGuidance(state.workingMd, 'summary') || 'Optionally return a complete workingMd when an update is needed. ')
       : '';
     const systemPrompt = 'Write a concise personal-assistant timeline summary. Return only a JSON object with a nonempty summary string. ' +
       'Update the previous summary with the recent thread, open tasks, commitments, decisions, dates and unresolved questions. ' +
@@ -44,7 +45,8 @@ export async function compactPersonalTimeline(event: SessionBeforeCompactEvent, 
     const response = await completeSimple(model, {
       systemPrompt,
       messages: [{ role: 'user', content: JSON.stringify({
-        ...state, previousSummary: preparation.previousSummary, conversation, turnPrefix, recentThread,
+        memoryMd: state?.memoryMd, workingMd: state?.workingMd, previousSummary: preparation.previousSummary,
+        conversation, turnPrefix, recentThread,
         ...(customInstructions && { customInstructions }),
       }), timestamp: Date.now() }],
     }, {
@@ -57,8 +59,8 @@ export async function compactPersonalTimeline(event: SessionBeforeCompactEvent, 
     if (response.stopReason !== 'stop' || signal.aborted) return { cancel: true };
     const text = response.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('').trim();
     const { summary, workingMd } = timeline.parse(JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/gi, '')));
-    if (store && typeof workingMd === 'string' && Buffer.byteLength(workingMd) <= workingBytes) {
-      try { store.documents.updateWorking(workingMd, 'compaction:' + event.reason); }
+    if (store && state && typeof workingMd === 'string' && Buffer.byteLength(workingMd) <= workingBytes) {
+      try { store.documents.updateCompactedWorking(state, workingMd, event.reason); }
       catch { console.warn(JSON.stringify({ event: 'compaction_working_state_write_failed' })); }
     }
     return { compaction: {

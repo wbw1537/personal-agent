@@ -483,9 +483,9 @@ Each principal has a SQLite database and a private subdirectory with
 neither directory set, state lasts for the life of the process. The
 foreground `update_state` tool edits individual memory bullets or replaces
 working state. SQLite keeps the last 20 revisions of each document. At 80%
-of the working-state limit, episode reflection requests a complete, compact
-replacement targeting 3,000 bytes. Unresolved commitments take priority
-over the target. Oversized proposals leave the previous document intact.
+of the working-state limit, episode reflection and context compaction request
+a complete replacement targeting 3,000 bytes. Unresolved commitments take
+priority over the target. Oversized proposals leave the previous document intact.
 
 `history_search` looks up episode summaries and original transcript text,
 including turns Pi later compacts. Expanding an episode returns chronological
