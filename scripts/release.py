@@ -50,7 +50,7 @@ def check_source(source):
     for npm_args in (
         ("ci",),
         ("run", "check"),
-        ("exec", "--offline", "--", "tsx", "--test", "--test-concurrency=3", "tests/*.test.ts"),
+        ("exec", "--offline", "--", "tsx", "--test", "--test-concurrency=1", "tests/*.test.ts"),
         ("run", "build"),
         ("run", "build:fixture"),
         ("--prefix", "web", "ci"),
