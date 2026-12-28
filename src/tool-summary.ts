@@ -8,7 +8,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-function safePreview(value: unknown) {
+export function safePreview(value: unknown) {
   if (typeof value !== 'string') return;
   if (credentialName.test(value) || /-----BEGIN |\b(?:https?|ssh):\/\//i.test(value)) return '[redacted]';
   return value.replace(credentialValue, '[redacted]').replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ')

@@ -20,6 +20,7 @@ export function extensionTools(options: {
   runtime: ExtensionRuntime;
   managed?: boolean;
   outerAllowedTools?: readonly string[];
+  denyNotify?: boolean;
   automation: AutomationStore;
   principal: string;
   signalForTurn: () => AbortSignal | undefined;
@@ -144,6 +145,7 @@ export function extensionTools(options: {
                 principal,
                 extensionId: args.id,
                 caller: 'test',
+                outerAllowedTools: options.outerAllowedTools, denyNotify: options.denyNotify,
                 input: testInput,
                 signal,
                 version: latest,
@@ -171,6 +173,7 @@ export function extensionTools(options: {
         return perform(async signal => {
           const report = await runtime.execute({
             principal, extensionId: id, caller: 'tool', input, signal, timezone, outerAllowedTools: options.outerAllowedTools,
+            denyNotify: options.denyNotify,
           });
           if (!report.ok) {
             throw new ExtensionInputError(report.error ?? `Extension "${id}" failed (${report.status}).`);

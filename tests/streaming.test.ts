@@ -479,22 +479,25 @@ function modelDone(res: ServerResponse, finishReason = 'stop') {
   res.end('data: [DONE]\n\n');
 }
 
-test('QQ text steering moves the final to the follow-up stream in the same chat', { timeout: 12_000 }, async t => {
-  const started = gate();
-  const release = gate();
-  const accepted = gate();
-  t.after(() => release.resolve());
+test('QQ text steering can repeat after each tool batch and moves the final to the latest stream in the same chat', { timeout: 12_000 }, async t => {
+  const started = [gate(), gate()];
+  const release = [gate(), gate()];
+  const accepted = [gate(), gate()];
+  t.after(() => release.forEach(g => g.resolve()));
+  const roles: string[][] = [];
   const users: string[][] = [];
   const model = await listen(t, createServer(async (req, res) => {
     const { messages } = await readJson(req);
+    roles.push(messages.map((m: { role: string }) => m.role));
     users.push(messages.filter((m: { role: string }) => m.role === 'user')
       .map((m: { content: unknown }) => JSON.stringify(m.content)));
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-    if (users.length === 1) {
-      started.resolve();
-      await release.promise;
+    const i = users.length - 1;
+    if (i < 2) {
+      started[i]!.resolve();
+      await release[i]!.promise;
       modelChunk(res, { role: 'assistant', content: 'Starting work.', tool_calls: [
-        { index: 0, id: 'clock', type: 'function', function: { name: 'get_surface_state', arguments: '{}' } },
+        { index: 0, id: 'clock' + i, type: 'function', function: { name: 'get_surface_state', arguments: '{}' } },
       ] });
       return modelDone(res, 'tool_calls');
     }
@@ -509,26 +512,71 @@ test('QQ text steering moves the final to the follow-up stream in the same chat'
   const steer = run.steer!;
   run.steer = (...args) => {
     const result = steer(...args);
-    if (result) accepted.resolve();
+    if (result) accepted[users.length - 1]!.resolve();
     return result;
   };
   const origin = await listen(t, agentServer(run, token));
   const qq = { request: 'chat', principalId: 'test-qq', originSurfaceId: 'astrbot-qq-official', replyModes: ['text'] };
   const first = collect(await postTurn(origin, { ...qq, text: 'original task' }));
-  await started.promise;
+  await started[0]!.promise;
   const follow = { ...qq, interrupt: true, text: 'amend task' };
   const other = frames(await postTurn(origin, { ...follow, sessionId: 'test-other-chat', text: 'separate chat' }));
   assert.deepEqual((await other.next()).value, { name: 'status', data: { phase: 'queued' } });
   const next = collect(await postTurn(origin, follow));
-  await accepted.promise;
-  release.resolve();
-  const [oldFrames, newFrames] = await Promise.all([first, next]);
+  await accepted[0]!.promise;
+  release[0]!.resolve();
+  await started[1]!.promise;
+  const latest = collect(await postTurn(origin, { ...follow, text: 'amend again' }));
+  await accepted[1]!.promise;
+  release[1]!.resolve();
+  const [oldFrames, middleFrames, newFrames] = await Promise.all([first, next, latest]);
+  assert.equal(middleFrames.at(-1)?.data.superseded, true);
+  assert.match(users[2]!.at(-1)!, /amend again/);
+  for (const batch of roles.slice(1, 3)) assert.deepEqual(batch.slice(-2), ['tool', 'user']);
   assert.equal(oldFrames.at(-1)?.data.superseded, true);
   assert.equal(newFrames.at(-1)?.data.text, 'Updated answer.');
   assert.equal(newFrames.at(-1)?.data.superseded, undefined);
   assert.match(users[1]!.at(-2)!, /original task/);
   assert.match(users[1]!.at(-1)!, /amend task/);
   for await (const frame of other) if (frame.name === 'done') assert.equal(frame.data.superseded, undefined);
+});
+
+
+test('QQ queues a follow-up once the final body has started streaming', { timeout: 12_000 }, async t => {
+  const writing = gate();
+  const release = gate();
+  t.after(() => release.resolve());
+  let requests = 0;
+  const model = await listen(t, createServer(async (req, res) => {
+    await readJson(req);
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    if (++requests === 1) {
+      modelChunk(res, { role: 'assistant', content: 'First' });
+      writing.resolve();
+      await release.promise;
+      modelChunk(res, { content: ' answer.' });
+    } else modelChunk(res, { role: 'assistant', content: 'Next answer.' });
+    modelDone(res);
+  }));
+  const run = await piRunner({
+    HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'fixture',
+    HOMEVIEW_PI_API_KEY: 'streaming-fixture-model-key', HOMEVIEW_PI_BASE_URL: model + '/v1',
+  });
+  t.after(() => run.close?.());
+  const origin = await listen(t, agentServer(run, token));
+  const qq = { request: 'chat', principalId: 'test-qq', originSurfaceId: 'astrbot-qq-official', replyModes: ['text'] };
+  const first = collect(await postTurn(origin, qq));
+  await writing.promise;
+  // QQ intentionally hides deltas. Let the local SDK consume the partial chunk.
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const next = frames(await postTurn(origin, { ...qq, interrupt: true, text: 'next' }));
+  try {
+    assert.deepEqual((await next.next()).value, { name: 'status', data: { phase: 'queued' } });
+    assert.equal(requests, 1);
+  } finally { release.resolve(); }
+  assert.equal((await first).at(-1)?.data.text, 'First answer.');
+  const rest = await Array.fromAsync(next);
+  assert.equal(rest.at(-1)?.data.text, 'Next answer.');
 });
 
 test('Pi steer cancels old speech on acceptance, then switches stream events at delivery', { timeout: 12_000 }, async t => {

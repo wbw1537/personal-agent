@@ -8,7 +8,7 @@ import { parseResource, paths } from '../src/runtime-files.js';
 import { ExternalMcp, mcpFile } from '../src/runtime-mcp.js';
 import { ExtensionStore, ExtensionRuntime } from '../src/extensions.js';
 import { extensionTools } from '../src/extension-tools.js';
-import { turnInput } from '../src/contract.js';
+import { turnInput, type ModelSettings } from '../src/contract.js';
 
 const models = {
   settings: { default: { model: 'text' } }, configuredModels: [], configuredPresets: [],
@@ -20,6 +20,37 @@ const skill = (description: string, body = 'Example') => ({
   [path]: '---\nname: sample\ndescription: ' + description + '\n---\n' + body,
 });
 const signal = new AbortController().signal;
+test('only the previous subscription template migrates and an explicit rollback survives restart', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'pa-trigger-upgrade-'));
+  const mcp = new ExternalMcp(dir, 'http://127.0.0.1:1');
+  const store = new ExtensionStore(dir);
+  t.after(async () => { store.close(); await mcp.close(); await rm(dir, { recursive: true }); });
+  const old: ModelSettings = {
+    default: { model: 'chatgpt/gpt-6.3-astra', thinking: 'high' },
+    overrides: { voice: { model: 'deepseek/deepseek-flash', thinking: 'off' },
+      trigger: { model: 'deepseek/deepseek-flash', thinking: 'high' } },
+  };
+  const subscriptionBackground = { model: 'chatgpt/gpt-6-luna', thinking: 'high' } as const;
+  const open = (owner: string, initial: ModelSettings, enabled = true) => {
+    let settings = initial;
+    return new Resources(owner, store, mcp, async () => ({}), {
+      ...models, get settings() { return settings; }, setSettings(value) { settings = value; }, validateChoice() {},
+      ...(enabled && { subscriptionBackground }),
+    });
+  };
+  assert.deepEqual(open('owner', old, false).status().models, old);
+  const migrated = open('owner', models.settings);
+  const next = { ...old, overrides: { ...old.overrides, trigger: subscriptionBackground } };
+  assert.deepEqual(migrated.status().models, next);
+  assert.deepEqual(open('owner', models.settings).status().models, next);
+  const rollback = await migrated.tool(() => signal).execute('r', { action: 'rollback', path: 'models.json' },
+    signal, undefined, {} as never);
+  assert.equal(rollback.isError, undefined);
+  assert.deepEqual(open('owner', models.settings).status().models, old);
+  const custom = { ...old, overrides: { ...old.overrides, subagent: { model: 'text' } } };
+  assert.deepEqual(open('other', custom).status().models, custom);
+});
+
 test('check does not publish, submit is immediate and durable, rollback restores the previous version', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'pa-resources-'));
   const mcp = new ExternalMcp(dir, 'http://127.0.0.1:1');

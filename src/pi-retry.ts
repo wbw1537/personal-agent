@@ -1,4 +1,5 @@
 import type { AgentSession, AgentSessionEvent } from '@earendil-works/pi-coding-agent';
+import { modelIdleError } from './stall-watchdog.js';
 
 export const modelRetryDelaysMs = [5_000, 10_000, 30_000] as const;
 export type ModelRetryDelays = readonly [number, number, number];
@@ -22,6 +23,7 @@ export function piModelRetry(session: AgentSession, scope: 'foreground' | 'subag
   const retryableSession = session as unknown as RetryableSession;
   const originalIsRetryable = retryableSession._isRetryableError;
   let retries = 0;
+  let retriedIdle = false;
   let nonTransient = false;
   let compacting = false;
   if (typeof originalIsRetryable === 'function') {
@@ -46,11 +48,17 @@ export function piModelRetry(session: AgentSession, scope: 'foreground' | 'subag
       const status = message?.match(/^(?:(?:HTTP(?: status)?|status(?: code)?)\s*[:=]?\s*)?(4\d\d)\b/i)?.[1]
         ?? message?.match(/^[^\r\n(]+ \((4\d\d)\):/)?.[1];
       nonTransient = !!status && status !== '408' && status !== '429';
+      // One early recovery per turn, within the regular retry budget.
+      if (message === modelIdleError) {
+        nonTransient = retriedIdle;
+        retriedIdle = true;
+      }
     } else if (event.type === 'compaction_start' || event.type === 'compaction_end') {
       compacting = event.type === 'compaction_start';
     } else if (event.type === 'auto_retry_start') {
       retries++;
-      console.warn(JSON.stringify({ event: 'model_retry', scope, category: 'model_error', retry: retries,
+      const category = event.errorMessage === modelIdleError ? 'timeout' : 'model_error';
+      console.warn(JSON.stringify({ event: 'model_retry', scope, category, retry: retries,
         delayMs: event.delayMs }));
     }
   }

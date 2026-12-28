@@ -1,12 +1,14 @@
 import { realpath } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { readA2uiMessages, type A2uiAgentMessage } from './a2ui.js';
-import { consoleAnswer } from './assistant-text.js';
-import { thinkingLevelInput, type ConsoleBootstrap, type ConsoleMessage } from './contract.js';
+import { consoleAnswer, textPhase } from './assistant-text.js';
+import { imageTypes, maxImageBytes, maxImages } from './turn-images.js';
+import { maxTurnBodyBytes, thinkingLevelInput, type ConsoleBootstrap, type ConsoleMessage } from './contract.js';
 import { lastJsonlEntries } from './episode-files.js';
 import type { MemoryManager, Transcript } from './memory.js';
 import { toolSummary } from './tool-summary.js';
-import { splitTurnEnvelope } from './turn.js';
+import { internalEnvelope, splitTurnEnvelope } from './turn.js';
+import { recordedFiles, type Attachments } from './attachments.js';
 
 export type ConsoleToolCall = NonNullable<ConsoleMessage['toolCalls']>[number];
 export type ConsoleTurn = ConsoleMessage;
@@ -14,7 +16,11 @@ type EpisodeRow = ReturnType<MemoryManager['readEpisodePage']>[number];
 export type ConsoleEpisode = Omit<EpisodeRow, 'jsonl_path' | 'managed'> & { turns: ConsoleTurn[] };
 type EpisodePage = { episodes: ConsoleEpisode[]; hasMore: boolean; nextBefore?: string };
 
+type Picture = { mimeType: string; data: string };
+
 export interface ConsoleReader {
+  file?(principal: string, episodeId: string, fileId: string): Promise<{ name: string; bytes: Buffer } | undefined>;
+  image?(principal: string, episodeId: string, entryId: string, index: number): Promise<Picture | undefined>;
   readonly defaultPrincipal?: string;
   readonly bootstrap: Omit<ConsoleBootstrap, 'principalId' | 'audioEnabled'>;
   episodes(principal: string, limit: number, before: string | null): Promise<EpisodePage>;
@@ -49,7 +55,10 @@ function userTurn(id: string, timestamp: number, text: string): ConsoleTurn {
   const { meta, text: message } = splitTurnEnvelope(text);
   const level = thinkingLevelInput.safeParse(meta.thinking_level);
   const model = meta.model_id ?? meta.model_alias;
+  const files = recordedFiles(meta.attachments);
   return { id, timestamp, role: 'user', text: visibleText(message),
+    ...(files && { files }),
+    ...(meta.image_count && { imageCount: Number(meta.image_count) }),
     ...(meta.source && { source: meta.source }), ...(model && { model }),
     ...(level.success && { thinkingLevel: level.data }) };
 }
@@ -76,24 +85,38 @@ function transcriptTurns(entries: Transcript[]) {
   return turns.filter(turn => turn.text);
 }
 
-function parseTurns(entries: readonly unknown[]) {
+export const timeoutEntry = 'homeview-turn-timeout';
+
+function parseTurns(entries: readonly unknown[], episodeId: string, pending: boolean, pictures?: Map<string, Picture[]>) {
   const turns: ConsoleTurn[] = [];
   let reply: ConsoleTurn | undefined;
+  let interruption: ConsoleTurn['interruption'];
+  let progress: string | undefined;
   let internal = false;
   let diagrams: string[] | undefined;
   const calls = new Map<string, ConsoleToolCall>();
   const a2ui: A2uiAgentMessage[] = [];
-  function flush() {
-    if (reply && (reply.text || calls.size || a2ui.length)) {
-      turns.push({ ...reply, ...(calls.size && { toolCalls: [...calls.values()] }), ...(a2ui.length && { a2ui: [...a2ui] }) });
+  function flush(running = false) {
+    const user = turns.at(-1);
+    if (!reply && user?.role === 'user' && (running || interruption)) {
+      reply = { id: 'reply-' + user.id, role: 'assistant', timestamp: user.timestamp, text: '' };
+    }
+    if (reply && (reply.text || calls.size || a2ui.length || interruption || running)) {
+      const unfinished = !reply.text && !a2ui.length;
+      turns.push({ ...reply, ...(calls.size && { toolCalls: [...calls.values()] }), ...(a2ui.length && { a2ui: [...a2ui] }),
+        ...(unfinished && progress && { progress }),
+        ...(unfinished && (running ? { pending: true } : { interruption: interruption ?? 'aborted' })) });
     }
     reply = undefined;
+    progress = undefined;
+    interruption = undefined;
     calls.clear();
     a2ui.length = 0;
   }
 
   for (const raw of entries) {
     const entry = object(raw);
+    if (!internal && entry?.type === 'custom' && entry.customType === timeoutEntry) interruption = 'timeout';
     if (entry?.type !== 'message' || typeof entry.id !== 'string') continue;
     const message = object(entry.message);
     if (!message) continue;
@@ -117,20 +140,42 @@ function parseTurns(entries: readonly unknown[]) {
     if (message.role === 'user') {
       const text = typeof message.content === 'string' ? message.content
         : blocks.flatMap(block => block?.type === 'text' && typeof block.text === 'string' ? [block.text] : []).join('');
-      internal = splitTurnEnvelope(text).meta.kind === 'worker_return';
+      internal = internalEnvelope(text);
       if (internal) {
         flush();
         continue;
       }
       const turn = userTurn(entry.id, timestamp, text);
       if (turn.text) {
+        if (turn.imageCount && turn.imageCount <= maxImages) {
+          const images = blocks.flatMap(block => {
+            if (block?.type !== 'image' || typeof block.data !== 'string'
+                || block.data.length > 4 * Math.ceil(maxImageBytes / 3)) return [];
+            const mimeType = imageTypes.find(type => type === block.mimeType);
+            return mimeType ? [{ mimeType, data: block.data }] : [];
+          });
+          if (images.length === turn.imageCount) {
+            pictures?.set(entry.id, images);
+            turn.previews = images.map((_, i) => `/v1/console/images/${episodeId}/${entry.id}/${i}`);
+          }
+        }
         flush();
         diagrams = recordedDiagrams(text);
         turns.push(turn);
       }
       continue;
     }
-    if (message.stopReason === 'error' || message.stopReason === 'aborted' || message.stopReason === 'length') continue;
+    if (message.stopReason === 'error' || message.stopReason === 'aborted' || message.stopReason === 'length') {
+      interruption = message.stopReason;
+      continue;
+    }
+    // Only completed public progress can accompany a missing answer. A successful
+    // continuation replaces it, including after a transient model failure.
+    interruption = undefined;
+    for (const block of blocks) {
+      if (block?.type === 'text' && typeof block.text === 'string' && textPhase(block.textSignature) === 'commentary'
+          && block.text.trim()) progress = block.text.trim().slice(0, 1000);
+    }
     const visible = visibleText(consoleAnswer(message.content, message.stopReason));
     reply = { ...(diagrams && { diagrams }), id: visible || !reply ? entry.id : reply.id, role: 'assistant',
       text: visible || reply?.text || '', timestamp: visible || !reply ? timestamp : reply.timestamp };
@@ -140,8 +185,12 @@ function parseTurns(entries: readonly unknown[]) {
       calls.set(block.id, { id: block.id, name: block.name, summary, isError: false });
     }
   }
-  flush();
+  flush(pending && !internal);
   return turns;
+}
+
+export function branchFile(entries: readonly unknown[], episodeId: string, id: string) {
+  return parseTurns(entries, episodeId, false).flatMap(turn => turn.files ?? []).find(file => file.id === id);
 }
 
 async function readEpisodeFile(directory: string, principal: string, episode: EpisodeRow) {
@@ -151,7 +200,8 @@ async function readEpisodeFile(directory: string, principal: string, episode: Ep
   if (episode.managed && episode.jsonl_path !== path) return [];
   try {
     if (await realpath(dirname(path)) !== join(await realpath(directory), ...folder)) return [];
-    return branchFromJsonl(await lastJsonlEntries(path, episode.episode_id));
+    // A single photo message can exceed the normal 2 MiB text tail.
+    return branchFromJsonl(await lastJsonlEntries(path, episode.episode_id, maxTurnBodyBytes));
   } catch (error) {
     if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) return [];
     throw error;
@@ -159,22 +209,54 @@ async function readEpisodeFile(directory: string, principal: string, episode: Ep
 }
 
 export function consoleEpisodeReader(memory: MemoryManager, bootstrap: ConsoleReader['bootstrap'],
-  activeBranch: (principal: string, episodeId: string) => readonly unknown[] | undefined,
-  directory?: string, defaultPrincipal?: string): ConsoleReader {
+  activeBranch: (principal: string, episodeId: string) => { entries: readonly unknown[]; pending: boolean } | undefined,
+  directory?: string, defaultPrincipal?: string, attachments?: Attachments): ConsoleReader {
+  // Concurrent thumbnail requests share a read, without caching private sessions.
+  const reads = new Map<string, Promise<readonly unknown[]>>();
+  async function branch(principal: string, episode: EpisodeRow) {
+    const active = activeBranch(principal, episode.episode_id);
+    if (active) return active;
+    if (!directory) return { entries: [], pending: false };
+    const key = principal + '/' + episode.episode_id;
+    let read = reads.get(key);
+    if (!read) {
+      read = readEpisodeFile(directory, principal, episode).finally(() => reads.delete(key));
+      reads.set(key, read);
+    }
+    return { entries: await read, pending: false };
+  }
   return {
     defaultPrincipal,
     bootstrap,
+    async file(principal, episodeId, fileId) {
+      if (!attachments) return;
+      const episode = memory.readEpisode(principal, episodeId);
+      if (!episode) return;
+      const { entries } = await branch(principal, episode);
+      const visible = parseTurns(entries, episodeId, false);
+      const turns = visible.length ? visible : transcriptTurns(memory.readEpisodeTranscripts(principal, episodeId, 200));
+      const file = turns.flatMap(turn => turn.files ?? []).find(file => file.id === fileId);
+      if (file) return { name: file.name, bytes: await attachments.read(principal, file) };
+    },
+    async image(principal, episodeId, entryId, index) {
+      const episode = memory.readEpisode(principal, episodeId);
+      if (!episode) return;
+      const pictures = new Map<string, Picture[]>();
+      const { entries } = await branch(principal, episode);
+      parseTurns(entries, episodeId, false, pictures);
+      return pictures.get(entryId)?.[index];
+    },
     async episodes(principal, limit, before) {
       const rows = memory.readEpisodePage(principal, limit + 1, before);
-      const episodes = await Promise.all(rows.slice(0, limit).map(async episode => {
+      const episodes: ConsoleEpisode[] = [];
+      for (const episode of rows.slice(0, limit)) {
         const { managed: _managed, jsonl_path: _path, ...record } = episode;
-        const branch = activeBranch(principal, episode.episode_id)
-          ?? (directory ? await readEpisodeFile(directory, principal, episode) : []);
-        const fromBranch = parseTurns(branch);
+        const { entries, pending } = await branch(principal, episode);
+        const fromBranch = parseTurns(entries, episode.episode_id, pending);
         const turns = fromBranch.length ? fromBranch
           : transcriptTurns(memory.readEpisodeTranscripts(principal, episode.episode_id, 200));
-        return { ...record, turns };
-      }));
+        episodes.push({ ...record, turns });
+      }
       const hasMore = rows.length > limit;
       return { episodes, hasMore, ...(hasMore && { nextBefore: episodes.at(-1)!.episode_id }) };
     },

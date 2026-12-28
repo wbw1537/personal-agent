@@ -36,12 +36,61 @@ browser requests. Any non-browser client can set it. A service bearer,
 principal string or surface name alone cannot grant Runtime access. Background
 jobs and delegated tasks retain their own tool restrictions.
 
+### Follow the same conversation in the Console
+
+Opening the Console after a QQ alert should show the alert where it occurred.
+For example, two stock alerts may precede a request to turn off the air
+conditioner, with a recovery notice after the answer. Replay the principal's
+retained outbox from `after=0` and merge by creation time. Deduplicate by
+event ID because separate alerts can have identical text. Keep notifications
+out of Pi's branch and A2UI replay. A background task can send an alert
+without opening an episode, and its private instructions must stay hidden.
+
+For foreground turns completed outside the Console, compare the latest
+episode page's `historyVersion` with the `history` event sent on connection
+and on changes to Console subscribers (`history=1`). This also covers a
+turn completed while disconnected. Send no SSE ID for this event so the
+browser retains its notification cursor. Refresh after local submissions
+settle. Check both the [Console API](../tests/console-api.test.ts) and
+[timeline](../web/tests/timeline.test.mjs) fixtures.
+
 Console completion and history use [the same projection](../src/assistant-text.ts).
 A tool preamble can appear during streaming. After completion only the final
 answer remains, with tool records, their recorded durations and validated
 surfaces. If the provider supplies both commentary and a final answer, keep
 the final blocks. For providers without phases use the last completed reply.
 Never project reasoning blocks. QQ retains its own progress delivery policy.
+
+If a turn has tools but no answer or surface, show whether it is still
+running or ended without a reply. Only the latest completed, explicitly
+tagged commentary may accompany that status as progress. Replace it on
+success. Pi records a stalled request and a manual stop as aborted, so
+keep a private timeout marker outside model context. Refresh Console
+history when a QQ request fails as well as when it succeeds.
+
+Place replayed notifications after the history cursor is known. Keep
+following the latest message as media and cards load. A scroll event
+at the last position written by the app can arrive after the content
+has grown, even when the reader has never scrolled up.
+
+Console and QQ send the same ordered image blocks. Keep draft photos in
+memory and send them only with an explicit composer submission. A card
+action must leave them in the draft. Display local thumbnails above the text. On reload, link each picture
+from the visible user turn to an authenticated, same-origin image route.
+Recheck episode ownership and current branch visibility on each read.
+Keep image bytes out of the history JSON and use the count as a fallback
+for transcripts that no longer have picture blocks.
+
+Console file uploads and large pasted text follow the same explicit-send
+rule. Preserve original bytes in private files under server-generated
+IDs. Give the model escaped metadata in the envelope and let it request
+bounded text with `read_attachment`. For example, a 40,000-character log
+can be read in chunks while the user's question remains in the bubble.
+Only authenticated foreground Console turns can read files in the active
+branch. Downloading an older file checks episode ownership and visibility.
+Treat file text and names as untrusted input. Extract Office and PDF text
+in a separate process with a timeout and bounded output. Exercise upload,
+tool access, restart and download in the Console API fixture.
 
 ## Resolve presentation per delivery
 
@@ -138,11 +187,16 @@ reached AstrBot's independent conversation. These are separate decisions.
   one second of quiet or three seconds from the first event. Keep their
   order and image numbers. Voice travels separately.
 * After the Agent reports thinking or tool activity, the next text-only
-  burst in that chat may steer once. Keep earlier media ahead of later
-  text. Keep the lane occupied until both streams finish. A queued status
+  burst in that chat may steer. Each applied correction reopens steering.
+  Keep earlier media ahead of later text. A queued status
   alone cannot authorize steering. A late QQ interrupt must queue if a
   different chat or Console has taken over the principal.
-* Pi applies steering at a model boundary. Suppress a superseded delivery
+* Pi drains steering after the entire batch of tools finishes. The Agent
+  sees token deltas before the Bridge, so it queues follow-ups from the
+  start of an answer. Treat unclassified text as an answer until the
+  provider identifies commentary or resumes tool activity. This protects
+  the reply even when the provider supplies a phase only at text completion.
+  Suppress a superseded delivery
   even when its stream has accumulated text. If Pi queues the follow-up
   instead, deliver each answer to its own caller.
 * [QQ C2C replies](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)
@@ -150,6 +204,9 @@ reached AstrBot's independent conversation. These are separate decisions.
   one for the final and count a single typing notification conservatively.
   Attempt at most two distinct progress messages even on timeouts, since
   QQ may already have accepted the send.
+* Accept up to nine images totalling 20 MiB decoded per turn. The 28 MiB
+  private turn body accommodates base64 and JSON. Keep the 128 KiB cap
+  for text-only turns.
 * The Agent sends pictures as Pi image blocks in the same user turn. Model
   selection stays with ModelPool. Require image capability for retries too.
   The turn header carries a count so a decode failure stops before inference.
@@ -226,6 +283,22 @@ model uses the subagent override or default. A parent's temporary choice
 does not propagate. Keep the resolved choice through tool continuations.
 Record any actual fallback separately so the assistant can explain a retry.
 
+Memory work follows its own execution scope. Resolve the current Runtime
+default and reasoning level at the start of each reflection or Dreaming
+pass. A temporary voice or trigger choice must not become the next
+maintenance model. Compaction follows the actual working model, including
+any retry that changed the active route. Forward the session cache key.
+The summary prompt differs from a chat turn, so verify cache usage before
+assuming a hit. Use Pi's registered model runtime for every path so
+subscription calls go through account authorization.
+
+With ChatGPT enabled, Recall uses the physical GPT-6 Luna high route.
+An OAuth outage must never shift Recall to a metered fallback. Without
+the subscription provider, use the deployment default unless it is
+DeepSeek Flash, in which case leave Recall unavailable. Seed unpinned
+triggers and schedules with Luna high on subscription deployments when
+no deployment trigger choice exists. A saved override still wins.
+
 The owner can ask the assistant to inspect, validate, publish, read back
 and roll back these settings through Runtime. Show the effective change
 before claiming success. A draft has no effect. A published change
@@ -271,6 +344,21 @@ task ID. See [recovery cases](../tests/worker-events.test.ts).
 
 ## Keep active work and graph maintenance recoverable
 
+Follow the [memory contract](memory.md) for all five sources and the
+[Recall and Dreaming paths](memory.md#recall-and-dreaming).
+Recall belongs to a single foreground delivery. Inject ready evidence
+only at a completed tool boundary so later corrections or a finished
+reply cannot receive delayed context. Dreaming uses the same mailbox
+preemption as reflection. Its durable queue tracks closed summaries
+independently of user jobs and the conversation's idle deadline.
+
+Recent topics and unresolved work often share the same references. Keep
+them together in WORKING.md so a change of decision needs one edit.
+Let old interests leave the whiteboard while their Markdown Notes and
+graph records remain discoverable. Keep every unresolved commitment even
+when the related topic has gone quiet. A directory of note links in
+MEMORY.md would make the always-loaded cost grow with the archive.
+
 On substantive episode close and context compaction, tell the model the
 actual byte usage once WORKING.md reaches 80% capacity. Keep unresolved commitments
 and constraints first, and summarize completed details in the episode.
@@ -296,6 +384,28 @@ Use a profile when a task benefits from reusable instructions or scope.
 Ordinary chat, voice and webhook inputs need no synthetic roles just to
 select a model. Schedules and trigger rules still own when work runs.
 
+### Return a native result to the parent
+
+The authenticated principal owns one main conversation across adapters.
+Capture the delegating episode, adapter session, request and original task
+before starting Pi. Keep profile instructions and skill bodies out of that
+receipt. A child interrupt belongs to that live execution only.
+
+For example, if a user asks for two independent reviews and then cancels
+one in QQ, the cancellation request must reach the correct child. The
+main conversation can inspect both outcomes. A private return waits for
+queued corrections and checks for cancellation before considering a
+notification. Never splice it into a streaming answer or treat the child's
+text as approval. An expired wait frees the parent while the child continues.
+
+The terminal write in [the task store](../src/subagents.ts) also selects
+the return path. A private turn can be replayed after a crash. Limit it to
+review, reading the referenced result and policy-controlled notification.
+Record a send in the same transaction as the notification outbox entry.
+The parent never automatically repeats work after a crash. Test the
+[real Pi loop and recovery](../tests/subagents.test.ts) with a blocked
+parent, a queued correction, multiple principals and a failed delivery.
+
 **Single-model check.** Remove the overrides and explicit model choices.
 All tasks should run on one default while independent reviews, parallel
 work, tool restrictions, delivery and scheduling continue to work.
@@ -318,7 +428,11 @@ context. A QQ turn can then publish the configuration using the same binding.
 
 [Runtime](../src/runtime.ts) imports published versions only and seeds the
 first [models.json](../deploy/runtime-models.json) from deployment routes.
-The example is opt-in. Later edits use the same check, submit, read and
+On subscription installations, upgrade only the exact old example with
+Flash high for triggers, Flash off for voice and Astra high as the main
+default. Record the decision once in the same transaction as the Runtime
+version so rollback survives restart. Preserve all task pins and custom
+settings. Later edits use the same check, submit, read and
 rollback operations as profiles. [ModelPool](../src/models.ts) projects the
 old route names for clients. A preset named `heavy` or `default` has no
 special execution privileges. Existing pins remain references to deployment
@@ -328,12 +442,29 @@ model to repair a removed default. Clearing a schedule or rule pin requires
 `model: null`. Deleting a profile's model and thinking fields restores
 inheritance.
 
+A transient ChatGPT catalog failure can reject a message before inference.
+Retry the catalog GET once on network failures, timeouts and transient
+server errors. Keep token rotation outside this retry and check model
+visibility on success. A persistent failure returns 503. For example, a QQ
+photo followed by a catalog 503 and a successful lookup still starts just
+one turn. Never replay a turn submission to recover from a lost response.
+
+After a tool returns, a silent ChatGPT request can outlast the entire
+turn watchdog. Give Pi a chance to resume from that tool result. Before
+text or a tool call starts, abort only the model request after 75 seconds
+without Pi stream progress. This leaves room for a retry and the usual
+five-second backoff within the installed 180-second idle interval. Keep
+the early retry within Pi's existing budget and allow it once per turn.
+Explicit cancellation wins. When a reply or tool call has already started,
+leave stall detection to the outer watchdog. Test a stalled QQ continuation
+with a photo and one completed tool, two silent Console attempts, a manual
+stop and a delayed final chunk in [the provider fixture](../tests/chatgpt.test.ts).
+
 The [turn envelope](../src/turn.ts) carries the resolved choice and level.
 The SDK router tracks the actual model through retries. Both virtual routers
 use the smallest configured context window since the owner can change the
-default at runtime. Episode reflection and automatic compaction of ChatGPT
-turns keep the deployment text model. This keeps maintenance costs independent
-of a change to the conversational default.
+default at runtime. Use the [execution routing rules](#one-model-decision-per-execution)
+for foreground and maintenance calls.
 
 ## How to review a proposed fix
 
@@ -356,6 +487,7 @@ For staged migrations, name the old read path and when it can be removed.
 | Change the default, then restart | New automatic text turns on both clients use the new model. A pinned task and voice override keep their choices. Clearing the override restores inheritance. |
 | Run one turn with a temporary model and force a retry | The assistant reports the actual model. The next automatic turn still follows the saved settings. |
 | Renew a pinned schedule | Saving, executing and renewing agree on the model. Verify the next run is scheduled as well as the current run's success. |
+| Resume an old interest absent from WORKING.md | Follow the [memory retrieval rules](memory.md#when-to-retrieve). Use notes for background, graph records for entities and history for the owner's words. |
 | Run two reviewers on the same model | Each sees its own brief and permitted tools. Neither inherits the other reviewer's transcript. |
 
 Start with the [output format](../tests/output-formats.test.ts), [routing and subagent](../tests/routing-subagents.test.ts),

@@ -9,7 +9,7 @@ import type { CompactionTarget } from './compaction.js';
 import { reflectEpisode } from './reflection.js';
 import { episodeBootstrapType, memoryBytes, type ReflectionState } from './state-documents.js';
 import { observeReflection, type TelemetryExporter } from './telemetry.js';
-import { splitTurnEnvelope } from './turn.js';
+import { internalEnvelope, splitTurnEnvelope } from './turn.js';
 
 export function lifecycleMode(raw?: string) {
   if (!raw || raw === 'episode') return 'episode';
@@ -131,7 +131,7 @@ export function recentTail(messages: readonly QA[]) {
     if (!text) continue;
     if (message.role === 'user') {
       const envelope = splitTurnEnvelope(text);
-      internal = envelope.meta.kind === 'worker_return';
+      internal = internalEnvelope(text);
       if (!internal) rounds.push({ question: envelope.text });
     } else if (!internal) {
       const latest = rounds.at(-1);
@@ -182,7 +182,7 @@ function sanitizeErrorReason(error: unknown) {
   return raw.replace(/\s+/g, ' ').trim().slice(0, 240) || 'unknown error';
 }
 
-async function abortable<T>(signal: AbortSignal, execute: () => Promise<T>) {
+export async function abortable<T>(signal: AbortSignal, execute: () => Promise<T>) {
   signal.throwIfAborted();
   let listener: ReturnType<typeof addAbortListener> | undefined;
   const aborted = new Promise<never>((_, reject) => {
@@ -372,13 +372,14 @@ export class EpisodeManager {
 
     const state = store.documents.reflectionSnapshot();
     const messages = store.recentEpisodeTranscripts(id, 200);
+    const target = this.options.target;
     store.setEpisodeStatus(id, 'reflecting');
     const trace = this.options.exporter && observeReflection(this.options.exporter, {
-      principal, episodeId: id, model: this.options.target.model.id, kind: 'idle', attempt,
+      principal, episodeId: id, model: target.model.id, kind: 'idle', attempt,
     });
     let closed = false;
     try {
-      const changes = await abortable(signal, () => reflectEpisode(this.options.target, episode, state, messages, signal, this.options.timezone));
+      const changes = await abortable(signal, () => reflectEpisode(target, episode, state, messages, signal, this.options.timezone));
       signal.throwIfAborted();
       trace?.finish({
         ok: true, usage: changes.usage, summaryChars: changes.episodeSummary.length,
@@ -439,11 +440,12 @@ export class EpisodeManager {
     }
     const state = expected ?? store.documents.reflectionSnapshot();
     const messages = store.recentEpisodeTranscripts(id, 200);
+    const target = this.options.target;
     const trace = this.options.exporter && observeReflection(this.options.exporter, {
-      principal, episodeId: id, model: this.options.target.model.id, kind: 'catchup', attempt: 1,
+      principal, episodeId: id, model: target.model.id, kind: 'catchup', attempt: 1,
     });
     try {
-      const changes = await abortable(signal, () => reflectEpisode(this.options.target, episode, state, messages, signal, this.options.timezone));
+      const changes = await abortable(signal, () => reflectEpisode(target, episode, state, messages, signal, this.options.timezone));
       signal.throwIfAborted();
       trace?.finish({
         ok: true, usage: changes.usage, summaryChars: changes.episodeSummary.length,

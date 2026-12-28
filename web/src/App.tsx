@@ -5,15 +5,16 @@ import { McpCredential } from './McpCredential.tsx';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useA2uiSurfaces } from './a2ui.tsx';
 import { browserLink } from './links.ts';
-import { episodePage, HttpError, json, jsonPost, request, type A2uiActionMessage, type Auth, type Episode, type Message, type Proactive } from './api.ts';
+import { episodePage, HttpError, json, jsonPost, request, type A2uiActionMessage, type Auth, type Message, type Proactive } from './api.ts';
 import { usesPlan, retainThinking, turnSelection, type Bootstrap, type ThinkingLevel } from './models.ts';
 import { Brand, clockFor, Composer, EpisodeSection, ModelPicker, MessageView, Notification } from './presentation.tsx';
 import type { Status } from './sse.ts';
 import { followTurn, requestId, stopTurn } from './turns.ts';
+import { addNotification, followLatest, latestHistory, timeline, type Entry, type History } from './timeline.ts';
 import { useVoice } from './voice.ts';
+import { checkAttachments, isPhoto, readAttachment, turnAttachments, type Attachment } from './images.ts';
 
 const authPath = '/v1/console/auth';
-type Entry = { kind: 'message'; message: Message } | { kind: 'notification'; event: Proactive };
 
 function Unlock({ unlocked }: { unlocked: () => void }) {
   const input = useRef<HTMLInputElement>(null);
@@ -78,16 +79,22 @@ function finishTools(message: Message): Message {
 
 function Console({ locked, showLogout }: { locked: () => void; showLogout: boolean }) {
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
-  const [episodes, setEpisodes] = useState<Episode[]>([]);
-  const [nextBefore, setNextBefore] = useState<string>();
+  const [{ episodes, nextBefore, historyVersion: loadedVersion }, setHistory] = useState<History>({ episodes: [] });
   const [loadingMore, setLoadingMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
   const [historyError, setHistoryError] = useState(false);
-  const [live, setLive] = useState<Entry[]>([]);
-  const [draft, setDraft] = useState(() => {
-    try { return sessionStorage.getItem('console-draft') ?? ''; } catch { return ''; }
+  const [live, setLive] = useState<Message[]>([]);
+  const [notifications, setNotifications] = useState<Proactive[]>([]);
+  const [historyVersion, setHistoryVersion] = useState<string>();
+  const [{ text: draft, items, reading }, setComposer] = useState(() => {
+    let text = '';
+    try { text = sessionStorage.getItem('console-draft') ?? ''; } catch { /* Storage disabled. */ }
+    return { text, items: [] as Attachment[], reading: false };
   });
+  function setDraft(text: string) {
+    setComposer(current => ({ ...current, text }));
+  }
   const settings = useRef<HTMLDialogElement>(null);
   const [showLatest, setShowLatest] = useState(false);
   const browser = useBrowser(!!bootstrap?.browser);
@@ -109,8 +116,14 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
   const nextMessage = useRef(0);
   const viewport = useRef<HTMLElement>(null);
   const follow = useRef(true);
+  const lastScrollTop = useRef(0);
   const anchor = useRef<{ element: Element; top: number } | null>(null);
   const clock = useMemo(() => clockFor(bootstrap?.timezone), [bootstrap?.timezone]);
+
+  function scrollToLatest(element: HTMLElement) {
+    element.scrollTop = element.scrollHeight;
+    lastScrollTop.current = element.scrollTop;
+  }
 
   const [refreshing, setRefreshing] = useState(false);
   async function refreshModels() {
@@ -133,9 +146,27 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
   }, [locked]);
 
   function appendTranscript(text: string) {
-    setDraft(previous => previous + (previous && !/\s$/.test(previous) ? '\n' : '') + text);
+    setComposer(current => ({ ...current,
+      text: current.text + (current.text && !/\s$/.test(current.text) ? '\n' : '') + text }));
   }
   const voice = useVoice(appendTranscript, reportError);
+
+  async function addAttachments(files: File[]) {
+    if (!files.length) return;
+    if (reading) return setFeedback('正在读取附件，请稍后再添加');
+    const error = checkAttachments(items, files);
+    if (error) return setFeedback(error);
+    setFeedback('');
+    setComposer(current => ({ ...current, reading: true }));
+    try {
+      const added: Attachment[] = [];
+      for (const file of files) added.push(await readAttachment(file));
+      setComposer(current => ({ ...current, items: [...current.items, ...added], reading: false }));
+    } catch {
+      setComposer(current => ({ ...current, reading: false }));
+      setFeedback('附件读取失败，请重新选择');
+    }
+  }
 
   const load = useCallback(async (signal: AbortSignal) => {
     setLoading(true);
@@ -146,8 +177,7 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
       ]);
       if (signal.aborted) return;
       setBootstrap(config);
-      setEpisodes([...page.episodes].reverse());
-      setNextBefore(page.hasMore ? page.nextBefore : undefined);
+      setHistory(latestHistory(page));
       if (page.pending?.length) {
         setRestoring(true);
         setLoading(false);
@@ -191,14 +221,15 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
       setRefreshHistory(true);
     }
     navigator.serviceWorker?.addEventListener('message', openReply, { signal });
-    const source = new EventSource('/v1/events/stream');
-    const seen = new Set<string>();
+    const source = new EventSource('/v1/events/stream?after=0&history=1');
+    source.addEventListener('history', (message: MessageEvent<string>) => {
+      if (!signal.aborted) setHistoryVersion(message.data);
+    });
     source.addEventListener('proactive', (message: MessageEvent<string>) => {
       try {
         const { id, urgency, title, text, createdAt } = JSON.parse(message.data) as Proactive;
-        if (signal.aborted || typeof id !== 'string' || typeof text !== 'string' || seen.has(id)) return;
-        seen.add(id);
-        setLive(previous => [...previous, { kind: 'notification', event: { id, urgency, title, text, createdAt } }]);
+        if (signal.aborted || typeof id !== 'string' || typeof text !== 'string') return;
+        setNotifications(previous => addNotification(previous, { id, urgency, title, text, createdAt }));
       } catch { /* Ignore a malformed notification. */ }
     });
     source.onerror = () => {
@@ -217,29 +248,25 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
   // A new page opened mid-turn already contains part of the Pi transcript.
   // Refresh it once all overlapping submissions settle to avoid duplicate bubbles.
   useEffect(() => {
-    if (!refreshHistory || active) return;
+    const changed = historyVersion && historyVersion !== loadedVersion;
+    if (loading || loadError || active || (!refreshHistory && !changed)) return;
     const controller = new AbortController();
     void episodePage(controller.signal).then(page => {
       if (controller.signal.aborted || streams.current.size) return;
-      setEpisodes(previous => {
-        const fresh = [...page.episodes].reverse();
-        const overlap = previous.findIndex(episode => episode.episode_id === fresh[0]?.episode_id);
-        return overlap > 0 ? [...previous.slice(0, overlap), ...fresh] : fresh;
-      });
-      setNextBefore(previous => page.hasMore ? previous ?? page.nextBefore : undefined);
-      setLive(previous => previous.filter(entry => entry.kind === 'notification'));
+      setHistory(previous => latestHistory(page, previous));
+      setLive([]);
       setRefreshHistory(false);
     }).catch(error => {
       if (!controller.signal.aborted) reportError(error, '未能刷新对话，请重新加载');
     });
     return () => controller.abort();
-  }, [refreshHistory, active, reportError]);
+  }, [refreshHistory, historyVersion, loadedVersion, loading, loadError, active, reportError]);
 
   useEffect(() => {
     const scroller = viewport.current;
     if (!scroller) return;
     const resize = new ResizeObserver(() => {
-      if (follow.current) scroller.scrollTop = scroller.scrollHeight;
+      if (follow.current) scrollToLatest(scroller);
     });
     resize.observe(scroller);
     if (scroller.firstElementChild) resize.observe(scroller.firstElementChild);
@@ -273,11 +300,13 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
       const first = viewport.current?.querySelector('.episode');
       if (first) anchor.current = { element: first, top: first.getBoundingClientRect().top };
       follow.current = false;
-      setEpisodes(previous => {
-        const loaded = new Set(previous.map(episode => episode.episode_id));
-        return [...page.episodes.filter(episode => !loaded.has(episode.episode_id)).reverse(), ...previous];
+      setHistory(previous => {
+        if (previous.nextBefore !== nextBefore) return previous;
+        const loaded = new Set(previous.episodes.map(episode => episode.episode_id));
+        const earlier = page.episodes.filter(episode => !loaded.has(episode.episode_id)).reverse();
+        return { ...previous, episodes: [...earlier, ...previous.episodes],
+          nextBefore: page.hasMore ? page.nextBefore : undefined };
       });
-      setNextBefore(page.hasMore ? page.nextBefore : undefined);
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof HttpError && error.status === 401) locked();
@@ -303,47 +332,49 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
   }
 
   function update(id: string, change: (message: Message) => Message) {
-    setLive(previous => previous.map(entry => entry.kind === 'message' && entry.message.id === id
-      ? { ...entry, message: change(entry.message) } : entry));
+    setLive(previous => previous.map(message => message.id === id ? change(message) : message));
   }
 
   function submit() {
+    if (reading) return;
     const text = draft.trim();
-    if (!text) {
+    if (!text && !items.length) {
       for (const id of streams.current) {
         void stopTurn(id).catch(error => reportError(error, '未能停止，请重试'));
       }
       return;
     }
-    if (draft.length <= 32_000) void submitTurn(text);
+    if (draft.length <= 32_000) void submitTurn(text, items);
   }
 
   function onA2uiAction(actionMessage: A2uiActionMessage) {
     const { name, userMessage } = actionMessage.action;
-    void submitTurn(userMessage?.trim() || '执行操作：' + name, actionMessage);
+    void submitTurn(userMessage?.trim() || '执行操作：' + name, [], actionMessage);
   }
 
-  async function submitTurn(text: string, a2uiAction?: A2uiActionMessage) {
+  async function submitTurn(text: string, attachments: Attachment[], a2uiAction?: A2uiActionMessage) {
     if (!bootstrap || !lifetime.current || lifetime.current.signal.aborted) return;
-    const interrupt = streams.current.size > 0;
+    const interrupt = streams.current.size > 0 && !attachments.length;
     const sequence = ++nextMessage.current;
     const id = requestId();
     const { signal } = lifetime.current;
     streams.current.add(id);
     setActive(true);
-    if (!a2uiAction) setDraft('');
+    if (!a2uiAction) setComposer({ text: '', items: [], reading: false });
     setFeedback('');
     follow.current = true;
     setShowLatest(false);
     const timestamp = Date.now();
     setLive(previous => [...previous,
-      { kind: 'message', message: { id: 'user-' + sequence, role: 'user', text, timestamp } },
-      { kind: 'message', message: { id, role: 'assistant', text: '', timestamp, pending: true } },
+      { id: 'user-' + sequence, role: 'user', text, timestamp, previews: attachments.filter(isPhoto).map(photo => photo.preview),
+        files: attachments.filter(file => 'local' in file).map(({ name, size, local }) => ({ name, size, local })) },
+      { id, role: 'assistant', text: '', timestamp, pending: true },
     ]);
     try {
       const payload = jsonPost({
         version: 1, sessionId: 'web-console', text, request: 'chat', originSurfaceId: 'web-console',
         inputMode: 'text', replyModes: ['text'], ...(interrupt && { interrupt }),
+        ...turnAttachments(attachments),
         ...(a2uiAction && { a2uiAction }),
         ...turnSelection(bootstrap, model, thinking),
       });
@@ -389,11 +420,21 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
         setRefreshHistory(true);
         setFeedback('已尝试从历史记录恢复，请核对最后一条消息');
       }
-      const unavailable = usesPlan(bootstrap, model) && error instanceof HttpError && [403, 503].includes(error.status);
-      const invalid = error instanceof HttpError && (error.status === 400 || unavailable);
-      if (invalid && !a2uiAction && sequence === nextMessage.current) setDraft(current => current || text);
-      update(id, message => ({ ...finishTools(message), pending: false,
-        notice: unavailable ? '请检查 ChatGPT 授权并刷新模型' : invalid ? (a2uiAction ? '无法执行此操作' : '请检查模型和思考级别') : '无法确认回复，请查看历史记录' }));
+      const unavailable = error instanceof HttpError && (error.reason === 'ChatGPT unavailable'
+        || (usesPlan(bootstrap, model) && [403, 503].includes(error.status)));
+      const rejected = error instanceof HttpError && ([400, 413, 503].includes(error.status) || unavailable);
+      if (rejected && !a2uiAction && sequence === nextMessage.current) {
+        setComposer(current => current.text || current.items.length || current.reading
+          ? current : { text: draft, items: attachments, reading: false });
+      }
+      const notice = unavailable ? 'ChatGPT 暂不可用，请稍后重试或刷新模型'
+        : !rejected ? '无法确认回复，请查看历史记录'
+        : error.status === 413 ? '消息过大，请缩小文件或分开发送'
+        : error.status === 503 ? '服务暂不可用，请稍后重试'
+        : error.reason === 'Model does not support images' ? '当前模型不支持图片，请换用支持图片的模型'
+        : attachments.length && error.reason === 'Invalid turn' ? '请检查附件格式和大小'
+        : a2uiAction ? '无法执行此操作' : '请检查模型和思考级别';
+      update(id, message => ({ ...finishTools(message), pending: false, notice }));
     } finally {
       streams.current.delete(id);
       if (!lifetime.current?.signal.aborted) setActive(streams.current.size > 0);
@@ -402,8 +443,12 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
 
   const transcript = useMemo(() => [
     ...episodes.flatMap(episode => episode.turns),
-    ...live.flatMap(entry => entry.kind === 'message' ? [entry.message] : []),
+    ...live,
   ], [episodes, live]);
+  // Wait for the history cursor before placing replayed alerts. Otherwise all
+  // 200 may briefly render above the first page and move the scroll position.
+  const conversation = useMemo(() => timeline(episodes, live, loading ? [] : notifications, !!nextBefore),
+    [episodes, live, loading, notifications, nextBefore]);
   const surfaces = useA2uiSurfaces(transcript, onA2uiAction);
 
   useLayoutEffect(() => {
@@ -415,15 +460,16 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
       if (previous) {
         anchor.current = null;
         scroller.scrollTop += previous.element.getBoundingClientRect().top - previous.top;
-      } else if (follow.current) scroller.scrollTop = scroller.scrollHeight;
+      } else if (follow.current) scrollToLatest(scroller);
     });
     return () => cancelAnimationFrame(frame);
-  }, [episodes, live, surfaces]);
+  }, [conversation, surfaces]);
 
-  const renderMessage = useCallback((message: Message) => <MessageView key={message.id} message={message} clock={clock}
-    audioEnabled={Boolean(bootstrap?.audioEnabled)} speaking={voice.speaking === message.id} speak={voice.speak}
-    surfaces={surfaces.get(message.id)} />,
-  [clock, bootstrap?.audioEnabled, voice.speaking, voice.speak, surfaces]);
+  const renderEntry = (message: Entry) => 'createdAt' in message
+    ? <Notification key={'notice-' + message.id} event={message} clock={clock} />
+    : <MessageView key={message.id} message={message} clock={clock}
+      audioEnabled={Boolean(bootstrap?.audioEnabled)} speaking={voice.speaking === message.id} speak={voice.speak}
+      surfaces={surfaces.get(message.id)} />;
 
   return <BrowserContext.Provider value={browser}><div className="console">
     <header className="topbar">
@@ -447,7 +493,8 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     </header>
     <main ref={viewport} className="viewport" aria-label="对话" onScroll={event => {
       const element = event.currentTarget;
-      follow.current = element.scrollHeight - element.scrollTop - element.clientHeight < 90;
+      follow.current = followLatest(follow.current, lastScrollTop.current, element);
+      lastScrollTop.current = element.scrollTop;
       setShowLatest(!follow.current);
     }}>
       <div className="conversation">
@@ -462,19 +509,25 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
           </button>
           {historyError && <p className="feedback" role="status">无法加载更早对话</p>}
         </div>}
-        {episodes.map(episode => <EpisodeSection key={episode.episode_id}
-          episode={episode} clock={clock} renderMessage={renderMessage} />)}
-        {live.map(entry => entry.kind === 'message' ? renderMessage(entry.message)
-          : <Notification key={'notice-' + entry.event.id} event={entry.event} clock={clock} />)}
-        {restoring && <p className="turn-notice" role="status">正在等待服务端回复…</p>}
+        {conversation.leading.map(renderEntry)}
+        {conversation.sections.map(({ episode, entries }) => <EpisodeSection key={episode.episode_id}
+          episode={episode} clock={clock}>{entries.map(renderEntry)}</EpisodeSection>)}
+        {conversation.tail.map(renderEntry)}
+        {restoring && !transcript.some(message => message.pending) && <p className="turn-notice" role="status">正在等待服务端回复…</p>}
       </div>
     </main>
     <div className="composer-dock">
     {showLatest && <button className="latest" aria-label="回到最新消息" onClick={() => {
       const element = viewport.current;
-      if (element) element.scrollTop = element.scrollHeight;
+      follow.current = true;
+      setShowLatest(false);
+      if (element) scrollToLatest(element);
     }}>↓</button>}
     {bootstrap ? <Composer bootstrap={bootstrap} draft={draft} setDraft={setDraft} model={model} active={active} submit={submit}
+      items={items} reading={reading} addAttachments={addAttachments} removeAttachment={index => {
+        setComposer(current => ({ ...current, items: current.items.filter((_, i) => i !== index) }));
+        setFeedback('');
+      }}
       record={() => { setFeedback(''); void voice.record(); }} recording={voice.recording}
       feedback={draft.length > 32_000 ? '消息过长' : feedback} />
       : feedback && <p className="feedback load-status" role="status">{feedback}</p>}

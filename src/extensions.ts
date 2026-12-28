@@ -39,6 +39,7 @@ function check(condition: unknown, message: string): asserts condition {
 
 export const forbiddenExtensionTools = new Set([
   'runtime', 'extension_manage', 'compact_context', 'render_a2ui', 'speak', 'update_state', 'spawn_subagent', 'codemode',
+  'subagent_list', 'subagent_get', 'subagent_events', 'subagent_cancel', 'subagent_steer',
 ]);
 
 const safeBuiltinExtensionTools = new Set([
@@ -872,6 +873,7 @@ export class ExtensionRuntime {
     dryRun?: boolean;
     mockTools?: Record<string, unknown>;
     outerAllowedTools?: readonly string[];
+    denyNotify?: boolean;
     timezone?: string;
     depth?: number;
   }): Promise<ExtensionExecutionReport> {
@@ -928,7 +930,7 @@ export class ExtensionRuntime {
 
     const effectiveAllowed = (options.outerAllowedTools
       ? intersectAllowedTools(options.outerAllowedTools, manifest.allowedTools) ?? []
-      : manifest.allowedTools).filter(name => !forbiddenExtensionTools.has(name));
+      : manifest.allowedTools).filter(name => !forbiddenExtensionTools.has(name) && !(options.denyNotify && name === 'notify_user'));
     const interceptedCalls: Array<{ tool: string; args: unknown }> = [];
     const kvOverlay = new Map<string, KvEntry | null>();
     const kvWrites: NonNullable<ExtensionExecutionReport['kvWrites']> = {};

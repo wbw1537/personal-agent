@@ -50,12 +50,18 @@ test('image-only and captioned QQ turns use bounded inline images without URLs i
   assert.match(envelope, /commentary/);
   assert.ok(!envelope.includes(image.data));
   assert.equal(turnInput.parse({ ...raw, text: '看看', images: [image, image] }).text, '看看');
-  for (const images of [[], Array(5).fill(image), [{ ...image, data: image.data + '!' }],
+  for (const images of [[], Array(10).fill(image), [{ ...image, data: image.data + '!' }],
     [{ ...image, mimeType: 'image/jpeg' }], [{ url: 'https://example.invalid/1' }]]) {
     assert.ok(!turnInput.safeParse({ ...raw, images }).success);
   }
-  const big = { ...image, data: Buffer.concat([Buffer.from(image.data,'base64'), Buffer.alloc(2 * 1024 * 1024)]).toString('base64') };
-  assert.ok(!turnInput.safeParse({ ...raw, images: [big, big] }).success);
+  const sized = (bytes: number) => {
+    const data = Buffer.alloc(bytes);
+    Buffer.from(image.data, 'base64').copy(data);
+    return { ...image, data: data.toString('base64') };
+  };
+  const first = Array(8).fill(sized(2 * 1024 * 1024));
+  assert.equal(turnInput.parse({ ...raw, images: [...first, sized(4 * 1024 * 1024)] }).images?.length, 9);
+  assert.ok(!turnInput.safeParse({ ...raw, images: [...first, sized(4 * 1024 * 1024 + 1)] }).success);
 });
 
 test('diagram guidance follows delivery, including literal source and type-specific overrides', () => {

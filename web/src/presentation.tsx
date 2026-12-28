@@ -1,4 +1,6 @@
 import { Icon } from './Icon.tsx';
+import { FileCard } from './FileCard.tsx';
+import { isPhoto, pastedFile, type Attachment } from './images.ts';
 import { Diagram } from './Diagram.tsx';
 import { BrowserCard } from './Browser.tsx';
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
@@ -36,8 +38,8 @@ function Timestamp({ value, format }: { value: number; format: (value: number) =
   return <time dateTime={new Date(value).toISOString()}>{format(value)}</time>;
 }
 
-export const EpisodeSection = memo(function EpisodeSection({ episode, clock, renderMessage }: {
-  episode: Episode; clock: Clock; renderMessage: (message: Message) => ReactNode;
+export const EpisodeSection = memo(function EpisodeSection({ episode, clock, children }: {
+  episode: Episode; clock: Clock; children: ReactNode;
 }) {
   const stamp = <Timestamp value={episode.started_at} format={clock.episode} />;
   return <section className="episode" data-episode={episode.episode_id}>
@@ -47,7 +49,7 @@ export const EpisodeSection = memo(function EpisodeSection({ episode, clock, ren
         <div className="episode-summary">{episode.summary}</div>
       </details>
       : <div className="episode-divider">{stamp}</div>}
-    {episode.turns.map(renderMessage)}
+    {children}
   </section>;
 });
 
@@ -60,7 +62,7 @@ function ToolCalls({ calls }: { calls: ToolCall[] }) {
   const elapsed = calls.reduce((total, call) => total + (call.durationMs ?? 0), 0);
   const hasErrors = calls.some(call => call.isError);
   const progress: Record<string, string> = {
-    web_search: '正在搜索资料', history_search: '正在查找对话记录', render_a2ui: '正在绘制界面',
+    read_attachment: '正在读取文件', web_search: '正在搜索资料', history_search: '正在查找对话记录', render_a2ui: '正在绘制界面',
     spawn_subagent: '正在处理子任务', bash: '正在执行操作', codemode: '正在查询服务',
   };
   const tone = active ? 'running' : hasErrors ? 'error' : 'success';
@@ -121,21 +123,52 @@ const Markdown = memo(function Markdown({ text, pending, diagrams }: Pick<Messag
   })}</div>;
 });
 
+function SentPhotos({ urls }: { urls: string[] }) {
+  const viewer = useRef<HTMLDialogElement>(null);
+  const [selected, setSelected] = useState<number>();
+  return <div className="sent-photos">
+    {urls.map((url, i) => <button key={i} type="button" aria-label={`查看图片 ${i + 1}`}
+      onClick={() => { setSelected(i); viewer.current?.showModal(); }}>
+      <img src={url} loading="lazy" alt={`图片 ${i + 1}`} />
+    </button>)}
+    <dialog className="photo-viewer" ref={viewer} aria-label="查看图片"
+      onClick={event => { if (event.target === viewer.current) viewer.current?.close(); }}
+      onClose={() => setSelected(undefined)}>
+      <button type="button" aria-label="关闭图片" onClick={() => viewer.current?.close()}>×</button>
+      {selected !== undefined && <img src={urls[selected]} alt={`图片 ${selected + 1}`} />}
+    </dialog>
+  </div>;
+}
+
 export const MessageView = memo(function MessageView({ message, clock, audioEnabled, speaking, speak, surfaces }: {
   message: Message; clock: Clock; audioEnabled: boolean; speaking: boolean; speak: (id: string, text: string) => void;
   surfaces?: readonly A2uiSurfaceModel[];
 }) {
-  if (message.role === 'user') return <div className="message user"><p>{message.text}</p></div>;
+  if (message.role === 'user') return <div className="message user">
+    {message.previews?.length ? <SentPhotos urls={message.previews} />
+      : message.imageCount ? <span className="photo-count"><Icon name="photo" />{message.imageCount} 张图片</span> : null}
+    {message.files?.length ? <div className="sent-files">
+      {message.files.map((file, i) => <FileCard key={file.id ?? i} file={file} />)}
+    </div> : null}
+    {message.text && !(message.files?.length && message.text === '[文件]') && !(message.imageCount && message.text === '[图片]') && <p>{message.text}</p>}
+  </div>;
   const hasText = typeof message.text === 'string' && Boolean(message.text.trim());
   const hasContent = hasText || Boolean(message.toolCalls?.length || surfaces?.length);
+  const notice = message.notice ?? (message.interruption && {
+    timeout: '回复超时，未生成最终答复。',
+    aborted: '回复已中断，未生成最终答复。',
+    length: '回复达到长度上限，未能完成。',
+    error: '回复失败，请稍后重试。',
+  }[message.interruption]);
   return <article className="message assistant" aria-label="助手回复" aria-busy={message.pending || undefined}
     data-turn-id={message.turnId}>
     {message.toolCalls?.length ? <ToolCalls calls={message.toolCalls} /> : null}
     {hasText && <Markdown text={message.text} pending={message.pending} diagrams={message.diagrams} />}
     <BrowserCard message={message} />
     {surfaces?.map(surface => <A2uiSurfaceView key={surface.id} surface={surface} />)}
-    {!hasContent && message.pending && <p className="turn-notice">等待回复…</p>}
-    {message.notice && <p className="turn-notice" role="status">{message.notice}</p>}
+    {message.progress && <p className="turn-notice">{message.pending ? '进度' : '中断前的进度'} · {message.progress}</p>}
+    {message.pending && !hasText && !surfaces?.length && <p className="turn-notice" role="status">正在生成回复…</p>}
+    {notice && <p className="turn-notice" role="status">{notice}</p>}
     {!message.pending && hasContent && <footer className="message-footer">
       <Timestamp value={message.timestamp} format={clock.time} />
       {audioEnabled && hasText && <button type="button" onClick={() => speak(message.id, message.text)}>
@@ -148,7 +181,7 @@ export const MessageView = memo(function MessageView({ message, clock, audioEnab
 export const Notification = memo(function Notification({ event, clock }: { event: Proactive; clock: Clock }) {
   return <aside className={'notification ' + event.urgency}>
     <div className="notification-label">
-      后台通知 · <Timestamp value={Date.parse(event.createdAt)} format={clock.time} />
+      后台通知 · <Timestamp value={Date.parse(event.createdAt)} format={clock.episode} />
       {event.title && <> · <strong>{event.title}</strong></>}
     </div>
     <p>{event.text}</p>
@@ -156,32 +189,66 @@ export const Notification = memo(function Notification({ event, clock }: { event
 });
 
 export function Composer({
-  bootstrap, draft, setDraft, model, active, submit, record, recording, feedback,
+  bootstrap, draft, setDraft, model, active, submit, record, recording, feedback, items, reading, addAttachments, removeAttachment,
 }: {
   bootstrap: Bootstrap; draft: string; setDraft: (text: string) => void;
+  items: Attachment[]; reading: boolean; addAttachments: (files: File[]) => void; removeAttachment: (index: number) => void;
   model: string;
   active: boolean; submit: () => void; record: () => void; recording: 'idle' | 'opening' | 'recording' | 'uploading'; feedback: string;
 }) {
-  const stop = active && !draft.trim();
-  const sendLabel = stop ? '停止生成' : active ? '发送并中断' : '发送';
+  const picker = useRef<HTMLInputElement>(null);
+  const hasContent = Boolean(draft.trim() || items.length);
+  const stop = active && !hasContent && !reading;
+  const sendLabel = stop ? '停止生成' : active ? (items.length ? '排队发送' : '发送并中断') : '发送';
   const micLabel = recording === 'recording' ? '停止录音'
     : recording === 'uploading' ? '正在转写' : recording === 'opening' ? '正在开启麦克风' : '录音';
-  return <div className="composer-area">
+  return <div className="composer-area"
+    onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
+    onDrop={event => {
+      if (!event.dataTransfer.files.length) return;
+      event.preventDefault();
+      addAttachments([...event.dataTransfer.files]);
+    }}>
     {bootstrap.chatgpt && usesPlan(bootstrap, model) && <p className="plan-usage">
       对话上下文将发送至 OpenAI · <a href="https://chatgpt.com/settings/usage"
         target="_blank" rel="noreferrer">管理用量<Icon name="open" /></a></p>}
     {feedback && <p className="feedback" role="status">{feedback}</p>}
     <form className="composer" onSubmit={event => { event.preventDefault(); submit(); }}>
+      {(items.length > 0 || reading) && <div className="draft-photos">
+        {items.map((photo, i) => isPhoto(photo) ? <button className="draft-photo" key={i} type="button" aria-label={`移除图片 ${i + 1}`} onClick={() => removeAttachment(i)}>
+          <img src={photo.preview} alt="" /><span aria-hidden="true">×</span>
+        </button> : <FileCard key={i} file={photo} remove={() => removeAttachment(i)} />)}
+        {reading && <span role="status">正在读取附件…</span>}
+      </div>}
       <div className="input-size" data-draft={draft}>
         <textarea aria-label="消息" value={draft} placeholder="说点什么…" rows={1} maxLength={32_000}
+          onPaste={event => {
+            const incoming = [...event.clipboardData.files];
+            if (!incoming.length) {
+              const { selectionStart, selectionEnd } = event.currentTarget;
+              const pasted = pastedFile(event.clipboardData.getData('text/plain'), items,
+                32_000 - draft.length + selectionEnd - selectionStart);
+              if (!pasted) return;
+              incoming.push(pasted);
+            }
+            event.preventDefault();
+            addAttachments(incoming);
+          }}
           onChange={event => setDraft(event.currentTarget.value)}
           onKeyDown={event => {
             if (window.matchMedia('(pointer: coarse)').matches || event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
             event.preventDefault();
-            if (draft.trim() && !event.repeat) submit();
+            if (hasContent && !event.repeat) submit();
           }} />
       </div>
-        <div className="composer-actions">
+      <div className="composer-actions">
+        <input hidden ref={picker} type="file" multiple onChange={event => {
+          addAttachments(Array.from(event.currentTarget.files ?? []));
+          event.currentTarget.value = '';
+        }} />
+        <button type="button" className="icon-button" aria-label="添加图片或文件" title="添加图片或文件"
+          disabled={reading} onClick={() => picker.current?.click()}><Icon name="plus" /></button>
+        <div className="composer-send">
           {bootstrap.audioEnabled && <button type="button"
             className={'icon-button mic-button' + (recording === 'recording' ? ' recording' : '')}
             aria-label={micLabel} title={micLabel} aria-pressed={recording === 'recording'}
@@ -189,10 +256,11 @@ export function Composer({
             <Icon name={recording === 'recording' ? 'stop' : 'mic'} />
           </button>}
           <button type="submit" className="icon-button send" aria-label={sendLabel} title={sendLabel}
-            disabled={!stop && (!draft.trim() || draft.length > 32_000)}>
+            disabled={reading || (!stop && (!hasContent || draft.length > 32_000))}>
             <Icon name={stop ? 'stop' : 'send'} />
           </button>
         </div>
+      </div>
     </form>
   </div>;
 }

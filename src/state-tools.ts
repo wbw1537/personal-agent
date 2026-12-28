@@ -1,6 +1,6 @@
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import Type from 'typebox';
-import type { MemoryStore } from './memory.js';
+import type { HistoryScope, MemoryStore } from './memory.js';
 import { memoryBytes, memorySections, StateInputError, workingBytes } from './state-documents.js';
 
 const result = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data) }], details: {} });
@@ -19,7 +19,7 @@ export function updateStateTool(store: MemoryStore, available: () => boolean) {
     name: 'update_state',
     label: 'Update personal state',
     description: 'Foreground-only state tool (unavailable in background triggers/subagents). Use patch_memory for one MEMORY.md bullet, consolidate_memory to atomically rewrite/deduplicate/prune MEMORY.md with its three fixed headings, or update_working to replace WORKING.md.'
-      + ' Keep unresolved commitments, prune completed work and aim for 3000 UTF-8 bytes (hard limit ' + workingBytes + ').',
+      + ' For WORKING.md preserve open commitments before recent topics and references. Prune completed work and aim for 3000 UTF-8 bytes (hard limit ' + workingBytes + ').',
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal('patch_memory'),
@@ -49,7 +49,7 @@ export function updateStateTool(store: MemoryStore, available: () => boolean) {
   });
 }
 
-export function historySearchTool(store: MemoryStore, available: () => boolean, foreground: () => boolean = () => false,
+export function historySearchTool(store: MemoryStore, available: () => boolean, scope: () => HistoryScope = () => 'main',
   receipts?: (taskId: string) => unknown) {
   return defineTool({
     name: 'history_search',
@@ -66,12 +66,12 @@ export function historySearchTool(store: MemoryStore, available: () => boolean, 
     async execute(_id, input) {
       return perform(available, () => {
         if (input.worker_task_id !== undefined) {
-          if (!receipts || !foreground() || Object.keys(input).length !== 1) {
+          if (!receipts || scope() !== 'main' || Object.keys(input).length !== 1) {
             throw new StateInputError('Use worker_task_id alone in foreground chat.');
           }
           return { receipts: receipts(input.worker_task_id) };
         }
-        return store.historySearch(input);
+        return store.historySearch(input, scope());
       });
     },
   });

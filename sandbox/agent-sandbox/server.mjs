@@ -5,6 +5,7 @@ import { open, readFile, realpath, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { memoryRequest } from './memory.mjs';
 
 const maxBodyBytes = 128 * 1024;
 const maxOutputBytes = 64 * 1024;
@@ -25,7 +26,10 @@ async function readInput(req) {
     if (size > maxBodyBytes) throw new Error('Request too large');
     chunks.push(chunk);
   }
-  const { command, cwd, timeoutSeconds = 30 } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
+function execInput({ command, cwd, timeoutSeconds = 30 }) {
   if (typeof command !== 'string' || !command.length || command.length > 16_384 || command.includes('\0')
     || (cwd !== undefined && (typeof cwd !== 'string' || !cwd.length || cwd.length > 4096 || cwd.includes('\0')))
     || !Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 180) {
@@ -104,35 +108,55 @@ export async function createSandboxServer({
     if (env[name]) childEnv[name] = childEnv[name.toLowerCase()] = env[name];
   }
   let running = 0;
+  let writingNote = false;
 
   const server = createServer({ requestTimeout: 10_000, headersTimeout: 5000, connectionsCheckingInterval: 1000 }, async (req, res) => {
     if (req.method === 'GET' && req.url === '/healthz') return send(res, 200, { status: 'ready' });
-    if (req.method !== 'POST' || req.url !== '/v1/exec') return send(res, 404, { error: 'Not found' });
+    const notes = req.url === '/v1/memory';
+    if (req.method !== 'POST' || (!notes && req.url !== '/v1/exec')) return send(res, 404, { error: 'Not found' });
     if (!timingSafeEqual(digest(req.headers.authorization ?? ''), expected)) {
       res.setHeader('WWW-Authenticate', 'Bearer');
       return send(res, 401, { error: 'Unauthorized' });
     }
-    if (running >= concurrency) return send(res, 429, { error: 'Sandbox busy' });
+    if (writingNote || running >= concurrency) return send(res, 429, { error: 'Sandbox busy' });
 
     running++;
     const controller = new AbortController();
     res.once('close', () => controller.abort());
     let cwd;
+    let writing = false;
     try {
       let input;
       try {
         input = await readInput(req);
-        cwd = await workspaceCwd(workspace, input.cwd);
+        if (!notes) {
+          input = execInput(input);
+          cwd = await workspaceCwd(workspace, input.cwd);
+        }
       } catch {
         res.setHeader('Connection', 'close');
-        return send(res, 400, { error: 'Invalid exec request or working directory' });
+        return send(res, 400, { error: 'Invalid request or working directory' });
       }
       if (controller.signal.aborted) return;
+      if (notes) {
+        // Do not race shell commands or another writer between revision check and rename.
+        if (input?.op === 'write') {
+          if (running > 1) return send(res, 429, { error: 'Sandbox busy' });
+          writing = writingNote = true;
+        }
+        try {
+          return send(res, 200, await memoryRequest(workspace, input, controller.signal));
+        } catch (error) {
+          if (input?.op === 'read' && error.code === 'ENOENT') return send(res, 404, { error: 'ENOENT' });
+          return send(res, error.code === 'EEXIST' ? 409 : 400, { error: 'Note request failed' });
+        }
+      }
       const result = await execute({ ...input, cwd: cwd.path, env: childEnv, signal: controller.signal });
       send(res, 200, result);
     } catch {
       send(res, 500, { error: 'Sandbox execution failed' });
     } finally {
+      if (writing) writingNote = false;
       running--;
       await cwd?.directory.close().catch(() => {});
     }

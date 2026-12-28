@@ -1,6 +1,7 @@
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent';
 
 export const defaultSubagentStallTimeoutMs = 180_000;
+export const modelIdleError = 'Model stream idle timeout before output';
 
 export function stallWatchdog(controller: AbortController, timeoutMs: number) {
   let timer: ReturnType<typeof setTimeout>;

@@ -20,7 +20,7 @@ const decision = Type.Union(triggerDecisions.map(value => Type.Literal(value)));
 const result = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data) }], details: {} });
 
 export function automationTools(store: AutomationStore, principal: string, signalForTurn: () => AbortSignal | undefined,
-  onNotified?: (text: string) => void) {
+  onNotified?: (text: string) => void, notificationTask?: () => string | undefined) {
   async function perform(operation: (signal: AbortSignal) => unknown) {
     const signal = signalForTurn();
     if (!signal || signal.aborted) return { ...result({ error: 'Automation unavailable for this turn.' }), isError: true };
@@ -114,7 +114,7 @@ export function automationTools(store: AutomationStore, principal: string, signa
       }),
       async execute(_id, input) {
         return perform(async signal => {
-          const receipt = await store.notify(principal, input, signal);
+          const receipt = await store.notify(principal, input, signal, notificationTask?.());
           if (!receipt.deduped) onNotified?.(input.text);
           return receipt;
         });

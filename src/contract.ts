@@ -1,4 +1,7 @@
 import { z } from 'zod';
+import { randomUUID } from 'node:crypto';
+import { validFileName, type FileRef } from './turn-files.js';
+import { imageTypes, maxImageBytes, maxImages } from './turn-images.js';
 import { A2UI_PROTOCOL_VERSION, type A2uiAgentMessage } from './a2ui.js';
 import type { ConsoleReader } from './console-episodes.js';
 import type { ModelPool } from './models.js';
@@ -36,11 +39,23 @@ export const a2uiActionInput = z.strictObject({
   }),
 });
 
-const maxImageBytes = 4 * 1024 * 1024;
+// 20 MiB decoded expands to ~26.67 MiB of base64 plus the turn envelope.
+export const maxTurnBodyBytes = 28 * 1024 * 1024;
+const fileName = z.string().refine(validFileName);
+export const fileRefs = z.array(z.strictObject({
+  id: z.uuidv4(), name: fileName, size: z.number().int().positive().max(maxImageBytes),
+})).min(1).max(maxImages);
+const turnFiles = z.array(z.strictObject({
+  name: fileName, data: z.string().min(1).max(4 * Math.ceil(maxImageBytes / 3)),
+})).min(1).max(maxImages).transform((files, ctx) => files.map(({ name, data }) => {
+  const bytes = Buffer.from(data, 'base64');
+  if (!bytes.length || bytes.toString('base64') !== data) ctx.addIssue({ code: 'custom', message: 'Invalid file' });
+  return { id: randomUUID(), name, size: bytes.length, bytes };
+}));
 const turnImages = z.array(z.strictObject({
-  mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+  mimeType: z.enum(imageTypes),
   data: z.string().min(1).max(4 * Math.ceil(maxImageBytes / 3)),
-})).min(1).max(4).refine(images => {
+})).min(1).max(maxImages).refine(images => {
   let bytes = 0;
   return images.every(({ mimeType, data }) => {
     const raw = Buffer.from(data, 'base64');
@@ -63,6 +78,7 @@ export const turnInput = z.strictObject({
   timezone: z.string().min(1).max(64).optional(),
   text: z.string().trim().max(32_000).optional(),
   images: turnImages.optional(),
+  files: turnFiles.optional(),
   a2uiAction: a2uiActionInput.optional(),
   request: z.enum(['chat', 'temporary', 'preview']),
   originSurfaceId: z.string().regex(/^[a-z0-9-]{1,80}$/).optional(),
@@ -78,9 +94,18 @@ export const turnInput = z.strictObject({
       expiresAt: z.number().int().optional(),
     })).refine(state => Object.keys(state).length <= 32).default({}),
 }).transform((turn, ctx) => {
+  if (turn.files) {
+    const bytes = turn.files.reduce((n, file) => n + file.size, 0)
+      + (turn.images ?? []).reduce((n, image) => n + Buffer.byteLength(image.data, 'base64'), 0);
+    if (turn.sessionId !== 'web-console' || turn.request !== 'chat' || turn.interrupt || turn.a2uiAction
+      || bytes > maxImageBytes || turn.files.length + (turn.images?.length ?? 0) > maxImages) {
+      ctx.addIssue({ code: 'custom', message: 'Invalid attachments' });
+      return z.NEVER;
+    }
+  }
   const action = turn.a2uiAction?.action;
   const text = turn.text || (action && (action.userMessage?.trim() || `UI action: ${action.name}`))
-    || (turn.images && '[图片]');
+    || (turn.files && '[文件]') || (turn.images && '[图片]');
   if (!text) {
     ctx.addIssue({ code: 'custom', path: ['text'], message: 'Text is required' });
     return z.NEVER;
@@ -128,8 +153,10 @@ export type ProactiveEvent = {
 export type Turn = z.infer<typeof turnInput> & {
   // Internal-only metadata. The strict HTTP turn schema never accepts this field.
   runtimeAccess?: boolean;
+  consoleAccess?: boolean;
   worker?: import('./worker-events.js').WorkerReturn;
   workerDelivery?: import('./worker-events.js').WorkerDelivery;
+  subagentReturn?: import('./subagents.js').SubagentReturn;
   trigger?: {
     source: TriggerSource; kind: string; ruleId?: string; quietHours: boolean;
     model?: string; eventId?: string; inboxPolicy?: InboxPolicy;
@@ -234,6 +261,12 @@ export type ConsoleBootstrap = Pick<ModelPool, 'presets' | 'routes'> & {
   a2ui: { version: typeof A2UI_PROTOCOL_VERSION; catalogId: string };
 };
 export type ConsoleMessage = {
+  files?: FileRef[];
+  pending?: boolean;
+  progress?: string;
+  interruption?: 'timeout' | 'aborted' | 'error' | 'length';
+  imageCount?: number;
+  previews?: string[];
   diagrams?: string[];
   id: string; role: 'user' | 'assistant'; text: string; timestamp: number;
   source?: string; model?: string; thinkingLevel?: Turn['thinkingLevel'];

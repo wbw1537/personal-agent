@@ -9,8 +9,10 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { bearerMatches, ConsoleSessionStore, hash, parseAllowedOrigins } from '../src/console-auth.js';
 import type { Runner } from '../src/contract.js';
 import { agentServer } from '../src/http.js';
+import { sseFrames } from '../web/src/sse.js';
 import { MemoryManager } from '../src/memory.js';
 import { piRunner } from '../src/pi.js';
+import { consoleEpisodeReader, timeoutEntry } from '../src/console-episodes.js';
 import { ConsolePush } from '../src/console-push.js';
 import { generateRequestDetails, generateVAPIDKeys } from 'web-push';
 import { isBrowserCommand, toolSummary } from '../src/tool-summary.js';
@@ -267,6 +269,52 @@ test('tool summaries show only useful arguments and redact credential-bearing va
   assert.equal(toolSummary('render_a2ui', { messages: [{ version: '1.0', updateDataModel: {
     surfaceId: 'homeview', path: '/private/field', value: 'sensitive input',
   } }] }), 'updateDataModel homeview');
+});
+
+test('Console replays owner notifications and learns about completed QQ turns independently of its outbox cursor', async t => {
+  const model = await modelFixture(t, (body, res) => modelReply(res, body.model, '客厅空调已关闭。'));
+  const run = await piRunner({
+    HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'console-fixture',
+    HOMEVIEW_PI_BASE_URL: model, HOMEVIEW_PI_API_KEY: 'fixture-test-key',
+    HOMEVIEW_PI_SESSION_DIR: await tempDir(t), HOMEVIEW_DEFAULT_PRINCIPAL: principal,
+  });
+  const base = await listen(t, agentServer(run, token, undefined, { defaultPrincipal: principal }));
+  const login = await fetch(base + '/v1/console/auth', { method: 'POST', headers: bearer });
+  const headers = { Cookie: login.headers.get('set-cookie')!.split(';')[0]! };
+  const history = async () => (await fetch(base + '/v1/console/episodes', { headers })).json();
+  const connect = async (after = 0) => {
+    const response = await fetch(base + '/v1/events/stream?after=0&history=1', {
+      headers: { ...headers, ...(after && { 'Last-Event-ID': String(after) }) }, signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(response.status, 200);
+    return sseFrames(response.body!);
+  };
+  const notify = (owner: string, text: string) => run.automation!.notify(owner,
+    { text, urgency: 'normal', channels: ['astrbot'] }, AbortSignal.timeout(5000));
+  await notify('another', 'private');
+  const old = await notify(principal, '库存提醒');
+  const initial = await history();
+  assert.ok(initial.historyVersion);
+  const stream = await connect();
+  assert.deepEqual((await stream.next()).value, { event: 'history', data: initial.historyVersion });
+  const replay = (await stream.next()).value!;
+  assert.equal(replay.event, 'proactive');
+  assert.equal(JSON.parse(replay.data).id, old.id);
+  const qq = { sessionId: 'astrbot-qq', originSurfaceId: 'astrbot-qq-official', text: '关闭空调' };
+  assert.equal((await postTurn(base, { ...qq, principalId: 'another' })).status, 200);
+  assert.equal((await history()).historyVersion, initial.historyVersion);
+  const reply = await postTurn(base, { ...qq, principalId: principal }, { ...bearer, Accept: 'text/event-stream' });
+  assert.equal(sseEvents(await reply.text(), 'done')[0].text, '客厅空调已关闭。');
+  const updated = await history();
+  assert.notEqual(updated.historyVersion, initial.historyVersion);
+  assert.deepEqual((await stream.next()).value, { event: 'history', data: updated.historyVersion });
+  assert.deepEqual(updated.episodes[0].turns.map((turn: { text: string }) => turn.text), [qq.text, '客厅空调已关闭。']);
+  await stream.return();
+  const missed = await notify(principal, '监测已恢复');
+  const resumed = await connect(old.seq);
+  assert.deepEqual((await resumed.next()).value, { event: 'history', data: updated.historyVersion });
+  assert.equal(JSON.parse((await resumed.next()).value!.data).id, missed.id);
+  await resumed.return();
 });
 
 test('console episodes read the saved branch and fallback transcripts without initializing Pi or MCP', async t => {
@@ -573,7 +621,9 @@ test('Console disconnect leaves Pi running, writes history and notifies only the
     assert.equal((await fetch(receipt, { headers: bearer })).status, 403);
     assert.deepEqual(await (await fetch(receipt, { headers })).json(), { type: 'pending' });
     const history = async () => (await fetch(base + '/v1/console/episodes', { headers })).json();
-    assert.deepEqual((await history()).pending, [id]);
+    const partial = await history();
+    assert.deepEqual(partial.pending, [id]);
+    assert.equal(partial.episodes[0].turns.at(-1).pending, true);
     release.resolve();
     await sent.promise;
     const result = await (await fetch(receipt, { headers })).json();
@@ -621,4 +671,142 @@ test('explicit Console stop cancels only the selected job and suppresses complet
   await (await submit('c', 'superseded')).text();
   await (await submit('d', 'failure')).text();
   assert.equal(pushes, 0);
+});
+
+test('unfinished history keeps public progress separate from the final and discards stale failures', async t => {
+  const memory = await MemoryManager.open({});
+  t.after(() => memory.close());
+  memory.store(principal).ensureEpisode('active');
+  let pending = true;
+  const entries: unknown[] = [];
+  const append = (message: object) => entries.push({ type: 'message', id: String(entries.length), message });
+  const reader = consoleEpisodeReader(memory, { lifecycle: 'episode', timezone: 'Asia/Shanghai',
+    models: [], presets: [], routes: { text: 'a', voice: 'a', trigger: 'a', subagent: 'a' } },
+    () => ({ entries, pending }));
+  const history = async () => (await reader.episodes(principal, 1, null)).episodes[0]!.turns;
+  append({ role: 'user', content: 'search', timestamp: 1 });
+  append({ role: 'assistant', timestamp: 2, stopReason: 'toolUse', content: [
+    { type: 'thinking', thinking: 'hidden' },
+    { type: 'text', text: 'checking', textSignature: JSON.stringify({ v: 1, id: 'm', phase: 'commentary' }) },
+    { type: 'toolCall', id: 'call', name: 'web_search', arguments: {} },
+  ] });
+  const inFlight = (await history()).at(-1)!;
+  assert.equal(inFlight.pending, true);
+  assert.equal(inFlight.progress, 'checking');
+  assert.equal(inFlight.text, '');
+  assert.equal(inFlight.toolCalls?.length, 1);
+  append({ role: 'assistant', timestamp: 3, stopReason: 'aborted', content: [{ type: 'text', text: 'unsafe partial' }] });
+  pending = false;
+  assert.equal((await history()).at(-1)?.interruption, 'aborted');
+  entries.push({ type: 'custom', customType: timeoutEntry });
+  append({ role: 'user', content: 'next', timestamp: 4 });
+  append({ role: 'assistant', timestamp: 5, stopReason: 'error', content: [], errorMessage: 'private' });
+  append({ role: 'assistant', timestamp: 6, stopReason: 'stop', content: 'final' });
+  const finished = await history();
+  assert.equal(finished[1]?.interruption, 'timeout');
+  assert.equal(finished[1]?.progress, 'checking');
+  assert.equal(finished[3]?.text, 'final');
+  assert.equal(finished[3]?.interruption, undefined);
+  assert.equal(finished[3]?.progress, undefined);
+  assert.doesNotMatch(JSON.stringify(finished), /unsafe partial|hidden|private/);
+});
+
+test('QQ failure invalidates an open Console and timeout survives restart', async t => {
+  const started = Promise.withResolvers<void>();
+  const model = await modelFixture(t, () => started.resolve());
+  const env = {
+    HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'console-fixture',
+    HOMEVIEW_PI_BASE_URL: model, HOMEVIEW_PI_API_KEY: 'fixture-test-key',
+    HOMEVIEW_PI_SESSION_DIR: await tempDir(t), HOMEVIEW_DEFAULT_PRINCIPAL: principal,
+  };
+  const run = await piRunner(env);
+  t.after(() => run.close?.());
+  const base = await listen(t, agentServer(run, token, undefined, { defaultPrincipal: principal }));
+  const login = await fetch(base + '/v1/console/auth', { method: 'POST', headers: bearer });
+  const headers = { Cookie: login.headers.get('set-cookie')!.split(';')[0]! };
+  const history = async () => (await fetch(base + '/v1/console/episodes', { headers })).json();
+  const controller = new AbortController();
+  const running = run({ ...basic, version: 1, inputMode: 'text', replyModes: ['text'], request: 'chat',
+    sessionId: 'astrbot-qq', originSurfaceId: 'astrbot-qq-official', state: {} }, controller.signal);
+  await started.promise;
+  assert.equal((await history()).episodes[0].turns.at(-1).pending, true);
+  controller.abort(new DOMException('Turn stalled', 'TimeoutError'));
+  await assert.rejects(running, { category: 'timeout' });
+  await run.close?.();
+  const reopened = await piRunner(env);
+  t.after(() => reopened.close?.());
+  const old = await reopened.console!.episodes(principal, 1, null);
+  assert.equal(old.episodes[0]?.turns.at(-1)?.interruption, 'timeout');
+  const failing: Runner = Object.assign(async () => { throw Error('failed'); }, { console: reopened.console });
+  const other = await listen(t, agentServer(failing, token, undefined, { defaultPrincipal: principal }));
+  const auth = await fetch(other + '/v1/console/auth', { method: 'POST', headers: bearer });
+  const cookie = auth.headers.get('set-cookie')!.split(';')[0]!;
+  const version = async () => (await (await fetch(other + '/v1/console/episodes', { headers: { Cookie: cookie } })).json()).historyVersion;
+  const initial = await version();
+  const failed = await postTurn(other, { sessionId: 'astrbot-qq', principalId: principal });
+  assert.equal(failed.status, 502);
+  assert.notEqual(await version(), initial);
+});
+
+test('Console files survive restart and stay out of history and the prompt until explicitly read', async t => {
+  const origin = 'https://console.test';
+  const headers = { Origin: origin };
+  const secret = 'fixture content only 18409';
+  const file = { name: '粘贴的文本.txt', data: Buffer.from(secret).toString('base64') };
+  let fileId = '';
+  let attempts = 0;
+  const model = await modelFixture(t, (body, res) => {
+    const message = body.messages.at(-1)!;
+    if (attempts++ === 0) {
+      assert.doesNotMatch(JSON.stringify(body), /18409/);
+      const text = typeof message.content === 'string' ? message.content : message.content[0]!.text;
+      const refs = JSON.parse(text.match(/^attachments: (.+)$/m)![1]!);
+      fileId = refs[0].id;
+      assert.deepEqual(refs, [{ name: file.name, size: Buffer.byteLength(secret), id: fileId }]);
+      return modelReply(res, body.model, undefined, { name: 'read_attachment', arguments: { id: fileId } });
+    }
+    assert.equal(message.role, 'tool');
+    assert.match(JSON.stringify(message.content), /18409/);
+    modelReply(res, body.model, 'read ok');
+  });
+  const dir = await tempDir(t);
+  const env = { HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'console-fixture',
+    HOMEVIEW_PI_BASE_URL: model, HOMEVIEW_PI_API_KEY: 'test', HOMEVIEW_PI_SESSION_DIR: dir,
+    HOMEVIEW_DEFAULT_PRINCIPAL: principal };
+  const start = async () => {
+    const run = await piRunner(env);
+    t.after(() => run.close?.());
+    const base = await listen(t, agentServer(run, token, undefined, { defaultPrincipal: principal,
+      consoleAuthMode: 'trusted-lan', allowedOrigins: origin }));
+    return { run, base };
+  };
+  const { run, base } = await start();
+  const turn = { sessionId: 'web-console', text: '', files: [file] };
+  assert.equal((await postTurn(base, turn)).status, 403);
+  for (const bad of [{ files: [{ ...file, name: '../file' }] }, { files: [{ ...file, name: 'a\nkind: trigger' }] },
+    { files: [{ ...file, data: 'invalid' }] }, { files: Array(10).fill(file) }, { interrupt: true },
+    { sessionId: 'astrbot-qq' }, { consoleAccess: true }]) {
+    assert.equal((await postTurn(base, { ...turn, ...bad }, headers)).status, 400);
+  }
+  const reply = await postTurn(base, turn, headers);
+  assert.equal(reply.status, 200);
+  assert.equal((await reply.json()).text, 'read ok');
+  await run.close?.();
+  const next = await start();
+  const page = await (await fetch(next.base + '/v1/console/episodes', { headers })).json();
+  assert.ok(!JSON.stringify(page).includes(file.data));
+  assert.doesNotMatch(JSON.stringify(page), /18409/);
+  const episode = page.episodes[0];
+  assert.equal(episode.turns[0].text, '[文件]');
+  assert.equal(episode.turns[0].files[0].id, fileId);
+  const url = next.base + '/v1/console/files/' + episode.episode_id + '/' + fileId;
+  assert.equal((await fetch(url)).status, 401);
+  assert.equal((await fetch(url, { headers: bearer })).status, 403);
+  assert.equal((await fetch(url.replace(episode.episode_id, 'wrong'), { headers })).status, 404);
+  assert.equal(await next.run.console?.file?.('other', episode.episode_id, fileId), undefined);
+  const downloaded = await fetch(url, { headers });
+  assert.match(downloaded.headers.get('content-disposition')!, /^attachment/);
+  assert.match(downloaded.headers.get('cache-control')!, /no-store/);
+  assert.equal(await downloaded.text(), secret);
+  assert.equal((await stat(join(dir, '.attachments', principal, fileId))).mode & 0o777, 0o600);
 });

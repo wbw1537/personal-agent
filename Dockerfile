@@ -7,6 +7,7 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/tsconfig.json web/vite.config.ts web/index.html ./
 COPY web/src ./src
+COPY src/turn-images.ts src/turn-files.ts /app/src/
 # Vite preserves source permissions, including a private release export's 0600.
 COPY --chmod=0644 web/public/* ./public/
 COPY packages/a2ui-kit /app/packages/a2ui-kit

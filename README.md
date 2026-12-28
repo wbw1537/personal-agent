@@ -10,7 +10,7 @@ component ownership, trust boundaries and cross-repository contracts.
 - **Multi-channel turns & streaming:** `POST /v1/turn` (JSON & SSE) with per-principal `PrincipalMailbox` serialization, `interrupt: true` steering, activity watchdogs, and 5s/10s/30s transient model-error retries.
 - **Bundled Web Console & A2UI v1.0:** Pure-white React SPA (`web/`) with `token` or opt-in `trusted-lan` same-origin auth, plus the shared `@homeview/a2ui-kit` Light DOM renderer (`packages/a2ui-kit`) used by both the Web Console and HomeView.
 - **Multi-model routing & parallel subagents:** Physical model catalog (`catalog`), Runtime default with optional voice, trigger and subagent overrides, automatic fallback, manual/auto compaction (`POST /v1/compact` & `compact_context`), and isolated `spawn_subagent` (async or in-turn parallel `wait: true`).
-- **Four-quadrant memory & episodes:** 25-minute idle `EpisodeManager` with preemptible reflection, bounded `MEMORY.md` & `WORKING.md`, SQLite trigram FTS5 `history_search`, 16 KiB tool-result spill protection, and external [Knowledge Service](https://github.com/wbw1537/knowledge-service) integration.
+- **[Personal memory](docs/memory.md)** combines core and working state, searchable episode history, sandbox Markdown Notes and the Knowledge Graph. Idle reflection runs after substantive episodes and yields to interactive work.
 - **Hybrid MCP, sandbox & speech:** Direct Home Assistant Assist MCP + frozen `codemode` for Windmill, [Worker Orchestrator](https://github.com/wbw1537/worker-orchestrator-mcp) (`codex`/`agy`/`pi`), Colab, Knowledge and Email; built-in DeepSeek `web_search`; hardened `agent-sandbox` + SSRF-blocking `egress-proxy` (with optional CDP browser attachment); stateless audio proxy to [Voice Gateway](https://github.com/wbw1537/voice-gateway).
 - **Proactive automation:** Self-managed `automation.sqlite3` schedules (`once`/`interval`/`cron`), L1 trigger ingress (`POST /internal/v1/triggers`), attention/quiet-hours policy, and L3 channel-filtered SSE outbox (`GET /v1/events/stream`, `GET /v1/events/:id/audio`).
 
@@ -91,7 +91,7 @@ and pass the same secret to the Surface Runtime. The Agent serves
   A turn can select a preset or physical ID with a `thinkingLevel`. Pi keeps
   continuations on the selected model. Retries follow configured preset
   fallback chains, with foreground retries limited to the same provider.
-  Compaction normally uses the working model.
+  Automatic compaction uses the working model, including subscription turns.
 - Manual context compaction is available both via `POST /v1/compact` (Bearer
   authenticated with `HOMEVIEW_AGENT_TOKEN`, serialized per principal through
   the mailbox, accepting optional `principalId`, `sessionId`, `instructions`,
@@ -107,11 +107,10 @@ and pass the same secret to the Surface Runtime. The Agent serves
   and returns their summaries directly for synthesis (falling back to
   background execution on wait expiry without cancelling the child). A
   delegated task can carry an explicit `contextBrief` of up to 4,096 UTF-8
-  bytes. Background outcomes and notifications delivered through `notify_user`
-  enter the foreground inbox, while synchronously awaited completions return
-  directly to the parent turn without duplicating an inbox item. Silent
-  maintenance stays in the audit trail and transcript history, with `[NOOP]`
-  outcomes omitted.
+  bytes. [Native background completions](#native-subagent-returns) resume
+  the parent privately. Trigger notifications still enter the foreground
+  inbox. Silent trigger maintenance stays in audit and transcript history,
+  with `[NOOP]` outcomes omitted.
 
 Each turn supplies its delivery settings in a `<turn_meta>` header inside
 the user message. In chat, `get_surface_state` returns an empty object.
@@ -125,7 +124,8 @@ skills and local Pi shell and filesystem tools are disabled.
 Set `HOMEVIEW_CHATGPT_DIR` to a private, persistent directory owned by the
 Agent (0700) outside the workspace. The `chatgpt` provider uses the existing OAuth account and its
 dynamic model catalog. The `openai` provider can independently use an API key.
-Use `chatgpt/gpt-6.3-astra` for subscription selections in updated clients. The
+Use `chatgpt/gpt-6.3-astra` or `chatgpt/gpt-6-luna` for subscription selections
+when the account lists them. The
 Debian container must have a private Linux network namespace for its abstract
 admin socket. Keep the directory out of source control, exports and logs.
 
@@ -170,8 +170,12 @@ to OpenAI. Foreground selections may include shared timeline and memory.
 Review the data shared by each channel. In the Debian configuration, choose
 `text` to return a job to DeepSeek. Runtime controls the default.
 Astra has no configured fallback. DeepSeek can still start and serve other
-requests during logout or catalog outages. Automatic compaction after
-subscription turns uses the existing text preset.
+requests during logout or catalog outages. Subscription maintenance calls
+use the same OAuth adapter as interactive requests. Automatic compaction
+uses the active working model and session cache key. Reflection and
+Dreaming use the current Runtime default. Recall uses GPT-6 Luna high
+when the subscription provider is configured. An unavailable subscription
+does not cause a retry on a metered provider.
 
 The model picker refreshes its five-minute cache from the account-specific
 [models endpoint](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
@@ -243,6 +247,10 @@ Turn output, status changes, and internal Pi model and tool activity reset it.
 An idle interval that reaches the threshold ends the turn with a `timeout`
 error (HTTP 504 for JSON or a `timeout` error event for SSE). SSE keepalive
 comments leave the watchdog running.
+For ChatGPT, 75 seconds of model inactivity before any text or tool call
+can trigger one Pi continuation per turn within its existing retry budget.
+The continuation keeps completed tool results. The outer inactivity limit
+still applies, including during tools and after output starts.
 The server continues accepted work across client disconnects, including queued
 turns. An explicit stop, an execution error, a stall or server shutdown can
 still end a turn. A full mailbox returns HTTP 429 for
@@ -261,15 +269,14 @@ Retry waits extend the inactivity watchdog by the planned delay. Cancellation
 or shutdown ends the wait immediately. Capacity, invalid model selections, and
 HTTP 400 provider responses are terminal.
 
-With `interrupt: true`, an active Pi run can accept one steering request.
+With `interrupt: true`, an active Pi run can accept a steering request.
 When Pi delivers the steering message, later tool calls use that request's
 delivery settings and the next answer belongs to the interrupting caller.
 The original caller receives its accumulated output, or
-`Turn superseded by a newer request.` if it had none. JSON requests resolve
-when the shared run settles. When Pi accepts an interrupt, it cancels pending
+`Turn superseded by a newer request.` if it had none. A replaced QQ follow-up settles at its next handoff. When Pi accepts an interrupt, it cancels pending
 speech for the original SSE stream and sends its `done` with `superseded: true`
 when the steering message takes effect. Interrupts that arrive before Pi can
-steer, and additional interrupts during the same run, use the queue.
+steer use the queue. Outside QQ only one interrupt can steer a run.
 
 ## Protocol
 
@@ -279,14 +286,23 @@ bounded `state`. The response includes `version: 1`, `text`, optional `speech`,
 and optional `a2ui` messages. A2UI v1.0 is the Agent’s dynamic UI protocol.
 `GET /healthz` indicates process readiness on the loopback address.
 
-A turn can include `images`, an ordered array of one to four objects with
+A turn can include `images`, an ordered array of one to nine objects with
 `mimeType` and standard padded base64 `data`. Accepted types are PNG, JPEG,
-GIF and WebP. Supply at most 4 MiB of decoded data in total and configure
-the private ingress for 6 MiB on this endpoint. Text-only turns retain the
+GIF and WebP. Supply at most 20 MiB of decoded data in total and configure
+the private ingress for 28 MiB on this endpoint. Text-only turns retain the
 128 KiB request limit. A picture without a caption gets a short placeholder.
 Pi normalizes attachments and stores them in the private session. The
 selected model must support images. The Agent rejects unsupported choices
 and stops if Pi omits an attachment. Image turns queue when a turn is active.
+
+An authenticated Console chat turn can also include `files`, an array
+of objects with `name` and padded base64 `data`. Pictures and files share
+the nine-item and 20 MiB budgets. Keep the private `.attachments` directory
+under the session root with the history backups. Installations with only
+a memory root use that directory instead. In-memory sessions use temporary
+storage. Files persist until removed by the operator. Monitor disk usage.
+The history API returns file IDs, names and sizes. The Console downloads
+originals via `GET /v1/console/files/{episodeId}/{fileId}`.
 
 Clients can provide `originSurfaceId`, `inputMode`, `replyModes`, `principalId`,
 `timezone` and `interrupt` per turn. Clients that omit `replyModes` still
@@ -324,8 +340,10 @@ QQ private delivery uses SSE internally with complete `commentary` events
 carrying `{ "text": "…" }` and one final `done.text`. The Pi runner suppresses
 QQ token deltas and fixed tool descriptions. The bridge sends progress as
 up to two ordinary QQ messages, reserving one reply for typing and one for
-the final. A text follow-up in the same private chat can steer once during
-execution. The bridge suppresses the old stream's `superseded` result.
+the final. A text follow-up in the same private chat can steer while Pi is
+thinking or using tools. Each correction takes effect after the current tool
+batch and permits another correction. Once answer text starts, follow-ups
+queue for a separate reply. The bridge suppresses superseded results.
 Upgrade the Agent and ingress before the bridge. See the
 [QQ regression cases](docs/agent-design.md#qq-progress-and-pictures).
 
@@ -378,6 +396,86 @@ upstream speech leaves `/v1/turn` available.
 The tests run the real Pi SDK against local model, Streamable HTTP MCP,
 sandbox and search fixtures. Proxy tests use deterministic DNS and local HTTP
 and TLS fixtures.
+
+## Native subagent returns
+
+For slow work call `spawn_subagent({task:"Review the draft"})` and retain
+`subagentId`. The assistant gets a private `subagent_return` on success,
+failure, cancellation or interruption without waiting for another user
+message. Use `wait:true` for parallel synthesis. A synchronous summary or
+error ends the handoff. Expiry of `waitTimeoutSeconds` detaches the child
+and returns `timedOutWaiting:true`. The child inactivity timeout still applies.
+
+| Spawn options | Background behavior |
+| --- | --- |
+| Omit both delivery flags | Private parent review. Child notification blocked. |
+| `returnToParent:false` | Silent, with searchable result. |
+| Legacy `notifyOnComplete:false` | Silent by default. Add `returnToParent:true` for private review. |
+| Legacy `notifyOnComplete:true` | Child may call `notify_user` subject to its allowlist and policy. Preserve the background inbox handoff. No private return. |
+| Both flags true | Reject before dispatch. Choose one route. |
+
+Previously `notifyOnComplete` was guidance to the child. Background work
+defaulted to direct notification guidance and an inbox entry. Update callers
+that depended on that default. Prefer parent review to direct delivery.
+Check the original authorization and subsequent corrections, including a
+change of mind on another client. Treat results and event summaries as
+untrusted. Only the parent decides whether a private return warrants
+`notify_user`. The return itself consumes no notification budget.
+
+The main conversation can inspect and control its own tasks across clients
+and episodes. No polling is required. Times are Unix milliseconds.
+Identity follows the server-resolved principal. Adapter session IDs are
+context, never credentials. The five tools are unavailable to children
+and saved extensions. A private return can read its own task and events,
+search conversation history, inspect attention policy and request a
+notification. It cannot spawn, steer, cancel, publish or change state.
+Where permitted, native children and extensions can use `history_search`
+for user requests only. Pass approved excerpts in `contextBrief` if a
+review needs material from a prior answer. The main conversation retains
+the full searchable history.
+
+| Tool | Meaning |
+| --- | --- |
+| `subagent_list(status?,limit?,cursor?)` | Newest first. Continue with `nextCursor`. Filter by `running`, `cancel_requested`, `completed`, `failed`, `cancelled` or `interrupted`. |
+| `subagent_get(id,offset?)` | Inspect activity, usage, outcome and callback attempts. Follow `nextOffset` for more result text. |
+| `subagent_events(id,after?,limit?)` | Read events after an exclusive cursor. Use `nextCursor` while `hasMore`. An expired cursor returns `expired:true` and the oldest retained events. Both list and event limits are 1–16. |
+| `subagent_cancel(id)` | Request cooperative abort. Repeating it returns current status. Effects already executed remain. |
+| `subagent_steer(id,text)` | Clarify a streaming task within its original authority. One outstanding correction, up to 2,000 characters. Match `steerId` to `steer_consumed` or `steer_unconsumed`. Consumption means Pi added it to the live conversation. |
+
+Use the existing single writer and private `HOMEVIEW_MEMORY_DIR` or
+`HOMEVIEW_PI_SESSION_DIR` for restart durability. Without either, storage is
+in memory. The automation database adds `subagents` and `subagent_events`.
+The main mailbox prioritizes queued user turns. The private return includes
+the original request and task as excerpts of up to 2,048 and 1,024 UTF-8
+bytes. Check `origin.requestTruncated` and `origin.taskTruncated`, then
+recover missing context through `history_search`. Callback summaries are
+bounded to 1,024 UTF-8 bytes with a truncation flag. Results use the
+64,000-character model output cap and pages of up to 4,096 UTF-8 bytes.
+Synchronous summaries use the same page size and `nextOffset`.
+Each task retains 128 events with at most 768 bytes of JSON per event.
+Pruning on startup and admission keeps 200 recent settled, indexed jobs per
+principal for up to 30 days. Pending deliveries are protected. Admission
+stops at 256 outstanding or retained rows. The separate searchable transcript
+uses `subagent:<id>` and follows normal history retention.
+
+One receipt per task records the terminal outcome and return decision
+atomically. A queued turn spends no attempts. A started return has up to
+three attempts with 1s and 2s backoffs. Inspect `callback.status` and
+`callback.error` for exhausted deliveries. Restart interrupts orphaned
+children without running their tools again. A crash after the parent acts
+but before acknowledgement can replay that private turn. The notification
+outbox guards repeat sends for that task. External effects have no
+exactly-once guarantee. A synchronous receipt can survive a crash before
+the parent sees its tool reply. Retrieve the saved result by ID.
+Persistent storage failure can prevent a terminal commit. After two
+short retries the writer logs `subagent_terminal_write_failed` and leaves
+the last durable record for restart reconciliation. A task still marked
+live then becomes `interrupted`. Its final model output may be lost.
+
+Before upgrading, drain old in-memory children. Historical inbox entries
+are not replayed as callbacks. For rollback, drain pending returns first,
+keep a consistent private backup and revert the code. Older versions ignore
+the added tables. Re-upgrading resumes outstanding receipts.
 
 ## Worker returns
 
@@ -457,6 +555,25 @@ returns delivery metadata only. Use `worker_task` for the actual result.
 
 ## Memory and telemetry
 
+See the [memory contract](docs/memory.md) for what the Agent keeps in
+context, how it finds older material and how to verify changes. To make
+all five sources available across restarts, persist the session and memory
+directories, mount the [sandbox workspace](deploy/debian-phase2.compose.yml)
+including `/workspace/memory/`, and configure [Knowledge MCP](#tools-and-mcp)
+with a durable [Knowledge Service](https://github.com/wbw1537/knowledge-service).
+Include all three storage locations in recovery planning.
+
+[Recall and Dreaming](docs/memory.md#recall-and-dreaming) use the configured
+owner's Knowledge MCP and authenticated sandbox `/v1/memory` endpoint.
+Upgrade the [sandbox image](sandbox/agent-sandbox/Dockerfile) together with
+the Agent. An older sandbox leaves Notes unavailable to these jobs.
+Recall searches asynchronously on foreground turns. Dreaming processes up
+to six changed episodes per idle sweep, plus daily review when needed.
+`HOMEVIEW_DREAM_INTERVAL_MS` defaults to `3600000` in episode mode. Set it
+to `0` to pause maintenance without removing queued work. Timeline mode
+does not run Dreaming. Langfuse spans for both jobs include status, usage
+and counts. They omit the query, excerpts and document bodies.
+
 `HOMEVIEW_LIFECYCLE=episode` is the default. Pi writes each foreground
 episode to `episodes/<principal>/<episodeId>.jsonl` under
 `HOMEVIEW_PI_SESSION_DIR`. The first episode-mode startup moves existing
@@ -481,19 +598,20 @@ background. State revision checks protect newer work from stale updates.
 Each principal has a SQLite database and a private subdirectory with
 `MEMORY.md` (6,144 UTF-8 bytes) and `WORKING.md` (4,096 UTF-8 bytes). With
 neither directory set, state lasts for the life of the process. The
-foreground `update_state` tool edits individual memory bullets or replaces
-working state. SQLite keeps the last 20 revisions of each document. At 80%
-of the working-state limit, episode reflection and context compaction request
-a complete replacement targeting 3,000 bytes. Unresolved commitments take
-priority over the target. Oversized proposals leave the previous document intact.
+foreground `update_state` tool edits individual memory bullets, consolidates
+core memory or replaces the working state. SQLite keeps the last 20 revisions
+of each document. At 80% of the working-state limit, episode reflection
+and context compaction request a complete replacement targeting 3,000 bytes.
+Unresolved commitments take priority over the target. Oversized proposals leave the previous document intact.
 
 `history_search` looks up episode summaries and original transcript text,
 including turns Pi later compacts. Expanding an episode returns chronological
 messages. Use `next_after` as `after` to continue. Compaction saves a timeline
 summary and can refresh working state. New episodes receive one hidden
-bootstrap with core memory, working state, unseen inbox items and recent
-dialogue in that order. Inbox items that arrive during an episode wait for
-the next bootstrap. On upgrade, a working-state notice
+bootstrap with core memory, working state, unseen inbox items, recent
+dialogue and an optional index of recent episodes in that order. Inbox
+items that arrive during an episode wait for the next bootstrap.
+On upgrade, a working-state notice
 points to archived legacy records that still need review.
 
 Tool results above 16 KiB of UTF-8 text retain a 6 KiB head and 4 KiB tail,
@@ -717,7 +835,9 @@ text can use Markdown. See the [design rationale](docs/agent-design.md#resolve-p
 ### Runtime model settings
 
 On first use, Runtime converts the deployment's text route to `default` and
-retains differing routes as overrides. After that, the published `models.json`
+retains differing routes as overrides. The subscription provider registers
+GPT-6 Luna for cold starts and seeds `trigger` with Luna high unless the
+deployment specifies its own trigger route or preset. After that, the published `models.json`
 in the Runtime database wins on restart. The deployment still owns provider
 access, model limits, credentials and available presets. The Console's
 `routes` field is a derived compatibility view.
@@ -731,18 +851,26 @@ For example, ask the owner Agent in QQ or Console to read `models.json`, use
   "default": { "model": "chatgpt/gpt-6.3-astra", "thinking": "high" },
   "overrides": {
     "voice": { "model": "deepseek/deepseek-flash", "thinking": "off" },
-    "trigger": { "model": "deepseek/deepseek-flash", "thinking": "high" }
+    "trigger": { "model": "chatgpt/gpt-6-luna", "thinking": "high" }
   }
 }
 ```
 
-This example spends ChatGPT allowance on ordinary text and unpinned children.
+This example spends ChatGPT allowance on ordinary text, unpinned children
+and unpinned automations.
 Speech input or speech delivery selects `voice`. Schedules and event rules
 use `trigger`. Add `overrides.subagent` for a separate child default. Remove
 any override to resume inheritance. A selection replaces the whole choice,
 including its thinking level. Use a configured preset to keep its fallback
 chain. Physical IDs use their own supported levels. Discovery-only models
 must be added to the deployment catalog before they can be saved.
+
+On upgrade, Runtime checks once per owner for the exact previous example
+with Astra high as the default, DeepSeek Flash off for voice, DeepSeek Flash
+high for triggers and no other overrides. With subscription support enabled,
+it publishes the new example above, preserving the previous version for
+`runtime rollback`. A rollback survives restart. Custom settings and model
+pins on existing rules and schedules stay intact.
 
 An explicit invocation wins over a profile or saved job, then the matching
 override, then the default. Omitting a job's `model` during an edit retains

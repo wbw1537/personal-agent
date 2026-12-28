@@ -89,7 +89,7 @@ export async function reopenEpisode(cwd: string, path: string, id: string) {
   return session;
 }
 
-export async function lastJsonlEntries(path: string, episodeId?: string): Promise<unknown[]> {
+export async function lastJsonlEntries(path: string, episodeId?: string, limit = 2 * 1024 * 1024): Promise<unknown[]> {
   let file;
   try { file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch (error) {
@@ -107,7 +107,7 @@ export async function lastJsonlEntries(path: string, episodeId?: string): Promis
         if (parsed?.type !== 'session' || parsed.id !== episodeId) return [];
       } catch { return []; }
     }
-    const size = Math.min(info.size, 2 * 1024 * 1024);
+    const size = Math.min(info.size, limit);
     const bytes = Buffer.alloc(size);
     const { bytesRead } = await file.read(bytes, 0, size, info.size - size);
     const lines = bytes.toString('utf8', 0, bytesRead).split('\n');

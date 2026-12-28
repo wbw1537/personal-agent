@@ -2,6 +2,7 @@ import { ModelSelectionError } from './turn.js';
 import { defaultFormats, supportedFormats } from './output-formats.js';
 import type { ModelPool } from './models.js';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import Type from 'typebox';
 import { ExtensionRuntime, ExtensionStore } from './extensions.js';
@@ -21,7 +22,7 @@ export class Resources {
     private readonly store: ExtensionStore,
     readonly mcp: ExternalMcp,
     private readonly draft: (path: string, signal: AbortSignal) => Promise<Files>,
-    private readonly models: Pick<ModelPool, 'settings' | 'setSettings' | 'validateChoice' | 'configuredModels' | 'configuredPresets'>,
+    private readonly models: Pick<ModelPool, 'settings' | 'setSettings' | 'validateChoice' | 'configuredModels' | 'configuredPresets' | 'subscriptionBackground'>,
   ) {
     this.db = store.db;
     this.initialize();
@@ -37,6 +38,44 @@ export class Resources {
           .run(randomUUID(), this.owner, path, files, Date.now());
       }
     }
+    this.upgradeSubscriptionTriggers();
+  }
+
+  // Only migrate the exact previous deployment example. A later rollback or
+  // deliberate re-publication of the old settings must survive every restart.
+  private upgradeSubscriptionTriggers() {
+    const trigger = this.models.subscriptionBackground;
+    if (!trigger) return;
+    const previous = {
+      default: { model: 'chatgpt/gpt-6.3-astra', thinking: 'high' },
+      overrides: {
+        voice: { model: 'deepseek/deepseek-flash', thinking: 'off' },
+        trigger: { model: 'deepseek/deepseek-flash', thinking: 'high' },
+      },
+    } as const;
+    this.db.exec(`CREATE TABLE IF NOT EXISTS runtime_migrations (
+      principal TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(principal,name)
+    ) STRICT`);
+    this.db.exec('BEGIN IMMEDIATE');
+    const next = { ...previous, overrides: { ...previous.overrides, trigger } };
+    let updated = false;
+    try {
+      const { changes } = this.db.prepare('INSERT OR IGNORE INTO runtime_migrations VALUES(?,?)')
+        .run(this.owner, 'subscription-trigger-v1');
+      if (changes && isDeepStrictEqual(this.models.settings, previous)) {
+        const files = { 'models.json': JSON.stringify(next, null, 2) };
+        this.validate('models.json', files);
+        this.saveVersion('models.json', JSON.stringify(files));
+        updated = true;
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      // An unavailable saved default must still allow explicit recovery.
+      if (error instanceof ModelSelectionError) return;
+      throw error;
+    }
+    if (updated) this.models.setSettings(next);
   }
 
   private formatSettings = defaultFormats;
@@ -164,6 +203,18 @@ export class Resources {
     }
   }
 
+  private saveVersion(path: string, files: string): Row {
+    this.db.prepare("UPDATE runtime_versions SET state='previous' WHERE principal=? AND path=? AND state='active'")
+      .run(this.owner, path);
+    const row: Row = { id: randomUUID(), path, files, created: Date.now(), state: 'active' };
+    this.db.prepare('INSERT INTO runtime_versions(id,principal,path,files,created,state) VALUES(?,?,?,?,?,?)')
+      .run(row.id, this.owner, path, files, row.created, row.state);
+    this.db.prepare(`DELETE FROM runtime_versions WHERE rowid IN (
+      SELECT rowid FROM runtime_versions WHERE principal=? AND path=? AND state='previous'
+      ORDER BY rowid DESC LIMIT -1 OFFSET 20)`).run(this.owner, path);
+    return row;
+  }
+
   async submit(path: string, files: Files, signal: AbortSignal) {
     signal.throwIfAborted();
     const raw = JSON.stringify(files);
@@ -185,24 +236,18 @@ export class Resources {
     try {
       if (current()?.id !== old?.id) throw Error('Resource changed during validation');
       if (item.kind === 'mcp' || item.kind === 'extension') this.validate(path, JSON.parse(raw));
-      const insert = this.db.prepare('INSERT INTO runtime_versions(id,principal,path,files,created,state) VALUES(?,?,?,?,?,?)');
       if (item.kind === 'extension') {
         if (!old) {
           const previous = JSON.stringify(this.published(path));
           if (previous !== '{}' && Buffer.byteLength(previous) <= 48000)
-            insert.run(randomUUID(), this.owner, path, previous, Date.now(), 'previous');
+            this.db.prepare('INSERT INTO runtime_versions(id,principal,path,files,created,state) VALUES(?,?,?,?,?,?)')
+              .run(randomUUID(), this.owner, path, previous, Date.now(), 'previous');
         }
         const saved = this.store.saveVersion(this.owner, { id: item.name, manifest: item.manifest, code: item.code });
         this.store.markTested(this.owner, item.name, saved.version);
         this.store.activateVersion(this.owner, item.name, saved.version);
       }
-      this.db.prepare("UPDATE runtime_versions SET state='previous' WHERE principal=? AND path=? AND state='active'")
-        .run(this.owner, path);
-      const row: Row = { id: randomUUID(), path, files: raw, created: Date.now(), state: 'active' };
-      insert.run(row.id, this.owner, path, raw, row.created, row.state);
-      this.db.prepare(`DELETE FROM runtime_versions WHERE rowid IN (
-        SELECT rowid FROM runtime_versions WHERE principal=? AND path=? AND state='previous'
-        ORDER BY rowid DESC LIMIT -1 OFFSET 20)`).run(this.owner, path);
+      const row = this.saveVersion(path, raw);
       this.db.exec('COMMIT');
       if (item.kind === 'models') this.models.setSettings(item.settings);
       if (item.kind === 'formats') this.formatSettings = item.settings;

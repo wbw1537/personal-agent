@@ -2,6 +2,6 @@
   "default": { "model": "chatgpt/gpt-6.3-astra", "thinking": "high" },
   "overrides": {
     "voice": { "model": "deepseek/deepseek-flash", "thinking": "off" },
-    "trigger": { "model": "deepseek/deepseek-flash", "thinking": "high" }
+    "trigger": { "model": "chatgpt/gpt-6-luna", "thinking": "high" }
   }
 }

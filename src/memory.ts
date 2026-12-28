@@ -16,6 +16,15 @@ export type Episode = {
 };
 
 export type HistoryMatch = { episode_id: string | null; episode: Episode | null; transcripts: Transcript[] };
+export type HistoryScope = 'main' | 'conversation' | 'isolated';
+
+const dreamBatchLimit = 6;
+type DreamCheckpoint = { generation: number; reviewedAt: number | null; pending: string | null };
+type DreamSummary = { sequence: number; episode_id: string; closed_at: number; summary: string };
+export type DreamBatch = DreamCheckpoint & {
+  state: ReflectionState;
+  episodes: Array<DreamSummary & { recentUserExcerpts: string[] }>;
+};
 
 export type InboxEvent = {
   id: string; principal: string; source: string; kind: 'trigger' | 'subagent'; subagent_id: string;
@@ -113,6 +122,27 @@ function setupSchema(db: DatabaseSync) {
   }
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS episodes_active_managed ON episodes (principal)
     WHERE managed=1 AND status IN ('open', 'reflecting')`);
+  // Enqueue on close or correction, even if the timestamps tie or the clock moves backwards.
+  // Seed only recent summaries on upgrade. Older material stays available through history_search.
+  const seedDreams = !hasTable(db, 'dream_queue');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS dream_queue (
+      sequence INTEGER PRIMARY KEY AUTOINCREMENT, episode_id TEXT NOT NULL UNIQUE
+    );
+    CREATE TABLE IF NOT EXISTS dream_checkpoint (
+      principal TEXT PRIMARY KEY, generation INTEGER NOT NULL, reviewedAt INTEGER, pending TEXT
+    );
+    CREATE TRIGGER IF NOT EXISTS dream_summary AFTER UPDATE OF status, summary ON episodes
+      WHEN new.status='closed' AND (old.status<>'closed' OR old.summary<>new.summary)
+        AND new.episode_id NOT GLOB 'legacy-memory-*' BEGIN
+        DELETE FROM dream_queue WHERE episode_id=new.episode_id;
+        INSERT INTO dream_queue(episode_id) SELECT new.episode_id WHERE trim(new.summary)<>'';
+      END;
+  `);
+  if (seedDreams) db.prepare(`INSERT INTO dream_queue(episode_id)
+    SELECT episode_id FROM (SELECT episode_id, closed_at FROM episodes WHERE status='closed'
+      AND episode_id NOT GLOB 'legacy-memory-*' AND trim(summary)<>'' ORDER BY closed_at DESC, rowid DESC LIMIT ?)
+    ORDER BY closed_at`).run(dreamBatchLimit);
   if (hasTable(db, 'transcript_fts')) {
     db.exec(`
       DROP TRIGGER IF EXISTS transcripts_insert;
@@ -324,6 +354,46 @@ export class MemoryStore {
     `).all(this.principal, Math.max(1, Math.min(20, limit))) as Array<Pick<Episode, 'episode_id' | 'closed_at' | 'updated_at' | 'summary'>>;
   }
 
+  dreamBatch(): DreamBatch {
+    const state = this.documents.reflectionSnapshot();
+    const checkpoint = this.db.prepare('SELECT generation, reviewedAt, pending FROM dream_checkpoint WHERE principal=?')
+      .get(this.principal) as DreamCheckpoint | undefined;
+    const summaries = this.db.prepare(`SELECT sequence, episode_id, closed_at, substr(summary,1,4000) AS summary
+      FROM dream_queue JOIN episodes USING (episode_id) WHERE principal=? ORDER BY sequence LIMIT ?`)
+      .all(this.principal, dreamBatchLimit) as DreamSummary[];
+    const excerpts = this.db.prepare(`SELECT substr(text,1,800) AS text FROM transcripts
+      WHERE principal=? AND episode_id=? AND role='user' ORDER BY timestamp DESC, rowid DESC LIMIT 3`);
+    const episodes = summaries.map(summary => ({
+      ...summary, recentUserExcerpts: excerpts.all(this.principal, summary.episode_id).reverse().map(row => String(row.text)),
+    }));
+    return { generation: 0, reviewedAt: null, pending: null, ...checkpoint, state, episodes };
+  }
+
+  // Before an external write, persist its receipt and the dependent local proposal.
+  // After verification, acknowledge only the selected summaries alongside the document journal.
+  checkpointDream(batch: DreamBatch, next: { pending: string } | { memoryMd: string; workingMd: string }, now: number) {
+    const saved = transaction(this.db, () => {
+      this.documents.applyPending();
+      if (!this.documents.matchesSnapshot(batch.state)) return false;
+      const current = this.db.prepare('SELECT generation FROM dream_checkpoint WHERE principal=?').get(this.principal);
+      if ((current?.generation ?? 0) !== batch.generation) return false;
+      const queued = this.db.prepare('SELECT 1 FROM dream_queue WHERE sequence=?');
+      if (batch.episodes.some(item => !queued.get(item.sequence))) return false;
+      const preparing = 'pending' in next;
+      if (!preparing) {
+        this.documents.stage('MEMORY.md', next.memoryMd, 'dreaming', now);
+        this.documents.stage('WORKING.md', next.workingMd, 'dreaming', now);
+        const ack = this.db.prepare('DELETE FROM dream_queue WHERE sequence=?');
+        for (const item of batch.episodes) ack.run(item.sequence);
+      }
+      this.db.prepare('INSERT OR REPLACE INTO dream_checkpoint (principal, generation, reviewedAt, pending) VALUES (?,?,?,?)')
+        .run(this.principal, batch.generation + 1, preparing ? batch.reviewedAt : now, preparing ? next.pending : null);
+      return true;
+    });
+    if (saved && !('pending' in next)) transaction(this.db, () => this.documents.applyPending());
+    return saved;
+  }
+
   commitEpisode(id: string, summary: string, tail: string, expectedStatus: 'open' | 'reflecting' | 'closing',
     proposal?: { state: ReflectionState; changes: ReflectionChanges }, now = Date.now()) {
     const closed = transaction(this.db, () => {
@@ -354,17 +424,25 @@ export class MemoryStore {
     else transaction(this.db, insert);
   }
 
-  historySearch(options: { query?: string; episode_id?: string; limit?: number; after?: string } = {}):
+  historySearch(options: { query?: string; episode_id?: string; limit?: number; after?: string } = {},
+    access: HistoryScope = 'main'):
     { episodes: HistoryMatch[]; next_after?: string } {
+    // This is caller authority, never part of tool input. Filter before FTS ranking and pagination.
+    // A parent may have quoted a result in its own answer, recent tail or
+    // summary. An isolated child may search user requests only.
+    const isolated = access === 'isolated';
+    const scope = isolated ? "AND role='user'" : access === 'conversation' ? "AND entry_id NOT LIKE 'subagent:%'" : '';
+    const visibleEpisode = (episode?: Episode) => !episode ? null : isolated
+      ? { ...episode, summary: '', recent_tail: '', jsonl_path: null } : episode;
     const limit = Math.min(20, Math.max(1, options.limit ?? (options.episode_id ? 20 : 8)));
     if (options.episode_id) {
-      const episode = this.episode(options.episode_id) ?? null;
+      const episode = visibleEpisode(this.episode(options.episode_id));
       const cursor = options.after ? this.db.prepare(`
-        SELECT timestamp, rowid FROM transcripts WHERE principal=? AND episode_id=? AND entry_id=?
+        SELECT timestamp, rowid FROM transcripts WHERE principal=? AND episode_id=? AND entry_id=? ${scope}
       `).get(this.principal, options.episode_id, options.after) as { timestamp: number; rowid: number } | undefined : undefined;
       if (options.after && !cursor) throw new StateInputError('Unknown history page cursor.');
       const transcripts = this.db.prepare(`
-        SELECT entry_id, episode_id, timestamp, role, text FROM transcripts WHERE principal=? AND episode_id=?
+        SELECT entry_id, episode_id, timestamp, role, text FROM transcripts WHERE principal=? AND episode_id=? ${scope}
         ${cursor ? 'AND (timestamp, rowid) > (?, ?)' : ''}
         ORDER BY timestamp, rowid LIMIT ?
       `).all(this.principal, options.episode_id, ...(cursor ? [cursor.timestamp, cursor.rowid] : []), limit + 1) as Transcript[];
@@ -378,7 +456,7 @@ export class MemoryStore {
     if (options.after) throw new StateInputError('History pagination requires an episode_id.');
     const terms = [...new Set(options.query?.replaceAll('\0', '').split(/\s+/).filter(Boolean))].slice(0, 8);
     const summaryMatch = matchScore(terms, 'episodes_fts', 'summary');
-    const rows = terms.length ? this.db.prepare(`
+    const rows = isolated && terms.length ? [] : terms.length ? this.db.prepare(`
       WITH ranked AS (SELECT *, ${summaryMatch.score} AS score FROM episodes WHERE principal=?)
       SELECT episode_id, principal, started_at, closed_at, status, summary, turn_count, updated_at,
         token_estimate, wrote_state, recent_tail, jsonl_path, managed
@@ -387,13 +465,13 @@ export class MemoryStore {
       this.db.prepare('SELECT * FROM episodes WHERE principal=? ORDER BY updated_at DESC, episode_id LIMIT ?')
         .all(this.principal, limit) as Episode[];
     const found = new Map<string | null, HistoryMatch>(rows.map(episode =>
-      [episode.episode_id, { episode_id: episode.episode_id, episode, transcripts: [] }]));
+      [episode.episode_id, { episode_id: episode.episode_id, episode: visibleEpisode(episode), transcripts: [] }]));
     if (terms.length && found.size < limit) {
       const transcriptMatch = matchScore(terms, 'transcripts_fts', 'text');
       const matches = this.db.prepare(`
         WITH ranked AS (
           SELECT rowid, entry_id, episode_id, timestamp, role, text, ${transcriptMatch.score} AS score
-          FROM transcripts WHERE principal=?
+          FROM transcripts WHERE principal=? ${scope}
         ), groups AS (
           SELECT episode_id FROM ranked WHERE score>0 GROUP BY episode_id
           ORDER BY MAX(score) DESC, MAX(timestamp) DESC, MAX(rowid) DESC LIMIT ?
@@ -408,7 +486,7 @@ export class MemoryStore {
         const id = match.episode_id;
         let group = found.get(id);
         if (!group && found.size < limit) {
-          group = { episode_id: id, episode: id ? this.episode(id) ?? null : null, transcripts: [] };
+          group = { episode_id: id, episode: id ? visibleEpisode(this.episode(id)) : null, transcripts: [] };
           found.set(id, group);
         }
         group?.transcripts.push(match);
@@ -505,6 +583,12 @@ export class MemoryManager {
         const columns = new Set(db.prepare('PRAGMA table_info(episodes)').all().map(column => column.name));
         return episodePage(db, principal, limit, before, !columns.has('managed') || !columns.has('jsonl_path'));
       }, 'episodes', []);
+  }
+
+  readEpisode(principal: string, id: string) {
+    return this.stores.get(principal)?.episode(id)
+      ?? this.read(principal, db => db.prepare('SELECT * FROM episodes WHERE principal=? AND episode_id=?')
+        .get(principal, id) as Episode | undefined, 'episodes', undefined);
   }
 
   readEpisodeTranscripts(principal: string, id: string, limit: number) {

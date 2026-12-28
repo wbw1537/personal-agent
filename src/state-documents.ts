@@ -156,7 +156,7 @@ export class StateDocuments {
     };
   }
 
-  private matchesSnapshot(expected: ReflectionState) {
+  matchesSnapshot(expected: ReflectionState) {
     const current = this.reflectionState();
     return current.revision === expected.revision && current.memoryMd === expected.memoryMd
       && current.workingMd === expected.workingMd;
@@ -220,7 +220,7 @@ function isDuplicateBullet(existing: readonly string[], candidate: string) {
   });
 }
 
-function validateConsolidation(content: string, old: string, month: string) {
+export function validateConsolidation(content: string, old: string, month: string) {
   const normalized = renderMemory(parseMemory(content, month));
   const bytes = Buffer.byteLength(normalized);
   if (bytes > memoryBytes) throw new StateInputError('MEMORY.md exceeds 6144 UTF-8 bytes.');

@@ -4,6 +4,13 @@ Start with [system architecture and contract ownership](ARCHITECTURE.md) and
 [local setup](README.md#run). For an installed service, use the
 [homelab operations index](https://github.com/wbw1537/My_Server/blob/main/OPERATIONS.md#debian-personal-agent).
 
+For memory, prompts, episodes, compaction, sandbox or Knowledge MCP changes,
+read the [memory contract](docs/memory.md). Trace the affected reads, writes,
+permissions and recovery across core state, working state, Markdown Notes,
+the Knowledge Graph and history. Keep the contract, [model instructions](src/memory-prompts.ts)
+and relevant fixtures in sync. Check the external owner before changing a
+storage or tool boundary.
+
 For channel, identity, Runtime, model or subagent changes, read the
 [design decisions and regression scenarios](docs/agent-design.md). Trace
 the decision from the caller to execution and change it where it belongs.

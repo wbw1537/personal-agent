@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { access, mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
+import { access, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createSandboxServer } from '../sandbox/agent-sandbox/server.mjs';
+import { memoryNotePath, memorySourcesFromEnv } from '../src/memory-sources.js';
 import { sandboxBashOperations, sandboxToolFromEnv } from '../src/sandbox.js';
 
 const token = 'fixture-sandbox-exec-token';
@@ -113,4 +114,105 @@ test('Sandbox bounds combined output and the Pi BashOperations adapter streams t
   for (const address of ['http://external.example:4183', 'file:///workspace', 'https://user@host.test', 'https://host.test?']) {
     await assert.rejects(sandboxToolFromEnv({ HOMEVIEW_SANDBOX_URL: address }), /Invalid HOMEVIEW_SANDBOX_URL/);
   }
+});
+
+const noGraph = { hasServer: () => false, call: async () => assert.fail('Unexpected MCP call') };
+const active = new AbortController().signal;
+
+async function memorySandbox(t: TestContext) {
+  const { base, workspace } = await sandbox(t);
+  const { notes } = await memorySourcesFromEnv({ HOMEVIEW_SANDBOX_URL: base, HOMEVIEW_SANDBOX_TOKEN: token }, noGraph);
+  assert.ok(notes);
+  return { notes, base, workspace, root: join(workspace, 'memory') };
+}
+
+test('Memory Notes authenticate, use literal queries and reject stale or racing writes', async t => {
+  const { notes, base, root, workspace } = await memorySandbox(t);
+  assert.equal((await fetch(base + '/v1/memory', { method: 'POST', body: '{}' })).status, 401);
+  assert.deepEqual(await notes.search('', active), { hits: [], truncated: false });
+  await assert.rejects(notes.read('camera.md', active), { code: 'ENOENT' });
+  const path = 'camera.md';
+  const text = '# 设备\n旅行镜头 Prime $(touch BAD)';
+  const initial = await notes.write(path, text, null, active);
+  assert.deepEqual(await notes.read(path, active), { ...initial, text });
+  await assert.rejects(notes.write(path, 'stale create', null, active), { code: 'EEXIST' });
+  assert.deepEqual(await notes.search('镜头 prime', active), { hits: [{ path, text, line: 2 }], truncated: false });
+  assert.deepEqual(await notes.search('.*', active), { hits: [], truncated: false });
+  await notes.search('$(touch BAD)', active);
+  await assert.rejects(access(join(workspace, 'BAD')), { code: 'ENOENT' });
+  const results = await Promise.allSettled(['first', 'second'].map(newText => notes.write(path, newText, initial.revision, active)));
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  const current = await notes.read(path, active);
+  assert.ok(['first', 'second'].includes(current.text));
+  await assert.rejects(notes.write(path, 'stale', initial.revision, active), { code: 'EEXIST' });
+  await assert.rejects(notes.write(path, 'x'.repeat(16385), current.revision, active));
+  await assert.rejects(notes.write(path, 'aborted', current.revision, AbortSignal.abort()), { name: 'AbortError' });
+  assert.equal(await readFile(join(root, path), 'utf8'), current.text);
+});
+
+test('Memory Notes refuse escapes and links, page Unicode and bound search results', async t => {
+  const { notes, workspace, root } = await memorySandbox(t);
+  const outside = join(workspace, 'outside.md');
+  await writeFile(outside, 'private');
+  await symlink(workspace, root);
+  await assert.rejects(notes.read('outside.md', active));
+  await assert.rejects(notes.write('new.md', 'attempted', null, active));
+  await assert.rejects(notes.search('', active));
+  await rm(root);
+  await mkdir(join(root, 'nested'), { recursive: true });
+  await symlink(workspace, join(root, 'other'));
+  await symlink(outside, join(root, 'secret.md'));
+  await link(outside, join(root, 'hard.md'));
+  for (const path of ['../outside.md', '/outside.md', '.hidden.md', 'a/../outside.md', 'a\\b.md', 'secret.md', 'hard.md',
+    'other/outside.md', 'foo.js', '雪'.repeat(90) + '.md']) {
+    if (!['secret.md', 'hard.md', 'other/outside.md'].includes(path)) assert.equal(memoryNotePath.safeParse(path).success, false);
+    await assert.rejects(notes.read(path, active));
+    await assert.rejects(notes.write(path, 'attempted', null, active));
+  }
+  assert.equal(await readFile(outside, 'utf8'), 'private');
+  assert.deepEqual((await notes.search('private', active)).hits, []);
+  const path = 'nested/photo.md';
+  assert.equal(memoryNotePath.parse(path), path);
+  const text = 'x'.repeat(16383) + '🏔雪鞋';
+  await writeFile(join(root, path), text);
+  const page = await notes.read(path, active);
+  assert.equal(page.nextOffset, 16383);
+  const tail = await notes.read(path, active, page.nextOffset);
+  assert.equal(page.text + tail.text, text);
+  assert.equal(tail.nextOffset, undefined);
+  assert.equal(page.revision, tail.revision);
+  await assert.rejects(notes.write(path, 'replacement', page.revision, active), { code: 'EEXIST' });
+  assert.equal((await notes.search('雪鞋', active)).hits[0]?.path, path);
+  for (let i = 0; i < 21; i++) await writeFile(join(root, i + '.md'), 'notes');
+  const results = await notes.search('notes', active);
+  assert.equal(results.hits.length, 20);
+  assert.equal(results.truncated, true);
+});
+
+test('Memory graph uses only Knowledge reads, bounds evidence and respects cancellation', async () => {
+  assert.deepEqual(await memorySourcesFromEnv({}, noGraph), {});
+  const calls: string[] = [];
+  const { graph } = await memorySourcesFromEnv({}, {
+    hasServer: name => name === 'knowledge',
+    async call(name, args, signal) {
+      calls.push(name);
+      if (signal !== active) return new Promise(() => {});
+      if (!args) return { isError: true, content: [{ type: 'text', text: 'private' }] };
+      return { content: [{ type: 'text', text: 'x'.repeat(9000) }] };
+    },
+  });
+  assert.ok(graph);
+  for (const op of ['resolve', 'query', 'traverse'] as const) {
+    const result = await graph(op, {}, active);
+    assert.equal(result.text.length, 8192);
+    assert.equal(result.truncated, true);
+  }
+  await assert.rejects(graph('mutate' as never, {}, active));
+  await assert.rejects(graph('resolve', {}, AbortSignal.abort()), { name: 'AbortError' });
+  assert.deepEqual(calls, ['mcp__knowledge__knowledge_resolve', 'mcp__knowledge__knowledge_query', 'mcp__knowledge__knowledge_traverse']);
+  await assert.rejects(graph('query', null as never, active), /^Error: Knowledge Graph unavailable/);
+  const controller = new AbortController();
+  const waiting = graph('resolve', {}, controller.signal);
+  controller.abort();
+  await assert.rejects(waiting, { name: 'AbortError' });
 });

@@ -126,8 +126,11 @@ const knownArguments: Record<string, readonly string[]> = {
   get_surface_state: [], codemode: ['code'], bash: ['command', 'timeout'], web_search: ['query', 'limit'],
   speak: ['text'], render_a2ui: ['messages'],
   compact_context: ['instructions', 'keepRecentTokens'],
-  spawn_subagent: ['task', 'model', 'contextBrief', 'notifyOnComplete', 'wait', 'waitTimeoutSeconds', 'allowedTools'],
+  spawn_subagent: ['task', 'model', 'contextBrief', 'notifyOnComplete', 'returnToParent', 'wait', 'waitTimeoutSeconds', 'allowedTools'],
+  subagent_list: ['status', 'limit', 'cursor'], subagent_get: ['id', 'offset'], subagent_events: ['id', 'after', 'limit'],
+  subagent_cancel: ['id'], subagent_steer: ['id', 'text'],
   update_state: ['action', 'section', 'op', 'match', 'content'],
+  recall: ['query'], recall_wait: ['id'],
   history_search: ['query', 'episode_id', 'limit', 'after', 'worker_task_id'],
   schedule_upsert: ['id', 'name', 'kind', 'runAt', 'delaySeconds', 'cronExpr', 'intervalSeconds', 'timezone', 'prompt', 'priority', 'enabled', 'model', 'inheritContext', 'inboxPolicy', 'handlerType', 'extensionId', 'extensionInput', 'fallbackPolicy', 'allowedTools'],
   schedule_list: ['includeDisabled'],
@@ -197,6 +200,23 @@ export function observeExtensionRun(exporter: TelemetryExporter, info: {
   };
 }
 
+type UsageTotals = { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number };
+
+export function usageAttributes(usage?: UsageTotals): Attributes {
+  if (!usage) return {};
+  return {
+    'gen_ai.usage.input_tokens': usage.input + usage.cacheRead + usage.cacheWrite,
+    'gen_ai.usage.output_tokens': usage.output,
+    'gen_ai.usage.cache_read_input_tokens': usage.cacheRead,
+    'gen_ai.usage.total_tokens': usage.totalTokens,
+    'langfuse.observation.usage_details': JSON.stringify({
+      input: usage.input, output: usage.output, cache_read_input_tokens: usage.cacheRead,
+      ...(usage.cacheWrite > 0 && { cache_creation_input_tokens: usage.cacheWrite }),
+      total: usage.totalTokens,
+    }),
+  };
+}
+
 export function observeReflection(exporter: TelemetryExporter, info: {
   principal: string;
   episodeId: string;
@@ -218,18 +238,16 @@ export function observeReflection(exporter: TelemetryExporter, info: {
     finish(outcome: {
       ok: boolean;
       error?: string;
-      usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number };
+      usage?: UsageTotals;
       summaryChars?: number;
       memoryOps?: number;
       consolidated?: boolean;
     }) {
       root.end({
         ...(outcome.usage && {
-          'gen_ai.usage.input_tokens': outcome.usage.input,
-          'gen_ai.usage.output_tokens': outcome.usage.output,
+          ...usageAttributes(outcome.usage),
           'gen_ai.usage.cache_read.input_tokens': outcome.usage.cacheRead,
           'gen_ai.usage.cache_creation.input_tokens': outcome.usage.cacheWrite,
-          'gen_ai.usage.total_tokens': outcome.usage.totalTokens,
         }),
         'langfuse.observation.output': JSON.stringify({
           ok: outcome.ok,
@@ -283,6 +301,7 @@ export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: 
   const knowledgeCalls = new Map<string, number>();
 
   return {
+    root,
     setBootstrapMetrics(metrics: BootstrapMetrics) {
       bootstrap = metrics;
     },
@@ -305,16 +324,9 @@ export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: 
         case 'message_end':
           if (event.message.role === 'assistant' && generation) {
             const { model, usage, stopReason } = event.message;
-            const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
             generation.end({
               'langfuse.observation.model.name': model, 'gen_ai.response.model': model,
-              'gen_ai.usage.input_tokens': inputTokens, 'gen_ai.usage.output_tokens': usage.output,
-              'gen_ai.usage.cache_read_input_tokens': usage.cacheRead,
-              'langfuse.observation.usage_details': JSON.stringify({
-                input: usage.input, output: usage.output, cache_read_input_tokens: usage.cacheRead,
-                ...(usage.cacheWrite > 0 && { cache_creation_input_tokens: usage.cacheWrite }),
-                total: usage.totalTokens,
-              }),
+              ...usageAttributes(usage),
               'gen_ai.response.finish_reasons': [stopReason], stopReason,
               ...(firstToken !== undefined && {
                 'langfuse.observation.completion_start_time': new Date(performance.timeOrigin + firstToken).toISOString(),
@@ -351,8 +363,10 @@ export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: 
           compaction = exporter.start('compaction', { reason: event.reason }, root);
           break;
         case 'compaction_end': {
-          const details = event.result?.details as { extractedMemoriesCount?: number } | undefined;
-          compaction?.end({ tokensBefore: event.result?.tokensBefore ?? 0,
+          const details = event.result?.details as { extractedMemoriesCount?: number; model?: string } | undefined;
+          compaction?.end({ ...usageAttributes(event.result?.usage),
+            ...(details?.model && { 'gen_ai.response.model': details.model }),
+            tokensBefore: event.result?.tokensBefore ?? 0,
             extractedMemoriesCount: details?.extractedMemoriesCount ?? 0 }, !event.result || event.aborted);
           compaction = undefined;
           break;
@@ -375,6 +389,30 @@ export function observeTurn(exporter: TelemetryExporter, turn: Turn, principal: 
           'homeview.bootstrap.inbox_count': bootstrap.inboxCount,
         }),
         ...(error && { 'error.type': error }) }, !!error);
+    },
+  };
+}
+
+// Aggregate only counts and timing. Questions, text and identifiers from
+// retrieved documents never belong in the memory worker spans.
+export function observeMemoryTask(exporter: TelemetryExporter | undefined,
+  kind: 'recall' | 'dreaming', principal: string, model: string, parent?: TelemetrySpan) {
+  if (!exporter) return;
+  const span = exporter.start(kind, {
+    'user.id': principal, 'session.id': principal, ...(!parent && { 'langfuse.trace.name': 'homeview-' + kind }),
+    'langfuse.observation.type': 'generation', 'gen_ai.request.model': model,
+  }, parent);
+  const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
+  let calls = 0;
+  return {
+    usage(usage?: typeof totals, count = 1) {
+      calls += count;
+      if (usage) for (const key of Object.keys(totals) as (keyof typeof totals)[]) totals[key] += usage[key];
+    },
+    finish(status: string, counts: Record<string, number> = {}) {
+      span.end({
+        status, calls, ...counts, ...usageAttributes(totals),
+      }, status === 'failed');
     },
   };
 }

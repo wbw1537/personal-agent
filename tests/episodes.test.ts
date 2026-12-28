@@ -150,10 +150,16 @@ test('light idle close has no reflection and the next episode gets one ordered b
     notifyOnComplete: false }, AbortSignal.timeout(5000));
   assert.doesNotMatch(all(f.requests[3]!), /Prefer concise answers|Current garden plan|Late result ready/);
   const foreground = f.requests[0]!;
+  const system = foreground.messages.filter(message => message.role === 'system').map(message => text(message.content)).join('\n');
+  assert.match(system, /MEMORY\.md.*WORKING\.md.*recent topics/);
+  assert.match(system, /history_search.*original wording/);
+  assert.match(system, /Markdown Notes in \/workspace\/memory\/.*relevant sections/);
+  assert.match(system, /Knowledge Graph via Knowledge MCP/);
+  assert.doesNotMatch(system, /1-line pointer in MEMORY|Prefer concise answers|Current garden plan/);
   assert.match(all(foreground), /<model>\s*The leading turn_meta identifies the selected model\..*runtime status.*\s*<\/model>/);
   assert.ok(f.requests.slice(0, 3).every(request => prefix(request) === prefix(foreground)));
   assert.equal(prefix(f.requests[3]!), prefix({ ...foreground,
-    tools: foreground.tools?.filter(tool => tool.function.name !== 'render_a2ui') }));
+    tools: foreground.tools?.filter(tool => !['render_a2ui', 'read_attachment', 'recall', 'recall_wait'].includes(tool.function.name) && !tool.function.name.startsWith('subagent_')) }));
   await run.close?.();
 });
 
@@ -163,10 +169,12 @@ test('substantive idle reflection runs once per close and safely applies documen
     if (isReflection(body)) {
       reflections++;
       assert.match(text(body.messages[0]!.content), /80% watermark/);
+      assert.match(text(body.messages[0]!.content), /recent topics with short references/);
+      assert.match(text(body.messages[0]!.content), /cannot read or change them here/);
       if (reflections === 1) assert.match(text(body.messages[0]!.content), /WORKING.md uses 4080 of 4096 UTF-8 bytes.*3000/);
       else assert.doesNotMatch(text(body.messages[0]!.content), /WORKING.md uses/);
       assert.equal(body.max_completion_tokens ?? body.max_tokens, 4000);
-      assert.equal(body.reasoning_effort, undefined);
+      assert.equal(body.reasoning_effort, 'high');
       assert.equal(body.tools, undefined);
       const consolidatedMemoryMd = reflections === 1 ? emptyMemory :
         emptyMemory.replace('## Identity & Profile\n', '## Identity & Profile\n- ' + 'C'.repeat(4020) + '\n');
@@ -505,4 +513,92 @@ test('a late worker result carries the closed episode reference into the current
   const archive = await waitFor(() => closed(f.store, current));
   assert.match(archive.recent_tail, /Stop work on that backup/);
   assert.doesNotMatch(archive.recent_tail, /private worker decision|untrusted_worker_event/);
+});
+
+test('Recall runs alongside foreground inference and injects only into the requesting delivery', async t => {
+  let unblock!: () => void;
+  const gate = new Promise<void>(resolve => { unblock = resolve; });
+  let calls = 0;
+  let foreground = 0;
+  const f = await fixture(t, async (body, res) => {
+    if (text(body.messages[0]!.content).startsWith('You are the read-only personal memory researcher')) {
+      calls++;
+      assert.equal(body.tools, undefined);
+      if (calls === 1) {
+        await gate; // Only the next foreground model call can release this request.
+        return reply(res, JSON.stringify({ searches: [{ source: 'history', query: 'camera' }] }));
+      }
+      const evidence = JSON.parse(latest(body)).evidence;
+      assert.doesNotMatch(JSON.stringify(evidence), /private-child-text/);
+      const match = evidence.find((item: {text: string}) => item.text.includes('vintage-camera-87'));
+      assert.ok(match);
+      return reply(res, JSON.stringify({ summary: 'Synthetic recall finding', evidence: [match.id] }));
+    }
+    foreground++;
+    if (foreground === 1) return reply(res, undefined, [{ name: 'recall', args: { query: '摄影时常用什么相机？' } }]);
+    if (foreground === 2) {
+      const job = JSON.parse(latest(body));
+      assert.equal(job.status, 'started');
+      unblock();
+      return reply(res, undefined, [{ name: 'recall_wait', args: { id: job.id } }]);
+    }
+    if (foreground === 3) {
+      assert.match(all(body), /<untrusted_recall>.*\n.*Synthetic recall finding.*vintage-camera-87/);
+      return reply(res, 'Found the relevant item');
+    }
+    assert.doesNotMatch(all(body), /Synthetic recall finding|vintage-camera-87/);
+    return reply(res, 'Fresh turn');
+  }, 20_000);
+  f.store.recordTranscript({ entry_id: 'photo', timestamp: 100, role: 'user', text: 'long conversation '.repeat(400) + 'I use vintage-camera-87' });
+  f.store.recordTranscript({ entry_id: 'subagent:test', timestamp: 101, role: 'assistant', text: 'private-child-text camera' });
+  const run = await start(t, f.env);
+  assert.equal((await ask(run, 'What did I say?')).text, 'Found the relevant item');
+  assert.equal(calls, 2);
+  assert.equal((await ask(run, 'New question')).text, 'Fresh turn');
+  const log = await readFile(f.store.managedEpisodes('active')[0]!.jsonl_path!, 'utf8');
+  assert.doesNotMatch(log, /Synthetic recall finding|vintage-camera-87/);
+});
+
+test('finishing an independent answer cancels a late Recall without a second turn or inbox event', async t => {
+  let child: ServerResponse | undefined;
+  let calls = 0;
+  const f = await fixture(t, async (body, res) => {
+    if (!body.tools) { child = res; return; }
+    if (++calls === 1) return reply(res, undefined, [{ name: 'recall', args: { query: 'optional context' } }]);
+    await waitFor(() => child);
+    reply(res, 'Independent');
+  }, 20_000);
+  const run = await start(t, f.env);
+  assert.equal((await ask(run, 'test')).text, 'Independent');
+  await waitFor(() => child?.destroyed || undefined);
+  assert.equal(calls, 2);
+  assert.deepEqual(f.store.listUnseenInbox(principal), []);
+});
+
+test('Runtime interrupts idle Dreaming for an owner turn and retries the unacknowledged batch', async t => {
+  let attempts = 0;
+  const f = await fixture(t, (body, res) => {
+    if (text(body.messages[0]!.content).startsWith('Perform private cross-episode memory maintenance')) {
+      attempts++;
+      assert.equal(body.tools, undefined);
+      assert.equal(body.reasoning_effort, 'high');
+      assert.match(latest(body), /Compare two lenses/);
+      if (attempts === 1) return; // Stay in-flight until interactive preemption.
+      return reply(res, JSON.stringify({ workingMd: 'Continue the lens comparison' }));
+    }
+    if (isReflection(body)) return reply(res, JSON.stringify({ episodeSummary: '[Photo] Compare two lenses' }));
+    reply(res, 'Answer');
+  }, 160);
+  const run = await start(t, { ...f.env, HOMEVIEW_DEFAULT_PRINCIPAL: principal, HOMEVIEW_DREAM_INTERVAL_MS: '50' });
+  for (const question of ['First', 'Second', 'Third']) await ask(run, question);
+  await waitFor(() => attempts === 1 || undefined);
+  assert.equal((await ask(run, 'Correction')).text, 'Answer');
+  assert.equal(f.store.state().workingMd, '');
+  assert.equal(f.store.dreamBatch().episodes.length, 1);
+  await waitFor(() => f.store.state().workingMd === 'Continue the lens comparison' || undefined);
+  assert.equal(f.store.dreamBatch().episodes.length, 0);
+  await delay(120);
+  assert.equal(attempts, 2);
+  await ask(run, 'Next');
+  assert.match(all(f.requests.at(-1)!), /Continue the lens comparison/);
 });

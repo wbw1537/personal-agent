@@ -26,8 +26,9 @@ import type { Runner, TurnStreamEvent } from '../src/contract.js';
 
 const staticTools = ['attention_policy_get', 'attention_policy_set', 'compact_context', 'extension_call',
   'extension_manage', 'get_surface_state',
-  'history_search', 'notify_user',
+  'history_search', 'notify_user', 'read_attachment', 'recall', 'recall_wait',
   'render_a2ui', 'schedule_delete', 'schedule_list', 'schedule_upsert', 'spawn_subagent', 'speak',
+  'subagent_cancel', 'subagent_events', 'subagent_get', 'subagent_list', 'subagent_steer',
   'trigger_history_list', 'trigger_rule_delete', 'trigger_rule_list', 'trigger_rule_upsert', 'update_state'];
 const token = 'fixture-internal-token-test-only';
 const turn = { version: 1, sessionId: 'desk-main', originSurfaceId: 'desk-main', text: '客厅空气怎么样？', request: 'preview', state: {} } as const;
@@ -987,6 +988,9 @@ test('Pi auto-compaction refreshes working state, saves the summary and indexes 
       const input = JSON.parse(user);
       summaries++;
       assert.match(input.memoryMd, /Enjoys gardening/);
+      assert.match(system, /open commitments.*recent topics with short references/);
+      assert.match(system, /cannot read or change them here/);
+      assert.equal(request.tools, undefined);
       assert.match(input.recentThread, /garden/);
       if (summaries === 2) {
         assert.equal(input.previousSummary, timeline);
@@ -1056,6 +1060,7 @@ test('Pi auto-compaction refreshes working state, saves the summary and indexes 
   const span = collector.spans.find(span => span.name === 'compaction')!;
   assert.equal(attrs(span).reason, 'threshold');
   assert.equal(attrs(span).tokensBefore, String(checkpoint.tokensBefore));
+  assert.equal(attrs(span)['gen_ai.usage.cache_read_input_tokens'], '12');
   assert.equal(attrs(span).extractedMemoriesCount, '0');
   const db = new DatabaseSync(join(directory, 'memory', 'test-compact.sqlite3'), { readOnly: true });
   try {
@@ -1737,4 +1742,39 @@ test('an early direct MCP callback waits for submission context and lets the mai
   assert.match(latestUser(requests[2]!), /"request":"检查目录"/);
   assert.equal(run.automation!.nextOutboxEvent('owner', 0)?.text, '需要你选择目录。');
   assert.equal(run.automation!.latestOutboxSeq('owner'), 1);
+});
+
+test('Recall traces retrieval and explicit wait separately within one turn without memory content', async t => {
+  const collector = await collectSpans(t);
+  let foreground = 0;
+  let research = 0;
+  const model = createServer(async (req, res) => {
+    const body = await readJson(req) as ModelRequest;
+    if (!body.tools?.length) {
+      if (++research === 1) return streamReply(res, JSON.stringify({
+        searches: [{ source: 'history', query: 'private search' }],
+      }));
+      return streamReply(res, JSON.stringify({ summary: 'private finding', evidence: [0] }));
+    }
+    if (++foreground === 1) return streamReply(res, undefined, [{ name: 'recall', args: { query: 'private question' } }]);
+    if (foreground === 2) {
+      const { id } = JSON.parse(plainText(body.messages.at(-1)!.content));
+      return streamReply(res, undefined, [{ name: 'recall_wait', args: { id } }]);
+    }
+    streamReply(res, 'Answer');
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...collector.env });
+  t.after(() => run.close?.());
+  await run({ ...turn, text: 'Ask' }, AbortSignal.timeout(6000));
+  await collector.waitFor(() => collector.spans.some(span => span.name === 'turn'));
+  const root = collector.spans.find(span => span.name === 'turn')!;
+  const recall = collector.spans.find(span => span.name === 'recall')!;
+  const wait = collector.spans.find(span => attrs(span).toolName === 'recall_wait')!;
+  assert.equal(recall.parentSpanId, root.spanId);
+  assert.equal(wait.parentSpanId, root.spanId);
+  assert.ok(Number(attrs(wait).durationMs) >= 0);
+  assert.equal(attrs(recall).calls, '2');
+  assert.equal(attrs(recall)['gen_ai.usage.cache_read_input_tokens'], '24');
+  assert.doesNotMatch(JSON.stringify(collector.spans), /private question|private search|private finding/);
 });

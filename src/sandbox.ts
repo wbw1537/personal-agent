@@ -61,7 +61,7 @@ export function sandboxBashOperations(url: URL, token: string): BashOperations {
   };
 }
 
-export async function sandboxToolFromEnv(env: NodeJS.ProcessEnv) {
+export async function sandboxEndpoint(env: NodeJS.ProcessEnv, endpoint: 'exec' | 'memory') {
   if (!env.HOMEVIEW_SANDBOX_URL) return;
   const url = new URL(env.HOMEVIEW_SANDBOX_URL);
   if (url.username || url.password || /[?#]/.test(url.href)
@@ -70,7 +70,14 @@ export async function sandboxToolFromEnv(env: NodeJS.ProcessEnv) {
   }
   const token = await credential(env, 'HOMEVIEW_SANDBOX_TOKEN', 'homeview-sandbox-token');
   if (!token || !/^[\x20-\x7e]{24,}$/.test(token)) throw new Error('Configure the Sandbox bearer token');
-  url.pathname = url.pathname.replace(/\/$/, '') + '/v1/exec';
+  url.pathname = url.pathname.replace(/\/$/, '') + '/v1/' + endpoint;
+  return { url, token };
+}
+
+export async function sandboxToolFromEnv(env: NodeJS.ProcessEnv) {
+  const endpoint = await sandboxEndpoint(env, 'exec');
+  if (!endpoint) return;
+  const { url, token } = endpoint;
   const tool = createBashToolDefinition('/workspace', {
     operations: sandboxBashOperations(url, token), exposeSessionEnvironment: false,
     spawnHook: context => ({ ...context, cwd: '/workspace', env: {} }),

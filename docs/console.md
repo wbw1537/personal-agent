@@ -6,15 +6,41 @@ Tap the model name to select a model or preset and reasoning level. The
 ellipsis opens remote browser access and account tools when available. Enter
 adds a newline on touch devices. Use Send to submit, or Stop with an empty
 draft to cancel. A new message during generation can interrupt the reply.
-Drafts stay in session storage for this tab. Explicit logout clears them.
+Text drafts stay in session storage for this tab. Explicit logout clears them.
 
+Tap **+** (添加图片或文件), paste or drop files onto the composer. A paste
+of at least 2,000 characters or 50 lines becomes a UTF-8 text file. This
+also happens when a paste would overflow the message field. The draft
+stays intact. Tap a file card to preview text or **×** to remove it.
+Send up to nine attachments totalling at most 20 MiB per message.
+Unsent attachments stay in memory and disappear on reload.
+
+Files and pictures appear above the message bubble. Download original files
+from their cards. Ask the Agent to read text, code, CSV, PDF with a text
+layer, DOCX, PPTX or XLSX in the current conversation. Other files can
+be stored and downloaded but may have no readable text. Choose a vision
+model for PNG, JPEG, WebP or GIF photos. Tap a sent thumbnail to enlarge it.
+Attachment messages queue while a reply is in progress.
+
+The page opens at the latest message as pictures and cards load.
 Scrolling away from the end pauses automatic following. Tap the down arrow
 to catch up. The page follows the visual viewport as the keyboard opens.
 After the server accepts a message, locking the phone or closing the page
 leaves the turn running. The Console checks for the final result on return.
 A new page shows saved history and waits for outstanding requests to finish.
+If a reply ends without an answer, the Console shows an interruption or
+failure notice alongside the available progress and tool calls.
 If connectivity failed before acceptance, check the last message before
 resubmitting a task with side effects.
+
+## QQ and background messages
+
+The Console updates when a QQ turn finishes for the same owner. Opening
+or reconnecting the page also recovers background notifications, including
+QQ alerts, from the Agent's last 200 notifications per owner. Use 加载更早对话
+to see alerts from earlier conversations. The time on each 后台通知 is when
+the Agent issued it. Delivery to QQ can happen later. Messages sent directly
+by other bots outside the Agent are unavailable here.
 
 ## Completion notifications
 

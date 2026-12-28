@@ -10,7 +10,13 @@ export type ToolCall = {
   running?: boolean;
 };
 
+export type FileCardData = { name: string; size: number; id?: string; local?: File; url?: string };
 export type Message = {
+  files?: FileCardData[];
+  progress?: string;
+  interruption?: 'timeout' | 'aborted' | 'error' | 'length';
+  previews?: string[];
+  imageCount?: number;
   diagrams?: string[];
   browserSince?: number;
   id: string;
@@ -34,6 +40,7 @@ export type Episode = {
 export type EpisodePage = {
   episodes: Episode[];
   pending?: string[];
+  historyVersion?: string;
   hasMore: boolean;
   nextBefore?: string;
 };
@@ -50,15 +57,21 @@ export type Auth = { authenticated: boolean; authMode?: 'token' | 'trusted-lan' 
 
 export class HttpError extends Error {
   readonly status: number;
-  constructor(status: number) {
+  readonly reason?: string;
+  constructor(status: number, reason?: string) {
     super(`HTTP ${status}`);
     this.status = status;
+    this.reason = reason;
   }
 }
 
 export async function request(path: string, init?: RequestInit) {
   const response = await fetch(path, { ...init, credentials: 'same-origin' });
-  if (!response.ok) throw new HttpError(response.status);
+  if (!response.ok) {
+    const detail = path === '/v1/turn' && [400, 503].includes(response.status)
+      ? await response.json().catch(() => null) : null;
+    throw new HttpError(response.status, detail?.error);
+  }
   return response;
 }
 
@@ -74,8 +87,14 @@ export function jsonPost(body: object): RequestInit {
   };
 }
 
-export function episodePage(signal: AbortSignal, before?: string) {
+export async function episodePage(signal: AbortSignal, before?: string) {
   const query = new URLSearchParams({ limit: '4' });
   if (before) query.set('before', before);
-  return json<EpisodePage>(`/v1/console/episodes?${query}`, { signal });
+  const page = await json<EpisodePage>(`/v1/console/episodes?${query}`, { signal });
+  for (const episode of page.episodes) {
+    for (const turn of episode.turns) {
+      for (const file of turn.files ?? []) file.url = '/v1/console/files/' + episode.episode_id + '/' + file.id;
+    }
+  }
+  return page;
 }

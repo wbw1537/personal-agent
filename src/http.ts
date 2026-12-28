@@ -3,7 +3,7 @@ import { desktopFile, desktopStream } from './browser-desktop.js';
 import { browserCommand, browserRequest } from './browser.js';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { compactInput, defaultAgentPrincipal, principalPattern, triggerInput, turnInput,
+import { compactInput, defaultAgentPrincipal, maxTurnBodyBytes, principalPattern, triggerInput, turnInput,
   type ConsoleBootstrap, type Output, type Runner, type Turn, type TurnEventListener } from './contract.js';
 import { credential } from './credentials.js';
 import { audioError, audioFromEnv, isAudioPath, type AudioProxy } from './audio.js';
@@ -135,6 +135,9 @@ async function deliverTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn:
 }
 
 function outboxStream(store: AutomationStore) {
+  // A Console can miss turns on another adapter while disconnected. Keep
+  // this invalidation token separate from the durable notification cursor.
+  let historyVersion = randomUUID();
   const clients = new Map<ServerResponse, { principal: string; send: () => void }>();
   const unsubscribe = store.onOutbox(event => {
     for (const client of clients.values()) {
@@ -147,7 +150,7 @@ function outboxStream(store: AutomationStore) {
     }
   }, 20_000).unref();
 
-  function open(req: IncomingMessage, res: ServerResponse, params: URLSearchParams, principal: string) {
+  function open(req: IncomingMessage, res: ServerResponse, params: URLSearchParams, principal: string, watchHistory: boolean) {
     const after = req.headers['last-event-id'] ?? params.get('after') ?? undefined;
     if (!principalPattern.test(principal) || (after !== undefined &&
       (typeof after !== 'string' || !/^\d+$/.test(after) || !Number.isSafeInteger(Number(after))))) {
@@ -159,9 +162,14 @@ function outboxStream(store: AutomationStore) {
     }
     if (clients.size >= 16) return json(res, 429, { error: 'Too many event stream subscribers' });
     let cursor = after === undefined ? store.latestOutboxSeq(principal) : Number(after);
+    let sentVersion: string | undefined;
     const send = () => {
       try {
         while (!res.destroyed && !res.writableEnded && !res.writableNeedDrain) {
+          if (watchHistory && sentVersion !== historyVersion) {
+            sentVersion = historyVersion;
+            if (!res.write(`event: history\ndata: ${sentVersion}\n\n`)) return;
+          }
           const event = store.nextOutboxEvent(principal, cursor);
           if (!event) return;
           cursor = event.seq;
@@ -196,7 +204,16 @@ function outboxStream(store: AutomationStore) {
     clients.clear();
   }
 
-  return { open, close };
+  return {
+    open, close,
+    get historyVersion() { return historyVersion; },
+    historyChanged(principal: string) {
+      historyVersion = randomUUID();
+      for (const client of clients.values()) {
+        if (client.principal === principal) client.send();
+      }
+    },
+  };
 }
 
 type AutomationOptions = {
@@ -322,10 +339,12 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     const consoleTurn = /^\/v1\/console\/turns\/([a-f0-9]{32})$/.exec(path)?.[1];
     const isConsoleTurn = consoleTurn && (req.method === 'GET' || req.method === 'DELETE');
     const isBootstrap = req.method === 'GET' && path === '/v1/console/bootstrap';
+    const file = req.method === 'GET' && /^\/v1\/console\/files\/([a-z0-9-]{1,100})\/([0-9a-f-]{36})$/i.exec(path);
+    const picture = req.method === 'GET' && /^\/v1\/console\/images\/([a-z0-9-]{1,100})\/([a-z0-9_-]{1,100})\/(\d)$/i.exec(path);
     const isEpisodes = req.method === 'GET' && path === '/v1/console/episodes';
     const audioPath = isAudioPath(req.url) ? req.url : undefined;
     if (!isPush && !isConsoleTurn && !isBrowser && !isOutbox && !outboxAudioId && !isCompact
-      && !isTurn && !isConsoleAuth && !isCredential && !isBootstrap && !isEpisodes
+      && !isTurn && !isConsoleAuth && !isCredential && !isBootstrap && !isEpisodes && !picture && !file
       && !(audioPath && req.method === 'POST')) {
       try {
         if (await serveConsole(req, res, path)) return;
@@ -456,6 +475,29 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       }
       return json(res, 200, bootstrap);
     }
+    if (file) {
+      if (!defaultPrincipalAuth) return json(res, 403, { error: 'Console session required' });
+      try {
+        const found = await run.console?.file?.(defaultPrincipal, file[1]!, file[2]!);
+        if (!found) return json(res, 404, { error: 'File unavailable' });
+        const name = encodeURIComponent(found.name).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16));
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'private, no-store',
+          'Content-Disposition': "attachment; filename*=UTF-8''" + name, 'Content-Length': found.bytes.length,
+          'Cross-Origin-Resource-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff' });
+        res.end(found.bytes);
+        return;
+      } catch { return json(res, 404, { error: 'File unavailable' }); }
+    }
+    if (picture) {
+      try {
+        const image = await run.console?.image?.(defaultPrincipal, picture[1]!, picture[2]!, Number(picture[3]));
+        if (!image) return json(res, 404, { error: 'Image unavailable' });
+        res.writeHead(200, { 'Content-Type': image.mimeType, 'Cache-Control': 'private, no-store',
+          'Cross-Origin-Resource-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff' });
+        res.end(Buffer.from(image.data, 'base64'));
+        return;
+      } catch { return json(res, 500, { error: 'Image unavailable' }); }
+    }
     if (isEpisodes) {
       if (!run.console) return json(res, 503, { error: 'Console unavailable' });
       const params = new URLSearchParams(query);
@@ -465,9 +507,10 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
         return json(res, 400, { error: 'Invalid episode cursor or limit' });
       }
       const pending = defaultPrincipalAuth && !before ? turns.pending() : [];
+      const historyVersion = defaultPrincipalAuth && !before ? events.historyVersion : undefined;
       try {
         const page = await run.console.episodes(defaultPrincipal, Number(rawLimit), before);
-        return json(res, 200, pending.length ? { ...page, pending } : page);
+        return json(res, 200, { ...page, historyVersion, ...(pending.length && { pending }) });
       } catch { return json(res, 500, { error: 'Episode history unavailable' }); }
     }
     if (isOutbox || outboxAudioId) {
@@ -479,7 +522,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
         return notificationAudio ? json(res, 200, notificationAudio) : json(res, 404, { error: 'Notification audio unavailable' });
       }
       if (!triggers || store.signal.aborted) return json(res, 503, { error: 'Event stream unavailable' });
-      return events.open(req, res, params, principal);
+      return events.open(req, res, params, principal, defaultPrincipalAuth && params.get('history') === '1');
     }
     if (audioPath) {
       if (!audio) return audioError(res, 503, 'Voice Gateway unavailable');
@@ -534,13 +577,15 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     if (req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'JSON required' });
     let turn: Turn;
     try {
-      turn = turnInput.parse(await body(req, false, 6 * 1024 * 1024));
-      if (!turn.images && Number(req.headers['content-length']) > maxBodyBytes) throw new Error('Invalid body size');
+      turn = turnInput.parse(await body(req, false, maxTurnBodyBytes));
+      if (!turn.images && !turn.files && Number(req.headers['content-length']) > maxBodyBytes) throw new Error('Invalid body size');
     }
     catch { return json(res, 400, { error: 'Invalid turn' }); }
+    if (turn.files && (!defaultPrincipalAuth || !run.console?.file)) return json(res, 403, { error: 'Console session required' });
     if (defaultPrincipalAuth) {
       if (turn.principalId && turn.principalId !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
       turn.principalId = defaultPrincipal;
+      if (turn.sessionId === 'web-console') turn.consoleAccess = true;
     }
     if (runtimeAccess) turn.runtimeAccess = true;
     try { await run.validateTurn?.(turn); }
@@ -559,6 +604,9 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       if (!turns.start(id, controller)) return json(res, 409, { error: 'Duplicate request' });
     }
     const result = await deliverTurn(res, mailbox, turn, controller, stream ? sseTurnTimeoutMs : jsonTurnTimeoutMs, stream, audio);
+    if (!id && (result.type === 'error' || !result.superseded) && mailbox.principalId(turn) === defaultPrincipal) {
+      events.historyChanged(defaultPrincipal);
+    }
     if (id) {
       turns.finish(id, result);
       if (result.type === 'done' && !result.superseded && cookieSession && cookie.id && origin) {

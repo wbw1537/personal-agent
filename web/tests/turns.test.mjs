@@ -70,3 +70,17 @@ test('leaving the page only detaches the reader, explicit Stop uses a separate r
   await stopTurn(id);
   assert.deepEqual(methods, [undefined, 'DELETE']);
 });
+
+test('image admission failures reach the composer without polling or resubmitting', async t => {
+  const errors = [[400, 'Model does not support images'], [503, 'ChatGPT unavailable'], [413, undefined]];
+  let count = 0;
+  browser(t, async () => {
+    const [status, error] = errors[count++];
+    return error ? Response.json({ error }, { status }) : new Response('too large', { status });
+  });
+  for (const [status, reason] of errors) {
+    await assert.rejects(followTurn(requestId(), new AbortController().signal, assert.fail, { method: 'POST' }),
+      { status, reason });
+  }
+  assert.equal(count, errors.length);
+});

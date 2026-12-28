@@ -1,4 +1,7 @@
 const glyphs = {
+  file: <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8M8 17h5" />,
+  plus: <path d="M12 4v16M4 12h16" />,
+  photo: <><rect x="3" y="4" width="18" height="16" rx="3" /><circle cx="9" cy="10" r="1.6" /><path d="m6 20 9-9 6 6" /></>,
   bell: <path d="M18 9a6 6 0 0 0-12 0c0 6-2 6-2 8h16c0-2-2-2-2-8M10 20a2.5 2.5 0 0 0 4 0" />,
   send: <path d="M12 20V4m-7 7 7-7 7 7" />,
   stop: <rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor" stroke="none" />,

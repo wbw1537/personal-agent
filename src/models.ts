@@ -55,6 +55,7 @@ export type CatalogModel = {
 export type ModelPreset = { alias: string; modelId: string; thinkingLevel: ModelThinkingLevel; fallback?: string };
 export type PhysicalModel = { catalog: CatalogModel; model: Model<Api>; apiKey: string };
 export type ResolvedModel = {
+  complete: ModelRuntime['completeSimple'];
   alias: string;
   provider: string;
   modelId: string;
@@ -92,6 +93,8 @@ export interface ModelPool {
   setSettings(settings: ModelSettings): void;
   validateChoice(model: string, thinking?: ModelThinkingLevel): void;
   readonly maintenance: ResolvedModel;
+  readonly recall: ResolvedModel | undefined;
+  readonly subscriptionBackground?: ModelSettings['default'];
   resolveAlias(alias: string): ResolvedModel;
   select(model: string, thinkingLevel?: ModelThinkingLevel): ResolvedModel;
   withThinkingLevel(target: ResolvedModel, thinkingLevel?: ModelThinkingLevel): ResolvedModel;
@@ -167,6 +170,8 @@ function defaultThinkingLevel(levels: readonly ModelThinkingLevel[], preferred: 
 }
 
 const physicalId = (spec: PhysicalSpec) => `${spec.provider}/${spec.model}`;
+const luna = { provider: 'chatgpt', model: 'gpt-6-luna' };
+const subscriptionBackground = { model: physicalId(luna), thinking: 'high' } as const;
 
 export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelRuntime, providers: ManagedProvider[] = []): Promise<ModelPool> {
   let rawSpecs: Record<string, ModelSpec>;
@@ -225,6 +230,11 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
 
   const managedProviders = new Map(providers.map(provider => [provider.id, provider]));
   const managed = (spec: PhysicalSpec) => managedProviders.has(spec.provider);
+  // Register the subscription background model before discovery. A configured
+  // model still requires a visible, authorized account on every request.
+  if (managedProviders.has('chatgpt') && !groups.has(subscriptionBackground.model)) {
+    groups.set(subscriptionBackground.model, { catalog: luna, presets: [] });
+  }
   for (const provider of providers) {
     const slugs: string[] = [];
     for (const { catalog, presets } of groups.values()) {
@@ -343,6 +353,7 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     } });
   }
 
+  const complete = modelRuntime.completeSimple.bind(modelRuntime);
   const entries = new Map<string, ResolvedModel>();
   const presets: ModelPreset[] = [];
   for (const [alias, spec] of Object.entries(rawSpecs)) {
@@ -354,7 +365,7 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     if (fallback && !Object.hasOwn(rawSpecs, fallback)) throw new Error(`Model alias "${alias}" references unknown fallback "${fallback}"`);
     presets.push({ alias, modelId: id, thinkingLevel, ...(fallback && { fallback }) });
     entries.set(alias, {
-      alias, model: target.model, provider: spec.provider, modelId: spec.model, thinkingLevel,
+      complete, alias, model: target.model, provider: spec.provider, modelId: spec.model, thinkingLevel,
       maxTokens: spec.maxTokens ?? target.model.maxTokens, fallback,
       apiKey: keys.get(spec) ?? target.apiKey,
     });
@@ -380,6 +391,11 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     overrides: Object.fromEntries((['voice', 'trigger', 'subagent'] as const)
       .filter(kind => initial[kind] !== initial.text).map(kind => [kind, { model: initial[kind] }])),
   };
+  const subscription = managedProviders.has('chatgpt')
+    && physical.get(subscriptionBackground.model)?.catalog.thinkingLevels.includes(subscriptionBackground.thinking);
+  if (subscription && !rawRoutes.trigger && !entries.has('trigger')) {
+    settings.overrides!.trigger = subscriptionBackground;
+  }
   const choice = (kind: ModelKind) => (kind !== 'text' && settings.overrides?.[kind]) || settings.default;
   const kindFor = (kind: string | undefined, input?: string, replies?: string[]): ModelKind =>
     kind === 'trigger' || kind === 'subagent' ? kind : input === 'speech' || replies?.includes('speech') ? 'voice' : 'text';
@@ -389,9 +405,8 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
     if (!resolved) throw new ModelSelectionError('Unknown model');
     return resolved;
   };
-  const maintenance = resolveAlias(initial.text);
   const fromPhysical = (target: PhysicalModel): ResolvedModel => ({
-    alias: target.catalog.id, provider: target.catalog.provider, modelId: target.catalog.model,
+    complete, alias: target.catalog.id, provider: target.catalog.provider, modelId: target.catalog.model,
     model: target.model, thinkingLevel: defaultThinkingLevel(target.catalog.thinkingLevels),
     maxTokens: target.model.maxTokens, apiKey: target.apiKey,
   });
@@ -504,7 +519,21 @@ export async function loadModelPool(env: NodeJS.ProcessEnv, modelRuntime: ModelR
       return { models, presets: visiblePresets(models) };
     },
     virtualModel: registerRouter('auto', true), backgroundModel: registerRouter('background', false),
-    aliases, presets: visiblePresets(catalog), catalog, minContextWindow, maintenance,
+    aliases, presets: visiblePresets(catalog), catalog, minContextWindow,
+    ...(subscription && { subscriptionBackground }),
+    get maintenance() { return resolve('text'); },
+    get recall() {
+      if (subscription) return select(subscriptionBackground.model, subscriptionBackground.thinking);
+      if (managedProviders.has('chatgpt')) return undefined;
+      try {
+        const local = resolve('text');
+        return /deepseek.*flash/i.test(local.provider + '/' + local.modelId) ? undefined : local;
+      } catch (error) {
+        // A removed default must not prevent an explicit recovery turn.
+        if (error instanceof ModelSelectionError) return undefined;
+        throw error;
+      }
+    },
     configuredModels: [...physical.values()].map(target => target.catalog), configuredPresets: presets,
     get settings() { return structuredClone(settings); },
     get routes() {

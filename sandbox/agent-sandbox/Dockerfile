@@ -8,7 +8,7 @@ RUN apt-get update \
     && install -d -o 10003 -g 10003 -m 0700 /workspace
 
 WORKDIR /workspace
-COPY --chmod=0444 server.mjs /app/server.mjs
+COPY --chmod=0444 server.mjs memory.mjs /app/
 USER 10003:10003
 EXPOSE 4183
 CMD ["node", "/app/server.mjs"]

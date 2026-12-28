@@ -198,7 +198,8 @@ test('cross-provider subagent receives only an explicit brief, notifies and repo
     if (last.role === 'user' && text.includes('deep investigate')) {
       return sseReply(res, body.model, undefined, [{
         name: 'spawn_subagent',
-        args: { task: 'Investigate the project status thoroughly', model: 'heavy', contextBrief: 'Only check the alpha status.' },
+        args: { task: 'Investigate the project status thoroughly', model: 'heavy', contextBrief: 'Only check the alpha status.',
+          notifyOnComplete: true },
       }]);
     }
     if (last.role === 'tool') {
@@ -1039,14 +1040,15 @@ test('wait: true spawns parallel subagents in one turn, synthesizes directly, an
   assert.equal(sawInboxOnFollowup, false);
 });
 
-test('wait: true falls back to background on waitTimeoutSeconds expiry and records inbox when finished', { timeout: 8000 }, async t => {
+test('wait: true falls back on waitTimeoutSeconds expiry and privately resumes the parent once', { timeout: 8000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'homeview-wait-fallback-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const childStarted = Promise.withResolvers<void>();
   const releaseChild = Promise.withResolvers<void>();
   let childFinished = false;
   let childAborted = false;
-  let sawInboxLater = false;
+  let sawReturnLater = false;
+  let privateTurns = 0;
   t.after(() => releaseChild.resolve());
 
   const server = createServer(async (req, res) => {
@@ -1062,6 +1064,11 @@ test('wait: true falls back to background on waitTimeoutSeconds expiry and recor
       childFinished = true;
       return sseReply(res, body.model, 'DELAYED_BACKGROUND_RESULT');
     }
+    if (last.role === 'user' && text.includes('kind: subagent_return')) {
+      privateTurns++;
+      assert.match(text, /DELAYED_BACKGROUND_RESULT/);
+      return sseReply(res, body.model, 'private review');
+    }
     if (last.role === 'user' && text.includes('wait with short budget')) {
       return sseReply(res, body.model, undefined, [
         { name: 'spawn_subagent', args: { task: 'Slow research', wait: true, waitTimeoutSeconds: 10 } },
@@ -1075,8 +1082,9 @@ test('wait: true falls back to background on waitTimeoutSeconds expiry and recor
     }
     if (last.role === 'user' && text.includes('check inbox later')) {
       const all = messages.map(m => plain(m.content)).join('\n');
-      sawInboxLater = all.includes('<unseen_inbox>') && all.includes('DELAYED_BACKGROUND_RESULT');
-      return sseReply(res, body.model, sawInboxLater ? 'got delayed report' : 'missing delayed report');
+      assert.doesNotMatch(all, /<unseen_inbox>/);
+      sawReturnLater = all.includes('kind: subagent_return') && all.includes('DELAYED_BACKGROUND_RESULT');
+      return sseReply(res, body.model, sawReturnLater ? 'got delayed report' : 'missing delayed report');
     }
     sseReply(res, body.model, 'ok');
   });
@@ -1091,7 +1099,9 @@ test('wait: true falls back to background on waitTimeoutSeconds expiry and recor
   t.after(() => run.close?.());
   t.mock.timers.enable({ apis: ['setTimeout'] });
 
-  const firstPromise = run({
+  const mailbox = new PrincipalMailbox(run);
+  run.bindMailbox!(mailbox);
+  const firstPromise = mailbox.submit({
     version: 1, sessionId: 'test-fallback', request: 'chat', inputMode: 'text', replyModes: ['text'],
     text: 'wait with short budget', state: {},
   }, AbortSignal.timeout(5000));
@@ -1103,18 +1113,18 @@ test('wait: true falls back to background on waitTimeoutSeconds expiry and recor
   assert.equal(childAborted, false);
   assert.equal(childFinished, false);
 
-  // Release the background child; it must complete and populate unseen_inbox.
+  // The parent must run before any follow-up, without a second inbox delivery.
   releaseChild.resolve();
-  for (let i = 0; i < 100 && !childFinished; i++) await Promise.resolve();
-  await new Promise(resolve => setImmediate(resolve));
-  await new Promise(resolve => setImmediate(resolve));
+  await waitFor(() => privateTurns === 1);
+  assert.equal(childFinished, true);
 
-  const second = await run({
+  const second = await mailbox.submit({
     version: 1, sessionId: 'test-fallback', request: 'chat', inputMode: 'text', replyModes: ['text'],
     text: 'check inbox later', state: {},
   }, AbortSignal.timeout(5000));
   assert.equal(second.text, 'got delayed report');
-  assert.equal(sawInboxLater, true);
+  assert.equal(sawReturnLater, true);
+  assert.equal(privateTurns, 1);
 });
 
 test('synchronous subagent heartbeats keep parent SSE watchdog alive and parent abort cancels child', { timeout: 8000 }, async t => {

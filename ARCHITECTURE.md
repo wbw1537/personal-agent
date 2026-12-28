@@ -37,6 +37,7 @@ Agent, Voice Gateway and Worker Orchestrator may appear as `homeview-agent`,
 
 | Change | Contract owner | Check with |
 | --- | --- | --- |
+| Memory placement, recall, maintenance or recovery | [Personal Agent memory contract](docs/memory.md) and [model instructions](src/memory-prompts.ts) | [Sandbox workspace](src/sandbox.ts), [Knowledge MCP](src/mcp.ts), episode and history consumers |
 | Text, response streaming, model selection or channel routing | [Agent turn schema](src/contract.ts) and [HTTP handlers](src/http.ts) | HomeView's Agent client, AstrBot bridge, or the Web Console client in [web/src](web/src), depending on the changed fields |
 | Kiosk scenes and local state | [HomeView Surface protocol](https://github.com/wbw1537/homeview/blob/main/docs/PROTOCOL.md) | HomeView's parser, runtime and Vue client. The kiosk consumes Live XML and resolves its live bindings locally |
 | Reply presentation | [Output formats](src/output-formats.ts) and [Runtime preferences](README.md#runtime-output-formats) | Match the v1 adapter to its renderer. Use the same per-delivery selection for the [turn header](src/turn.ts), Runtime status and [A2UI execution](src/pi.ts). |
@@ -103,14 +104,26 @@ data enter as untrusted inputs.
 `EpisodeManager` owns foreground episode files and idle deadlines. A new
 episode appends a hidden snapshot before the first user message. Foreground
 work can preempt reflection. SQLite commits episode closure, state revisions
-and the document journal together. The bounded `MEMORY.md` and `WORKING.md`
-hold the interactive working context. Episode summaries and transcripts form
-searchable history. The Knowledge Service owns the independent domain graph.
+and the document journal together. The [memory contract](docs/memory.md)
+also covers Markdown Notes in the sandbox and the external Knowledge Graph.
+Personal Agent owns how it uses those sources alongside `MEMORY.md`,
+`WORKING.md` and searchable history. Each store owns its own recovery.
+[Recall](src/recall.ts) runs a read-only search within one foreground
+delivery. [Runtime](src/memory-maintenance.ts) schedules incremental
+[Dreaming](src/dreaming.ts) through the principal mailbox. Both use the
+[scoped adapters](src/memory-sources.ts) for external memory.
 
 [Worker callbacks](src/worker-events.ts) queue a private turn in the
 principal's main conversation. The MCP registry records the delegation context
 for both direct and codemode calls. The legacy trigger URL also routes worker
 tickets to this queue. Only the main conversation decides whether to notify.
+
+[Native subagent receipts](src/subagents.ts) use the same private SQLite
+connection and principal mailbox. Each job commits its result and private
+return decision together. Pi owns live abort and steering capabilities.
+The [parent tools](src/subagent-tools.ts) check the active delivery and
+principal before reading or controlling work. See the
+[delivery rules and recovery limits](README.md#native-subagent-returns).
 
 The automation store holds schedules, trigger admission rules, attention
 policy, audit and notification outbox. A dedicated credential authenticates L1

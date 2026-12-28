@@ -135,16 +135,27 @@ export class ChatGPT {
     return credentials.access;
   }
 
+  // A transient failure here rejects the entire turn before Pi starts. Retry
+  // only the catalog GET. Token rotation and user submissions are single-shot.
+  private async fetchCatalog(access: string) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const response = await this.request(resource + '/models', { redirect: 'error',
+          headers: { Authorization: 'Bearer ' + access }, signal: AbortSignal.timeout(8000) });
+        if (response.ok) return catalog.parse(await response.json());
+        await response.body?.cancel();
+        if (attempt || ![408, 500, 502, 503, 504].includes(response.status)) throw Error('ChatGPT catalog unavailable');
+      } catch (error) {
+        if (attempt || !(error instanceof TypeError || (error instanceof Error && error.name === 'TimeoutError'))) throw error;
+      }
+    }
+  }
+
   models(force = false) {
     return this.exclusive(async () => {
       if (this.cache && !force && this.cache.until > Date.now()) return this.cache.items;
-      const response = await this.request(resource + '/models', { redirect: 'error',
-        headers: { Authorization: 'Bearer ' + await this.access() }, signal: AbortSignal.timeout(8000) });
-      if (!response.ok) {
-        this.cache = undefined;
-        throw Error('ChatGPT catalog unavailable');
-      }
-      const { models } = catalog.parse(await response.json());
+      this.cache = undefined;
+      const { models } = await this.fetchCatalog(await this.access());
       const unique = new Set<string>();
       const items = models.flatMap(({ visibility, slug, display_name }) => {
         if (visibility !== 'list' || !/^[a-zA-Z0-9._:-]{1,160}$/.test(slug) || unique.has(slug)) return [];

@@ -10,6 +10,7 @@ import { fallbackPolicies, handlerTypes, inboxPolicies, modelSelection, principa
 import { extensionIdPattern, toolPatternRegex } from './extension-policy.js';
 import { defaultTimezone, localTimeFormatter, localTimeParts, nextCronOccurrence } from './cron.js';
 import { WorkerEvents, workerTicket } from './worker-events.js';
+import { SubagentStore } from './subagents.js';
 import { initializeFile } from './private-storage.js';
 
 const hourMs = 3_600_000;
@@ -274,6 +275,7 @@ async function synthesizeSpeech(synthesize: NonNullable<AudioProxy['synthesize']
 export class AutomationStore {
   private readonly db: DatabaseSync;
   readonly workers: WorkerEvents;
+  readonly subagents: SubagentStore;
   private readonly shutdown = new AbortController();
   private readonly outboxListeners = new Set<(event: ProactiveEvent) => void>();
   private synthesize?: AudioProxy['synthesize'];
@@ -424,6 +426,7 @@ export class AutomationStore {
         });
       }
       this.workers = new WorkerEvents(this.db);
+      this.subagents = new SubagentStore(this.db, now);
       this.pruneExpiredAudio();
     } catch (error) {
       this.db.close();
@@ -775,7 +778,7 @@ export class AutomationStore {
       audio: Boolean(row.has_audio), deduped: true };
   }
 
-  async notify(principal: string, input: NotificationInput, parent: AbortSignal): Promise<NotificationReceipt> {
+  async notify(principal: string, input: NotificationInput, parent: AbortSignal, subagentId?: string): Promise<NotificationReceipt> {
     const signal = AbortSignal.any([parent, this.signal]);
     signal.throwIfAborted();
     const { urgency, title, text, dedupeKey, dedupeWindowSeconds = 21_600 } = input;
@@ -797,6 +800,8 @@ export class AutomationStore {
       const policy = this.getPolicy(principal);
       this.checkBudget(principal, urgency, policy, now);
       const quiet = startedQuiet || mustBeQuiet(urgency, policy, now);
+      if (subagentId) check(this.subagents.markNotified(principal, subagentId),
+        'Notification unavailable or already sent for this subagent.');
       const speech = !quiet && (input.speakText !== undefined || policy.defaultSpeak) ? speechText : null;
       const row = this.db.prepare(`
         INSERT INTO outbox_events (id, principal, urgency, title, text, speech_text, audio_mime, audio_data,
