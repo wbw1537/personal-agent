@@ -16,6 +16,17 @@ type Lane = { active?: Job; queue: Job[] };
 export class PrincipalMailbox {
   private readonly lanes = new Map<string, Lane>();
   private running = 0;
+  private pausedUntil = 0;
+
+  get paused() { return performance.now() < this.pausedUntil; }
+
+  // Acquire on the event loop, with no await between checking and closing admission.
+  // Expire automatically if the local operator disconnects before stopping the service.
+  pauseIfIdle() {
+    if (this.lanes.size || this.run.busy?.() || this.paused) return false;
+    this.pausedUntil = performance.now() + 30_000;
+    return true;
+  }
 
   constructor(private readonly run: Runner, private readonly maxActive = 4,
     private readonly maxQueuedPerPrincipal = 8, private readonly maxWaitingPrincipals = 32) {}
@@ -25,6 +36,7 @@ export class PrincipalMailbox {
   }
 
   canSubmitBackground(principal: string) {
+    if (this.paused) return false;
     const lane = this.lanes.get(principal);
     return lane ? lane.queue.length < Math.max(1, this.maxQueuedPerPrincipal - 1)
       : this.running < this.maxActive || this.lanes.size - this.running < this.maxWaitingPrincipals;
@@ -33,6 +45,7 @@ export class PrincipalMailbox {
   runExclusive<T>(principal: string, signal: AbortSignal, execute: () => Promise<T>, priority: Priority = 'interactive',
     onPreempt?: () => void): Promise<T> {
     if (signal.aborted) return Promise.reject(abortError(signal));
+    if (this.paused) return Promise.reject(new AgentTurnError('capacity'));
     let lane = this.lanes.get(principal);
     if (!lane) {
       if (this.running >= this.maxActive && this.lanes.size - this.running >= this.maxWaitingPrincipals) {
@@ -72,6 +85,7 @@ export class PrincipalMailbox {
 
   submit(turn: Turn, signal: AbortSignal, priority: Priority = 'interactive', onEvent?: TurnEventListener, onStart?: () => void): Promise<Output> {
     if (signal.aborted) return Promise.reject(abortError(signal));
+    if (this.paused) return Promise.reject(new AgentTurnError('capacity'));
     const principal = this.principalId(turn);
     let lane = this.lanes.get(principal);
     if (!lane) {

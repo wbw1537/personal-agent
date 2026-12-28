@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!pyproject.toml
+!README.md
+!knowledge_service/
+!knowledge_service/*.py

@@ -310,6 +310,7 @@ export type Runner = ((turn: Turn, signal: AbortSignal, onEvent?: TurnEventListe
   };
   principalId?: (turn: Turn) => string;
   validateTurn?: (turn: Turn) => void | Promise<void>;
+  busy?: () => boolean;
   bindMailbox?: (mailbox: import('./mailbox.js').PrincipalMailbox) => void;
   steer?: (turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output> | undefined;
   compact?: (request: CompactRequest, signal: AbortSignal) => Promise<CompactResult>;

@@ -764,3 +764,27 @@ test('speech proxy stops above four MiB and the synthesis client enforces a two 
   });
   assert(bytes > 0 && bytes <= 4_194_304);
 });
+
+test('local maintenance needs service auth, refuses active turns and blocks admission before stop', async t => {
+  const started = gate();
+  const finish = gate();
+  const run: Runner = async () => {
+    started.resolve();
+    await finish.promise;
+    return { text: 'done' } as Awaited<ReturnType<Runner>>;
+  };
+  const origin = await listen(t, agentServer(run, token));
+  const pause = (headers = auth) => fetch(origin + '/internal/v1/quiesce', { method: 'POST', headers });
+  const send = () => fetch(origin + '/v1/turn', { method: 'POST', headers: auth, body: JSON.stringify(turn) });
+  assert.equal((await pause({ ...auth, Authorization: 'Bearer invalid' })).status, 403);
+  const result = send();
+  await started.promise;
+  try { assert.equal((await pause()).status, 409); } finally { finish.resolve(); }
+  await result;
+  run.busy = () => true;
+  assert.equal((await pause()).status, 409);
+  run.busy = () => false;
+  assert.equal((await pause()).status, 200);
+  assert.equal((await send()).status, 503);
+  assert.equal((await fetch(origin + '/healthz')).status, 200);
+});

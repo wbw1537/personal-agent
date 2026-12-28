@@ -290,6 +290,13 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     if (!host || (req.headers.host !== host && !internalHost)
       || origin !== undefined && (internalPath || !allowedOrigins.has(origin))) return json(res, 403, { error: 'Forbidden' });
     if (req.method === 'GET' && req.url === '/healthz') return json(res, 200, { status: 'ready' });
+    if (req.method === 'POST' && req.url === '/internal/v1/quiesce') {
+      if (origin || req.socket.remoteAddress !== '127.0.0.1' || !bearerMatches(req.headers.authorization, bearer)) {
+        return json(res, 403, { error: 'Forbidden' });
+      }
+      return mailbox.pauseIfIdle() ? json(res, 200, { status: 'paused' }) : json(res, 409, { error: 'Agent busy' });
+    }
+    if (mailbox.paused) return json(res, 503, { error: 'Maintenance' });
     if (isCallback) {
       if (!triggerBearer || store.signal.aborted) return json(res, 503, { error: 'Trigger ingress unavailable' });
       if (!bearerMatches(req.headers.authorization, triggerBearer)) return json(res, 401, { error: 'Unauthorized' });

@@ -1113,7 +1113,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     if (externalSignal.aborted) throw abortError(externalSignal);
     const principal = request.principalId;
     const principalCount = activeSubagentsByPrincipal.get(principal) ?? 0;
-    if (principalCount >= maxSubagentsPerPrincipal || activeSubagents.size >= maxSubagentsGlobal) {
+    if (admission?.paused || principalCount >= maxSubagentsPerPrincipal || activeSubagents.size >= maxSubagentsGlobal) {
       throw new AgentTurnError('capacity');
     }
 
@@ -1741,6 +1741,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
   // The server supplies its shared mailbox before the first turn. Embedded
   // callers without a server need the same serialization and return path.
   let standalone: PrincipalMailbox | undefined;
+  let admission: PrincipalMailbox | undefined;
   const run: Runner = (turn, signal, onEvent) => {
     if (!children.wake && !shutdown.signal.aborted && !automation.signal.aborted) {
       runTurn.principalId = principalFor;
@@ -1767,7 +1768,9 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
   };
   run.resources = resources;
   run.principalId = principalFor;
+  run.busy = () => running.size > 0 || activeSubagents.size > 0;
   run.bindMailbox = mailbox => {
+    admission = mailbox;
     episodes?.bindMailbox(mailbox);
     maintenance.bind(mailbox);
     if (!children.wake) {

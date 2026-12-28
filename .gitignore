@@ -2,3 +2,7 @@ node_modules/
 dist/
 .env*
 data/
+__pycache__/
+*.pyc
+.codex-attachments/
+.runtime/

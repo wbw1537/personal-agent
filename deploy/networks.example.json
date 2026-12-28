@@ -1,0 +1,4 @@
+{
+  "personal-agent": ["homeview-voice-backend", "homeview-codex-backend", "homeview-colab-backend", "homeview-email-backend"],
+  "agent-sandbox": ["homeview-browser-backend"]
+}

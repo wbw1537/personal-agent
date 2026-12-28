@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check an Agent revision, package it, or validate a Compose release plan."""
+"""Build, verify and operate a single-host Personal Agent release."""
 
 import argparse
 import hashlib
@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -49,7 +50,7 @@ def check_source(source):
     for npm_args in (
         ("ci",),
         ("run", "check"),
-        ("test",),
+        ("exec", "--offline", "--", "tsx", "--test", "--test-concurrency=3", "tests/*.test.ts"),
         ("run", "build"),
         ("--prefix", "web", "ci"),
         ("run", "check:web"),
@@ -57,6 +58,11 @@ def check_source(source):
         ("run", "build:web"),
     ):
         subprocess.run(["npm", *npm_args], cwd=source, check=True)
+    subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests",
+                    "-p", "test_*.py"], cwd=source, check=True)
+    python = os.environ.get("KNOWLEDGE_PYTHON", sys.executable)
+    subprocess.run([python, "-m", "pytest", "-q"], cwd=source / "services/knowledge", check=True)
+
 
 
 def archive_json(archive, member):
@@ -68,13 +74,13 @@ def archive_json(archive, member):
     return json.loads(content), content
 
 
-def inspect_image(path, revision):
+def inspect_image(path, revision, tag=None):
     with tarfile.open(path, "r:") as archive:
         manifest, _ = archive_json(archive, "manifest.json")
         if not isinstance(manifest, list) or len(manifest) != 1:
             raise ValueError("Expected one image in the Docker archive")
         entry = manifest[0]
-        if entry["RepoTags"] != [image_name(revision)]:
+        if entry["RepoTags"] != [tag or image_name(revision)]:
             raise ValueError("Image archive tag does not match its source revision")
         config, raw_config = archive_json(archive, entry["Config"])
     if (config["os"], config["architecture"]) != ("linux", "amd64"):
@@ -87,6 +93,8 @@ def inspect_image(path, revision):
 def verify_bundle(bundle):
     release = json.loads((bundle / MANIFEST).read_text())
     revision = release["source_revision"]
+    if release["schema"] == 2:
+        return verify_runtime(bundle, release)
     if release["schema"] != 1 or release["platform"] != PLATFORM:
         raise ValueError("Unsupported release schema or platform")
     if not re.fullmatch(r"[0-9a-f]{40}", revision) or release["image"] != image_name(revision):
@@ -148,6 +156,8 @@ def compose_config(command, env, *options):
 def plan_release(bundle, profile_path, directory, expected):
     profile = json.loads(profile_path.read_text())
     release = verify_bundle(bundle)
+    if release["schema"] == 2:
+        release = release["images"]["personal-agent"]
     command = compose_command(profile, directory)
     # Keep the CLI lookup environment and resolve site settings from the supplied
     # files, regardless of variables exported by the invoking shell.
@@ -174,26 +184,75 @@ def plan_release(bundle, profile_path, directory, expected):
     }
 
 
+# Service name, Compose selector, repository and independent build context.
+SERVICES = {
+    "personal-agent": ("HOMEVIEW_AGENT_IMAGE", "homeview-agent", "."),
+    "agent-sandbox": ("HOMEVIEW_SANDBOX_IMAGE", "homeview-agent-sandbox", "sandbox/agent-sandbox"),
+    "egress-proxy": ("HOMEVIEW_EGRESS_PROXY_IMAGE", "homeview-egress-proxy", "sandbox/egress-proxy"),
+    "knowledge-service": ("KNOWLEDGE_SERVICE_IMAGE", "knowledge-service", "services/knowledge"),
+}
+ASSETS = ("compose.yaml", "deploy/site.env.example", "deploy/models.example.json",
+          "deploy/networks.example.json", "scripts/release.py", "scripts/runtime_deploy.py",
+          "scripts/runtime_snapshot.py", "scripts/chatgpt.mjs")
+
+
+def selectors(images):
+    return "".join(f"{key}={images[name]['image']}\n" for name, (key, _, _) in SERVICES.items())
+
+
+def verify_runtime(bundle, release):
+    if (release["platform"] != PLATFORM or not re.fullmatch(r"[a-f0-9]{40}", release["source_revision"])
+            or release["images"].keys() != SERVICES.keys()
+            or set(release["files"]) != {*ASSETS, "release.env"}):
+        raise ValueError("Invalid runtime release")
+    for path, digest in release["files"].items():
+        if sha256(bundle / path) != digest:
+            raise ValueError(f"Release file SHA-256 mismatch: {path}")
+    for name, (_, repo, _) in SERVICES.items():
+        item = release["images"][name]
+        revision = item["revision"]
+        if not re.fullmatch(r"[a-f0-9]{40}", revision) or item["image"] != f"{repo}:{revision}":
+            raise ValueError(f"Invalid image reference for {name}")
+        archive = bundle / f"{name}.tar"
+        if sha256(archive) != item["archive_sha256"]:
+            raise ValueError(f"Archive SHA-256 mismatch for {name}")
+        if inspect_image(archive, revision, item["image"]) != item["image_id"]:
+            raise ValueError(f"Image digest mismatch for {name}")
+    if (bundle / "release.env").read_text() != selectors(release["images"]):
+        raise ValueError("Compose image selectors do not match manifest")
+    return release
+
+
 def package_source(revision, source, output):
     with tempfile.TemporaryDirectory(prefix=".release-", dir=output.parent) as temp:
         staged = Path(temp) / "bundle"
-        staged.mkdir()
-        archive = staged / ARCHIVE
-        with archive.open("wb") as stream:
-            subprocess.run([
-                "docker", "buildx", "build", "--platform", PLATFORM,
-                "--tag", image_name(revision), "--label", f"{REVISION_LABEL}={revision}",
-                "--output", "type=docker,dest=-", str(source),
-            ], stdout=stream, check=True)
-        release = {
-            "schema": 1,
-            "source_revision": revision,
-            "platform": PLATFORM,
-            "image": image_name(revision),
-            "archive_sha256": sha256(archive),
-            "image_id": inspect_image(archive, revision),
-        }
+        for path in ASSETS:
+            (staged / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / path, staged / path)
+        images = {}
+        for name, (_, repo, context) in SERVICES.items():
+            # A change in one component leaves unrelated selectors stable.
+            paths = [context] if context != "." else [
+                "Dockerfile", ".dockerignore", "scripts/prepare-a2ui.mjs", "src", "web",
+                "packages/a2ui-kit", "package.json", "package-lock.json", "tsconfig.json"]
+            component = subprocess.check_output(
+                ["git", "log", "-1", "--format=%H", revision, "--", *paths], cwd=REPO, text=True,
+            ).strip()
+            tag = f"{repo}:{component}"
+            archive = staged / f"{name}.tar"
+            with archive.open("wb") as stream:
+                subprocess.run([
+                    "docker", "buildx", "build", "--platform", PLATFORM,
+                    "--tag", tag, "--label", f"{REVISION_LABEL}={component}",
+                    "--output", "type=docker,dest=-", str(source / context),
+                ], stdout=stream, check=True)
+            images[name] = dict(revision=component, image=tag, archive_sha256=sha256(archive),
+                                image_id=inspect_image(archive, component, tag))
+        (staged / "release.env").write_text(selectors(images))
+        release = dict(schema=2, source_revision=revision, platform=PLATFORM, images=images,
+                       files={name: sha256(staged / name) for name in (*ASSETS, "release.env")})
         (staged / MANIFEST).write_text(json.dumps(release, indent=2) + "\n")
+        verify_bundle(staged)
         if output.exists() or output.is_symlink():
             raise ValueError("Release output already exists")
         staged.rename(output)
@@ -208,15 +267,25 @@ def main():
         command.add_argument("--revision", required=True)
     package.add_argument("--output", type=Path, required=True,
                          help="New bundle directory under an existing parent")
+    import runtime_deploy
+    runtime_deploy.add_commands(commands)
     plan = commands.add_parser("plan", help="Validate a staged Compose deployment without applying")
     plan.add_argument("--bundle", type=Path, required=True)
-    plan.add_argument("--profile", type=Path, required=True)
-    plan.add_argument("--compose-dir", type=Path, required=True)
-    plan.add_argument("--expect-current", required=True)
+    plan.add_argument("--profile", type=Path)
+    plan.add_argument("--site", type=Path)
+    plan.add_argument("--compose-dir", type=Path)
+    plan.add_argument("--expect-current")
     args = parser.parse_args()
 
     try:
+        if args.command not in ("check", "package") and not getattr(args, "profile", None):
+            if not args.site:
+                parser.error("--site is required for runtime operations")
+            print(json.dumps(runtime_deploy.operate(args, verify_bundle), indent=2))
+            return 0
         if args.command == "plan":
+            if not (args.compose_dir and args.expect_current):
+                parser.error("legacy plan requires --compose-dir and --expect-current")
             summary = plan_release(
                 args.bundle, args.profile, args.compose_dir.resolve(), args.expect_current,
             )
@@ -235,7 +304,7 @@ def main():
                 package_source(revision, source, args.output.absolute())
                 print(f"Release exported to {args.output}")
         return 0
-    except (OSError, ValueError, TypeError, KeyError, tarfile.TarError,
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, tarfile.TarError,
             subprocess.CalledProcessError) as error:
         print(f"release: {error}", file=sys.stderr)
         return 1

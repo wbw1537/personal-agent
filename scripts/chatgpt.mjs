@@ -2,10 +2,14 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 
 const [action = 'login', option] = process.argv.slice(2);
-const remote = (action, args = {}) => JSON.parse(execFileSync('ssh', [
-  '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-  'wbw1537@debian-notification.lan', 'sudo', '-n', 'docker', 'exec', '-i',
-  'homeview-agent-personal-agent-1', 'node', 'dist/chatgpt-admin.js',
+const container = process.env.PERSONAL_AGENT_CONTAINER ?? 'homeview-agent-personal-agent-1';
+if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(container)) throw Error('Invalid container name');
+const target = process.env.PERSONAL_AGENT_LOCAL === '1' ? ['docker'] : [
+  'ssh', '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+  'wbw1537@debian-notification.lan', 'sudo', '-n', 'docker',
+];
+const remote = (action, args = {}) => JSON.parse(execFileSync(target[0], [
+  ...target.slice(1), 'exec', '-i', container, 'node', 'dist/chatgpt-admin.js',
 ], { input: JSON.stringify({ action, ...args }), timeout: 90000, stdio: ['pipe', 'pipe', 'ignore'] }));
 
 async function main() {

@@ -1,0 +1,7 @@
+{
+  "models": {
+    "default": { "provider": "chatgpt", "model": "gpt-6.3-astra", "thinkingLevel": "high" },
+    "background": { "provider": "chatgpt", "model": "gpt-6-luna", "thinkingLevel": "high" }
+  },
+  "routes": { "text": "default", "trigger": "background", "subagent": "background" }
+}

@@ -1,0 +1,201 @@
+services:
+  personal-agent:
+    image: ${HOMEVIEW_AGENT_IMAGE:?Set the tested release image}
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [default, sandbox-ipc, knowledge-backend]
+    depends_on:
+      agent-sandbox: {condition: service_healthy}
+      knowledge-service: {condition: service_healthy}
+    stop_grace_period: 45s
+    ports:
+      - "127.0.0.1:${HOMEVIEW_PORT:-4180}:4180"
+    environment:
+      HOMEVIEW_AGENT_BIND: 0.0.0.0
+      HOMEVIEW_AGENT_MODE: ${HOMEVIEW_AGENT_MODE:-pi}
+      HOMEVIEW_ALLOWED_ORIGINS: ${HOMEVIEW_ALLOWED_ORIGINS:-}
+      HOMEVIEW_CONSOLE_AUTH_MODE: ${HOMEVIEW_CONSOLE_AUTH_MODE:-}
+      HOMEVIEW_PI_PROVIDER: ${HOMEVIEW_PI_PROVIDER:-deepseek}
+      HOMEVIEW_PI_MODEL: ${HOMEVIEW_PI_MODEL:-deepseek-flash}
+      HOMEVIEW_PI_MODELS: ${HOMEVIEW_PI_MODELS:-}
+      HOMEVIEW_PI_MODELS_FILE: /etc/homeview-agent/models.json
+      HOMEVIEW_CHATGPT_DIR: /var/lib/homeview-agent/chatgpt
+      HOMEVIEW_BROWSER_SOCKET: ${HOMEVIEW_BROWSER_SOCKET:-}
+      HOMEVIEW_SSE_TURN_TIMEOUT_MS: ${HOMEVIEW_SSE_TURN_TIMEOUT_MS:-180000}
+      HOMEVIEW_MCP_EMAIL_URL: ${HOMEVIEW_MCP_EMAIL_URL:-}
+      HOMEVIEW_MCP_EMAIL_TIMEOUT_SECONDS: "60"
+      HOMEVIEW_MCP_EMAIL_MAX_CONCURRENCY: "1"
+      HOMEVIEW_MCP_COLAB_URL: ${HOMEVIEW_MCP_COLAB_URL:-}
+      HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS: ${HOMEVIEW_MCP_COLAB_TIMEOUT_SECONDS:-120}
+      HOMEVIEW_MCP_KNOWLEDGE_URL: http://knowledge-service:4185/mcp
+      HOMEVIEW_RUNTIME_PROXY: http://egress-proxy:3128
+      HOMEVIEW_PI_ROUTES: ${HOMEVIEW_PI_ROUTES:-}
+      HOMEVIEW_PI_CONTEXT_WINDOW: ${HOMEVIEW_PI_CONTEXT_WINDOW:-}
+      HOMEVIEW_JSON_TURN_TIMEOUT_MS: ${HOMEVIEW_JSON_TURN_TIMEOUT_MS:-120000}
+      HOMEVIEW_SUBAGENT_TIMEOUT_MS: ${HOMEVIEW_SUBAGENT_TIMEOUT_MS:-180000}
+      HOMEVIEW_PI_SESSION_DIR: /var/lib/homeview-agent/sessions
+      HOMEVIEW_LIFECYCLE: ${HOMEVIEW_LIFECYCLE:-episode}
+      HOMEVIEW_DREAM_INTERVAL_MS: ${HOMEVIEW_DREAM_INTERVAL_MS:-3600000}
+      HOMEVIEW_EPISODE_IDLE_MS: ${HOMEVIEW_EPISODE_IDLE_MS:-1500000}
+      HOMEVIEW_DEFAULT_PRINCIPAL: ${HOMEVIEW_DEFAULT_PRINCIPAL:-wbw1537}
+      HOMEVIEW_TIMEZONE: ${HOMEVIEW_TIMEZONE:-Asia/Shanghai}
+      HOMEVIEW_MEMORY_DIR: /var/lib/homeview-agent/memory
+      HOMEVIEW_LANGFUSE_URL: ${HOMEVIEW_LANGFUSE_URL:-}
+      HOMEVIEW_MCP_HA_URL: ${HOMEVIEW_MCP_HA_URL:-}
+      HOMEVIEW_MCP_WINDMILL_URL: ${HOMEVIEW_MCP_WINDMILL_URL:-}
+      HOMEVIEW_MCP_CODEX_URL: ${HOMEVIEW_MCP_CODEX_URL:-}
+      HOMEVIEW_MCP_EXPOSURE: ${HOMEVIEW_MCP_EXPOSURE:-hybrid}
+      HOMEVIEW_SANDBOX_URL: http://agent-sandbox:4183
+      HOMEVIEW_WEB_SEARCH_PROVIDER: ${HOMEVIEW_WEB_SEARCH_PROVIDER:-}
+      HOMEVIEW_WEB_SEARCH_URL: ${HOMEVIEW_WEB_SEARCH_URL:-}
+      HOMEVIEW_VOICE_GATEWAY_URL: ${HOMEVIEW_VOICE_GATEWAY_URL:-}
+      CREDENTIALS_DIRECTORY: /run/agent-secrets
+    volumes:
+      - type: bind
+        source: ./models.json
+        target: /etc/homeview-agent/models.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOMEVIEW_BROWSER_PATH:-./browser}
+        target: /run/browser
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOMEVIEW_AGENT_STATE_PATH:-./data/agent}
+        target: /var/lib/homeview-agent
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOMEVIEW_AGENT_SECRETS_PATH:-./secrets/agent}
+        target: /run/agent-secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4180/healthz').then(r=>{if(!r.ok)process.exitCode=1}).catch(()=>{process.exitCode=1})"]
+      start_period: 15s
+      start_interval: 2s
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  agent-sandbox:
+    image: ${HOMEVIEW_SANDBOX_IMAGE:?Set the tested sandbox image}
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    user: "10003:10003"
+    networks: [sandbox-ipc]
+    depends_on:
+      egress-proxy: {condition: service_healthy}
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp:size=64m]
+    volumes:
+      - type: bind
+        source: ${HOMEVIEW_WORKSPACE_PATH:-./data/workspace}
+        target: /workspace
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOMEVIEW_SANDBOX_SECRETS_PATH:-./secrets/sandbox}
+        target: /run/sandbox-secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      NO_PROXY: agent-browser,egress-proxy,agent-sandbox,127.0.0.1,localhost
+      no_proxy: agent-browser,egress-proxy,agent-sandbox,127.0.0.1,localhost
+      HOME: /workspace
+      TMPDIR: /tmp
+      HTTP_PROXY: http://egress-proxy:3128
+      HTTPS_PROXY: http://egress-proxy:3128
+    cpus: 1.0
+    mem_limit: 512m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4183/healthz').then(r=>{if(!r.ok)process.exitCode=1}).catch(()=>{process.exitCode=1})"]
+      start_period: 15s
+      start_interval: 2s
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  egress-proxy:
+    image: ${HOMEVIEW_EGRESS_PROXY_IMAGE:?Set the tested egress proxy image}
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    user: "10004:10004"
+    networks: [sandbox-ipc, default]
+    environment:
+      EGRESS_PROXY_ALLOW_FAKE_IP: ${EGRESS_PROXY_ALLOW_FAKE_IP:-0}
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp]
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3128/healthz').then(r=>{if(!r.ok)process.exitCode=1}).catch(()=>{process.exitCode=1})"]
+      start_period: 15s
+      start_interval: 2s
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  knowledge-service:
+    image: ${KNOWLEDGE_SERVICE_IMAGE:?Set the tested release image}
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    user: "10006:10006"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: ["serve", "--transport", "http", "--host", "0.0.0.0", "--port", "4185"]
+    environment:
+      KNOWLEDGE_DATA_DIR: /var/lib/knowledge-service
+      KNOWLEDGE_BEARER_TOKEN_FILE: /run/knowledge-secrets/http-bearer.token
+    networks: [knowledge-backend]
+    volumes:
+      - type: bind
+        source: ${KNOWLEDGE_DATA_PATH:-./data/knowledge}
+        target: /var/lib/knowledge-service
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${KNOWLEDGE_SECRETS_PATH:-./secrets/knowledge}
+        target: /run/knowledge-secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs: [/tmp]
+    cpus: 0.5
+    mem_limit: 192m
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; r=urllib.request.urlopen(\"http://127.0.0.1:4185/healthz\", timeout=3); assert r.status==200"]
+      start_period: 15s
+      start_interval: 2s
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+networks:
+  knowledge-backend:
+    internal: true
+  sandbox-ipc:
+    internal: true
