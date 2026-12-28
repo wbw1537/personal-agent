@@ -110,6 +110,13 @@ def _pack(name, root, archive, exclude=None):
             if member.issym():
                 if _database(name, path):
                     raise ValueError("SQLite database must be a regular file")
+                # Translate sandbox-local absolute links without resolving them
+                # on the host. Validate the entire link graph before publishing.
+                if name == "workspace" and member.linkname.startswith("/workspace/"):
+                    target = member.linkname.removeprefix("/workspace/")
+                    if not target or target.startswith("/") or ".." in target.split("/"):
+                        raise ValueError("Unsafe workspace link")
+                    member.linkname = "../" * len(relative.parent.parts) + target
                 links[relative.parts] = member.linkname
             if member.isreg() or member.islnk():
                 info = path.lstat()

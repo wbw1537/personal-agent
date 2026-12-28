@@ -145,7 +145,9 @@ Restore takes a safety snapshot and stages verified data before replacing
 any root. Use `--only agent`, `--only workspace` or `--only knowledge`
 only for a deliberate selective recovery. Check links between state, Notes
 and graph afterwards. Agent and graph SQLite checks run on private copies
-with sidecars. Workspace files are opaque. Unsafe links, special files
+with sidecars. Workspace files are opaque. Sandbox links rooted at
+`/workspace/` become validated relative links in the archive. Originals
+are left untouched. Unsafe links, special files
 and nested roots fail closed. Keep enough free space for both the safety
 copy and staged restore. Rollback on ordinary file errors cannot provide
 power-loss atomicity across three directories. For one bad graph mutation

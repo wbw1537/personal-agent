@@ -113,12 +113,25 @@ class RuntimeSnapshotTests(unittest.TestCase):
         with closing(sqlite3.connect(self.roots["agent"] / wal.name)) as db:
             self.assertEqual(db.execute("SELECT title FROM records").fetchone(), ("photography",))
 
+    def test_sandbox_absolute_link_is_stored_as_a_portable_relative_link(self):
+        root = self.roots["workspace"]
+        (root / "bin").mkdir()
+        link = root / "bin" / "pwtool"
+        link.symlink_to("/workspace/bin/pwtool.mjs")
+        (root / "bin" / "pwtool.mjs").write_text("tool")
+        snapshot.backup(self.roots, self.snapshot)
+        self.assertEqual(str(link.readlink()), "/workspace/bin/pwtool.mjs")
+        snapshot.restore(self.roots, self.snapshot)
+        self.assertFalse(link.readlink().is_absolute())
+        self.assertEqual(link.read_text(), "tool")
+
     def test_absolute_or_indirect_escaping_links_and_special_files_abort(self):
         root = self.roots["workspace"]
         (root / "inside").mkdir()
         (root / "inside" / "up").symlink_to("..")
         bad = root / "bad"
-        for target in ["/etc/passwd", "../agent", "inside/up/../agent", "bad"]:
+        for target in ["/etc/passwd", "../agent", "inside/up/../agent", "bad",
+                       "/workspace/../agent", "/workspace//etc/passwd", "/workspace/bad"]:
             with self.subTest(target=target):
                 bad.symlink_to(target)
                 with self.assertRaises(ValueError):
