@@ -52,6 +52,7 @@ def check_source(source):
         ("run", "check"),
         ("exec", "--offline", "--", "tsx", "--test", "--test-concurrency=3", "tests/*.test.ts"),
         ("run", "build"),
+        ("run", "build:fixture"),
         ("--prefix", "web", "ci"),
         ("run", "check:web"),
         ("--prefix", "web", "test"),
@@ -88,6 +89,25 @@ def inspect_image(path, revision, tag=None):
     if config["config"]["Labels"][REVISION_LABEL] != revision:
         raise ValueError("Image archive label does not match its source revision")
     return "sha256:" + hashlib.sha256(raw_config).hexdigest()
+
+
+def manifest_id(path, image_id):
+    # The containerd image store reports the distribution manifest digest,
+    # whereas classic Docker reports the digest of its configuration blob.
+    with tarfile.open(path, "r:") as archive:
+        if "index.json" not in archive.getnames():
+            return image_id
+        index, _ = archive_json(archive, "index.json")
+        descriptors = index["manifests"]
+        if len(descriptors) != 1:
+            raise ValueError("Expected one distribution manifest")
+        digest = descriptors[0]["digest"]
+        if not re.fullmatch("sha256:[0-9a-f]{64}", digest):
+            raise ValueError("Invalid manifest digest")
+        body, raw = archive_json(archive, "blobs/sha256/" + digest[7:])
+        if "sha256:" + hashlib.sha256(raw).hexdigest() != digest or body["config"]["digest"] != image_id:
+            raise ValueError("Distribution manifest does not reference the verified image")
+        return digest
 
 
 def verify_bundle(bundle):
@@ -191,7 +211,7 @@ SERVICES = {
     "egress-proxy": ("HOMEVIEW_EGRESS_PROXY_IMAGE", "homeview-egress-proxy", "sandbox/egress-proxy"),
     "knowledge-service": ("KNOWLEDGE_SERVICE_IMAGE", "knowledge-service", "services/knowledge"),
 }
-ASSETS = ("compose.yaml", "deploy/site.env.example", "deploy/models.example.json",
+ASSETS = ("compose.yaml", "docs/runtime-release.md", "deploy/site.env.example", "deploy/models.example.json",
           "deploy/networks.example.json", "scripts/release.py", "scripts/runtime_deploy.py",
           "scripts/runtime_snapshot.py", "scripts/chatgpt.mjs")
 
@@ -218,12 +238,17 @@ def verify_runtime(bundle, release):
             raise ValueError(f"Archive SHA-256 mismatch for {name}")
         if inspect_image(archive, revision, item["image"]) != item["image_id"]:
             raise ValueError(f"Image digest mismatch for {name}")
+        if manifest_id(archive, item["image_id"]) != item.get("manifest_id", item["image_id"]):
+            raise ValueError(f"Manifest digest mismatch for {name}")
     if (bundle / "release.env").read_text() != selectors(release["images"]):
         raise ValueError("Compose image selectors do not match manifest")
     return release
 
 
-def package_source(revision, source, output):
+def package_source(revision, source, output, reuse=None):
+    prior = verify_bundle(reuse) if reuse else None
+    if prior and prior["schema"] != 2:
+        raise ValueError("Image reuse requires a complete runtime bundle")
     with tempfile.TemporaryDirectory(prefix=".release-", dir=output.parent) as temp:
         staged = Path(temp) / "bundle"
         for path in ASSETS:
@@ -240,6 +265,10 @@ def package_source(revision, source, output):
             ).strip()
             tag = f"{repo}:{component}"
             archive = staged / f"{name}.tar"
+            if prior and prior["images"][name]["revision"] == component:
+                images[name] = prior["images"][name]
+                shutil.copyfile(reuse / archive.name, archive)
+                continue
             with archive.open("wb") as stream:
                 subprocess.run([
                     "docker", "buildx", "build", "--platform", PLATFORM,
@@ -248,6 +277,7 @@ def package_source(revision, source, output):
                 ], stdout=stream, check=True)
             images[name] = dict(revision=component, image=tag, archive_sha256=sha256(archive),
                                 image_id=inspect_image(archive, component, tag))
+            images[name]["manifest_id"] = manifest_id(archive, images[name]["image_id"])
         (staged / "release.env").write_text(selectors(images))
         release = dict(schema=2, source_revision=revision, platform=PLATFORM, images=images,
                        files={name: sha256(staged / name) for name in (*ASSETS, "release.env")})
@@ -265,6 +295,7 @@ def main():
     package = commands.add_parser("package", help="Check and export a Linux amd64 release")
     for command in (check, package):
         command.add_argument("--revision", required=True)
+    package.add_argument("--reuse", type=Path, help="Reuse verified unchanged images from a previous bundle")
     package.add_argument("--output", type=Path, required=True,
                          help="New bundle directory under an existing parent")
     import runtime_deploy
@@ -279,7 +310,7 @@ def main():
 
     try:
         if args.command not in ("check", "package") and not getattr(args, "profile", None):
-            if not args.site:
+            if args.command != "snapshot-legacy" and not args.site:
                 parser.error("--site is required for runtime operations")
             print(json.dumps(runtime_deploy.operate(args, verify_bundle), indent=2))
             return 0
@@ -301,7 +332,7 @@ def main():
             print(f"Checking Personal Agent {revision}", flush=True)
             check_source(source)
             if args.command == "package":
-                package_source(revision, source, args.output.absolute())
+                package_source(revision, source, args.output.absolute(), args.reuse)
                 print(f"Release exported to {args.output}")
         return 0
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, tarfile.TarError,

@@ -410,6 +410,17 @@ parent, a queued correction, multiple principals and a failed delivery.
 All tasks should run on one default while independent reviews, parallel
 work, tool restrictions, delivery and scheduling continue to work.
 
+## Maintenance admission
+
+A local deployment can stop the Agent only after an authenticated loopback
+request acquires a short pause. Check active and queued mailbox lanes and
+running Pi work including detached subagents on the same event-loop tick.
+Refuse the request while busy. Reject new turns and mailbox jobs during the
+pause. Release it after 30 seconds if the operator did not stop the service.
+The [maintenance fixture](../tests/streaming.test.ts) covers these boundaries.
+Only after all writers stop can a [snapshot](runtime-release.md#recovery)
+capture the three storage roots.
+
 ## Migration notes
 
 [HTTP admission](../src/http.ts) derives foreground access from the existing

@@ -18,13 +18,12 @@ The decision record covers migration and regression scenarios across callers.
 
 | Repository | Active branch | Owns | Connects to |
 | --- | --- | --- | --- |
-| [wbw1537/personal-agent](https://github.com/wbw1537/personal-agent) | [`main`](https://github.com/wbw1537/personal-agent/tree/main) | Pi SDK loop, multi-model routing, principal mailbox, episodes/memory, automation, Web Console SPA, `@homeview/a2ui-kit`, `agent-sandbox` and `egress-proxy` | Its client channels, Voice Gateway, model/search providers, MCP servers and sandbox/browser |
+| [wbw1537/personal-agent](https://github.com/wbw1537/personal-agent) | [`main`](https://github.com/wbw1537/personal-agent/tree/main) | Pi SDK loop, multi-model routing, principal mailbox, episodes/memory, automation, Web Console SPA, `@homeview/a2ui-kit`, `agent-sandbox`, `egress-proxy` and [Knowledge Service](services/knowledge/) | Its client channels, Voice Gateway, model/search providers, MCP servers and sandbox/browser |
 | [wbw1537/homeview](https://github.com/wbw1537/homeview) | [`codex/homeview-p1`](https://github.com/wbw1537/homeview/tree/codex/homeview-p1) | Vue kiosk, local Surface Runtime, pinned Live XML scenes, A2UI v1.0 overlays, device state and audio playback | Personal Agent for turns, speech and proactive events (`audioRef`); optional local bindings for Home Assistant and Navidrome |
 | [wbw1537/voice-gateway](https://github.com/wbw1537/voice-gateway) | [`main`](https://github.com/wbw1537/voice-gateway) | Stateless speech transcription and synthesis, cloud/local provider selection (OpenRouter Qwen + SenseVoice/Kokoro fallback) and bounded queues | Personal Agent's audio proxy and configured cloud or local speech engines |
-| [wbw1537/knowledge-service](https://github.com/wbw1537/knowledge-service) | [`main`](https://github.com/wbw1537/knowledge-service) | Durable multi-domain SQLite+FTS5 graph, schema/secret validation and append-only `mutations.jsonl` rollback history | Personal Agent via MCP (sole runtime writer) |
 | [wbw1537/worker-orchestrator-mcp](https://github.com/wbw1537/worker-orchestrator-mcp) | [`main`](https://github.com/wbw1537/worker-orchestrator-mcp) | Durable multi-backend job execution (`codex`, `agy`, `pi`), SQLite task store and completion/approval webhooks | Personal Agent via MCP and [worker callbacks](README.md#worker-returns), plus remote Codex/AGY/Pi worker endpoints |
 | [wbw1537/astrbot_plugin_personal_agent_bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | [`main`](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | Persona-scoped channel routing, SSE streaming turn forwarding, voice transcription and `?channel=astrbot` L3 proactive delivery | Personal Agent via authenticated HTTPS and SSE |
-| [wbw1537/My_Server](https://github.com/wbw1537/My_Server) *(private)* | [`main`](https://github.com/wbw1537/My_Server) | Homelab deployment overlays, Nginx TLS ingress, [`homeview-wake`](https://github.com/wbw1537/My_Server/tree/main/services/nodedeck/wake), [`agent-browser`](https://github.com/wbw1537/My_Server/tree/main/services/agent-browser), [`colab-mcp-proxy`](https://github.com/wbw1537/My_Server/tree/main/services/colab-mcp-proxy), [`email-mcp`](https://github.com/wbw1537/My_Server/tree/main/services/email-mcp), [`agy-acp-bridge`](https://github.com/wbw1537/My_Server/tree/main/services/agy-acp-bridge), [`pi-worker`](https://github.com/wbw1537/My_Server/tree/main/services/pi-worker), Windmill/HA triggers, `homelab-cc-agent` and change history | NodeDeck, `debian-notification` and `fedora-dev` installations |
+| [wbw1537/My_Server](https://github.com/wbw1537/My_Server) *(private)* | [`main`](https://github.com/wbw1537/My_Server) | Site configuration, Nginx TLS ingress, [`homeview-wake`](https://github.com/wbw1537/My_Server/tree/main/services/nodedeck/wake), [`agent-browser`](https://github.com/wbw1537/My_Server/tree/main/services/agent-browser), [`colab-mcp-proxy`](https://github.com/wbw1537/My_Server/tree/main/services/colab-mcp-proxy), [`email-mcp`](https://github.com/wbw1537/My_Server/tree/main/services/email-mcp), [`agy-acp-bridge`](https://github.com/wbw1537/My_Server/tree/main/services/agy-acp-bridge), [`pi-worker`](https://github.com/wbw1537/My_Server/tree/main/services/pi-worker), Windmill/HA triggers, `homelab-cc-agent` and change history | NodeDeck, `debian-notification` and `fedora-dev` installations |
 
 Branch from `main` for Agent changes and merge back after validation.
 Use the operations index
@@ -32,6 +31,21 @@ to resolve the exact source revision for a deployed service. Public default
 branches and homelab release revisions can differ. In a local checkout, the
 Agent, Voice Gateway and Worker Orchestrator may appear as `homeview-agent`,
 `homeview-voice-gateway` and `codex-orchestrator-mcp`.
+
+## Release ownership
+
+One [Compose definition](compose.yaml) and [release CLI](scripts/release.py)
+cover the Agent with the bundled Console, sandbox, egress proxy and
+[Knowledge Service](services/knowledge/README.md). Each image has its own build
+context and runs under a separate UID. Only the Agent joins both private
+networks. The sandbox cannot mount the graph or Agent state. The graph owns
+validation, SQLite + FTS5 and its append-only mutation history. Keep MCP
+authorization and reader/writer scopes intact when changing packaging.
+
+The site owns credentials, external network names, model enrollment, storage
+and ingress. See [installation and recovery](docs/runtime-release.md) before
+moving an existing writer. For legacy installations the operations index still
+identifies the active Compose project and last accepted release.
 
 ## Contracts and change routing
 
@@ -58,7 +72,7 @@ preserves Pi image blocks and distinguishes commentary from the final answer.
 Surface IDs identify delivery targets. Agent principals identify conversation
 and memory ownership.
 
-When deployed with the sandbox and browser overlays, `agent-sandbox` executes
+With optional browser access, `agent-sandbox` executes
 `bash` commands behind the SSRF-filtering `egress-proxy` and can attach via
 Playwright CLI to the isolated Chrome CDP relay (`agent-browser`). Built-in
 `web_search` uses DeepSeek Search (or configured AnySearch/JSON providers).

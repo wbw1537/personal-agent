@@ -15,7 +15,7 @@ import tempfile
 ROOTS = frozenset({"agent", "workspace", "knowledge"})
 
 
-def _paths(roots, snapshot, saving):
+def _paths(roots, snapshot, saving, legacy=False):
     if not roots or not roots.keys() <= ROOTS or (saving and roots.keys() != ROOTS):
         raise ValueError("Expected agent, workspace and knowledge, or a nonempty subset for restore")
     paths = [snapshot, *roots.values()]
@@ -25,7 +25,9 @@ def _paths(roots, snapshot, saving):
             raise ValueError("Use absolute, canonical directory paths")
         if path.is_symlink() or (path.exists() and not path.is_dir()):
             raise ValueError("Snapshot and storage roots must be real directories")
-        if any(other.is_relative_to(path) for other in paths if other != path):
+        nested = [other for other in paths if other != path and other.is_relative_to(path)]
+        if nested and not (legacy and path == roots["agent"] and nested == [path / "workspace"]
+                           and roots["workspace"] == path / "workspace"):
             raise ValueError("Nested storage and snapshot paths are unsafe")
     if len(set(paths)) != len(paths):
         raise ValueError("Duplicate storage or snapshot path")
@@ -96,7 +98,7 @@ def _database(name, path):
     return name != "workspace" and path.suffix.lower() in {".sqlite3", ".sqlite", ".db"}
 
 
-def _pack(name, root, archive):
+def _pack(name, root, archive, exclude=None):
     links = {}
     hardlinks = {}
     with tarfile.open(archive, "x:", dereference=False) as tar:
@@ -123,7 +125,8 @@ def _pack(name, root, archive):
                 tar.addfile(member)
             if member.isdir():
                 for child in sorted(path.iterdir()):
-                    visit(child)
+                    if child != exclude:
+                        visit(child)
 
         visit(root)
         if any(hardlinks.values()):
@@ -131,15 +134,15 @@ def _pack(name, root, archive):
         _check_links(links)
 
 
-def backup(roots: dict[str, Path], destination: Path) -> None:
+def backup(roots: dict[str, Path], destination: Path, *, legacy=False) -> None:
     """Publish a new private three-root snapshot only after all checks pass."""
-    _paths(roots, destination, True)
+    _paths(roots, destination, True, legacy)
     stage = Path(tempfile.mkdtemp(prefix=".snapshot-", dir=destination.parent))
     try:
         hashes = {}
         for name, root in roots.items():
             archive = stage / f"{name}.tar"
-            _pack(name, root, archive)
+            _pack(name, root, archive, roots["workspace"] if legacy and name == "agent" else None)
             archive.chmod(0o600)
             hashes[name] = _digest(archive)
         manifest = stage / "manifest.json"

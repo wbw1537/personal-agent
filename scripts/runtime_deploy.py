@@ -45,6 +45,9 @@ if (session) await fetch(process.env.HOMEVIEW_MCP_KNOWLEDGE_URL, {method:'DELETE
 
 
 def add_commands(commands):
+    legacy = commands.add_parser("snapshot-legacy", help="Export stopped, nested Debian data to a new snapshot")
+    for flag in ("agent", "knowledge", "output"):
+        legacy.add_argument("--" + flag, type=Path, required=True)
     for name in ("init", "apply", "backup", "restore", "rollback"):
         cmd = commands.add_parser(name)
         cmd.add_argument("--site", type=Path, required=True)
@@ -52,6 +55,7 @@ def add_commands(commands):
             cmd.add_argument("--project", default="homeview-agent")
         if name == "apply":
             cmd.add_argument("--bundle", type=Path, required=True)
+            cmd.add_argument("--snapshot", type=Path, help="Restore all data before a first start")
         if name in ("apply", "rollback"):
             cmd.add_argument("--expect-current", required=True, help="Installed revision, or 'none' for first install")
         if name == "restore":
@@ -103,7 +107,10 @@ def render(site, bundle, directory):
     # Preserve environment expressions. Never persist interpolated secrets.
     source = (bundle / "compose.yaml").read_text()
     if (site / "networks.json").exists():
-        import yaml
+        try:
+            import yaml
+        except ModuleNotFoundError as err:
+            raise ValueError("Install PyYAML for optional external network attachments") from err
         doc = yaml.safe_load(source)
         attachments = json.loads((site / "networks.json").read_text())
         for service, networks in attachments.items():
@@ -120,6 +127,21 @@ def render(site, bundle, directory):
     for name in ("release.env", "release.json"):
         shutil.copyfile(bundle / name, directory / name)
     shutil.copyfile(site / "site.env", directory / "site.env")
+
+
+def check_offline(roots):
+    # Account for the previous standalone Knowledge project, or another
+    # Compose project still writing through a parent or child bind mount.
+    ids = docker("ps", "-q").split()
+    if ids:
+        mounts = docker("inspect", "--format", "{{json .Mounts}}", *ids)
+        for line in mounts.splitlines():
+            for mount in json.loads(line):
+                if mount.get("Type") != "bind" or not mount["RW"]:
+                    continue
+                src = Path(mount["Source"]).resolve()
+                if any(root.is_relative_to(src) or src.is_relative_to(root) for root in roots.values()):
+                    raise ValueError("A running container still has writable access to runtime data")
 
 
 class Stack:
@@ -163,7 +185,11 @@ class Stack:
         return live
 
     def check_live(self):
-        if self.inspect() != {s: item["image_id"] for s, item in self.images.items()}:
+        live = self.inspect()
+        if live.keys() != self.images.keys() or any(
+            live[name] not in (entry["image_id"], entry.get("manifest_id", entry["image_id"]))
+            for name, entry in self.images.items()
+        ):
             raise ValueError("Live project differs from the installed release")
 
     def check_images(self, bundle=None):
@@ -173,7 +199,7 @@ class Stack:
             if not found and bundle:
                 docker("load", "--input", str(bundle / f"{service}.tar"))
                 found = docker("image", "inspect", "-f", "{{.Id}}", tag)
-            if found != entry["image_id"]:
+            if found not in (entry["image_id"], entry.get("manifest_id", entry["image_id"])):
                 raise ValueError(f"Missing or conflicting immutable image for {service}")
 
     def probe(self, script):
@@ -218,30 +244,43 @@ def switch(site, current, target, action, snapshot=None, only=None):
     if current:
         current.pause()
     safety = site / "snapshots" / f"{time.time_ns()}-{current.revision if current else 'initial'}"
+    starting = False
     try:
         if current:
             current.stop()
+        check_offline(target.roots)
         runtime_snapshot.backup(target.roots, safety)
-        if action == "restore":
+        if snapshot is not None:
             roots = {only: target.roots[only]} if only else target.roots
             runtime_snapshot.restore(roots, snapshot)
+        starting = True
         target.up()
         if action in ("apply", "rollback"):
             activate(site, target, current)
-    except BaseException as error:
+    except BaseException:
         # Preserve state written after start. Never silently rewind messages or OAuth credentials.
         if current:
             current.up()
-        elif action == "apply":
+        elif action == "apply" and starting:
             docker(*target.command, "down")  # First install had no previous containers or named volumes.
-        raise error
+        raise
     return {"revision": target.revision, "snapshot": str(safety)}
 
 
 def operate(args, verify):
-    site = args.site.resolve()
     action = args.command
+    if action == "snapshot-legacy":
+        agent = args.agent.absolute()
+        roots = {"agent": agent, "workspace": agent / "workspace", "knowledge": args.knowledge.absolute()}
+        if not (roots["knowledge"] / "knowledge.sqlite3").is_file() or not (agent / "memory").is_dir():
+            raise ValueError("Missing legacy graph or Agent memory directory")
+        check_offline(roots)
+        runtime_snapshot.backup(roots, args.output.absolute(), legacy=True)
+        return {"snapshot": str(args.output.absolute())}
+    site = args.site.resolve()
     if action == "init":
+        if args.site.absolute() != site:
+            raise ValueError("Use a canonical site path without symlinks")
         return initialize(site, args.project)
     if action == "plan":
         release = verify(args.bundle)
@@ -273,9 +312,12 @@ def operate(args, verify):
             directory = Path(tempfile.mkdtemp(prefix=release["source_revision"] + "-", dir=site / "releases"))
             render(site, args.bundle, directory)
             target = Stack(site, directory)
+            if current and getattr(args, "snapshot", None):
+                raise ValueError("Use restore for an existing installation")
             if not current and target.inspect():
                 raise ValueError("Existing Compose project requires an explicit migration")
             if current and current.fingerprint == target.fingerprint:
+                shutil.rmtree(directory)
                 return {"revision": current.revision, "unchanged": True}
             target.check_images(args.bundle)
         if action == "rollback":
@@ -283,5 +325,5 @@ def operate(args, verify):
             target.check_images()
         if current and current.roots != target.roots:
             raise ValueError("Storage moves require an offline migration")
-        snapshot = args.snapshot.absolute() if action == "restore" else None
+        snapshot = args.snapshot.absolute() if getattr(args, "snapshot", None) else None
         return switch(site, current, target, action, snapshot, getattr(args, "only", None))

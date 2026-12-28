@@ -24,13 +24,12 @@ Use the deployed commit recorded in the operations index for production diagnost
 
 | Repository | Active branch | Role |
 | --- | --- | --- |
-| [wbw1537/personal-agent](https://github.com/wbw1537/personal-agent) | [`main`](https://github.com/wbw1537/personal-agent/tree/main) | This repository: Pi SDK agent, Web Console SPA, `@homeview/a2ui-kit`, `agent-sandbox` and `egress-proxy` |
+| [wbw1537/personal-agent](https://github.com/wbw1537/personal-agent) | [`main`](https://github.com/wbw1537/personal-agent/tree/main) | This repository: Pi SDK agent, Web Console SPA, `@homeview/a2ui-kit`, `agent-sandbox`, `egress-proxy` and [Knowledge Service](services/knowledge/) |
 | [wbw1537/homeview](https://github.com/wbw1537/homeview) | [`codex/homeview-p1`](https://github.com/wbw1537/homeview/tree/codex/homeview-p1) | Vue kiosk, local Surface Runtime, pinned Live XML scenes, A2UI v1.0 overlays and audio playback |
 | [wbw1537/voice-gateway](https://github.com/wbw1537/voice-gateway) | [`main`](https://github.com/wbw1537/voice-gateway) | Stateless STT/TTS gateway (OpenRouter Qwen cloud speech with SenseVoice/Kokoro local fallback) |
-| [wbw1537/knowledge-service](https://github.com/wbw1537/knowledge-service) | [`main`](https://github.com/wbw1537/knowledge-service) | Self-hosted multi-domain SQLite+FTS5 semantic knowledge graph MCP server |
 | [wbw1537/worker-orchestrator-mcp](https://github.com/wbw1537/worker-orchestrator-mcp) | [`main`](https://github.com/wbw1537/worker-orchestrator-mcp) | Multi-backend coding worker MCP (`codex`, `agy`, `pi`) with SQLite task store and webhooks |
 | [wbw1537/astrbot_plugin_personal_agent_bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | [`main`](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | AstrBot plugin bridging selected personas to Personal Agent turns and L3 proactive notifications |
-| [wbw1537/My_Server](https://github.com/wbw1537/My_Server) *(private)* | [`main`](https://github.com/wbw1537/My_Server) | Homelab deployment overlays, Nginx ingress, `homeview-wake`, `agent-browser`, `colab-mcp-proxy`, `email-mcp`, `agy-acp-bridge`, `pi-worker`, Windmill/HA triggers and operations runbooks |
+| [wbw1537/My_Server](https://github.com/wbw1537/My_Server) *(private)* | [`main`](https://github.com/wbw1537/My_Server) | Site configuration, Nginx ingress, `homeview-wake`, `agent-browser`, `colab-mcp-proxy`, `email-mcp`, `agy-acp-bridge`, `pi-worker`, Windmill/HA triggers and operations runbooks |
 
 ## Run
 
@@ -558,9 +557,9 @@ returns delivery metadata only. Use `worker_task` for the actual result.
 See the [memory contract](docs/memory.md) for what the Agent keeps in
 context, how it finds older material and how to verify changes. To make
 all five sources available across restarts, persist the session and memory
-directories, mount the [sandbox workspace](deploy/debian-phase2.compose.yml)
+directories, mount the [sandbox workspace](compose.yaml)
 including `/workspace/memory/`, and configure [Knowledge MCP](#tools-and-mcp)
-with a durable [Knowledge Service](https://github.com/wbw1537/knowledge-service).
+with a durable [Knowledge Service](services/knowledge/README.md).
 Include all three storage locations in recovery planning.
 
 [Recall and Dreaming](docs/memory.md#recall-and-dreaming) use the configured
@@ -627,70 +626,29 @@ token usage, timing and redacted tool arguments asynchronously.
 
 ## Package the Debian service
 
-The [Dockerfile](Dockerfile) builds the real Pi entrypoint. The
-[Debian Compose template](deploy/debian-notification.compose.yml) publishes
-only host loopback `127.0.0.1:4180`. Use the exact tested image and provision
-the two bind directories before applying the template. The process runs as
-UID/GID 10001. Its session parent must be writable only by that identity.
-The credential directory is read-only in the container. Mount only the
-service's own credential files and grant the process read access to them.
-
-With `CREDENTIALS_DIRECTORY`, the process reads `homeview-agent-token`,
-`homeview-pi-api-key` and the mounted tool credentials above.
-Environment-based credentials work for local testing. The base template is
-combined with the deployment overlays and the site release selector. The
-[private Nginx pilot template](deploy/debian-private-nginx.conf) documents the
-early text-only cutover. The [homelab ingress source](https://github.com/wbw1537/My_Server/blob/main/services/homeview-agent/nginx/homeview-agent-private.conf)
-provides the current Console, SSE, audio and trigger routes.
-
-Apply the Phase 2 overlay with the base template to add the sandbox and
-egress proxy. Set `HOMEVIEW_SANDBOX_IMAGE` and `HOMEVIEW_EGRESS_PROXY_IMAGE`
-to tested image references available locally. Provision the workspace for
-UID/GID 10003 and put only `sandbox-exec-token` in the sandbox credential
-directory. Match it to the agent's `homeview-sandbox-token`. The sandbox
-uses the internal network and the egress proxy for public HTTP and HTTPS.
-[Phase 2 overlay](deploy/debian-phase2.compose.yml)
-
-When [Worker Orchestrator MCP](https://github.com/wbw1537/worker-orchestrator-mcp)
-is deployed, add the Codex/worker overlay to join its internal network and set
-the MCP URL. `HOMEVIEW_CODEX_NETWORK` defaults to `homeview-codex-backend`.
-[Worker overlay template](deploy/debian-codex.compose.yml)
-
-The production homelab deployment stacks the base template with site-managed
-overlays (`voice`, `phase2`, `codex`, `colab`, `models`, `knowledge`, `email`,
-and `browser-cdp` for isolated Chrome CDP access from `agent-sandbox`) tracked
-in [My_Server `services/homeview-agent/deploy/`](https://github.com/wbw1537/My_Server/tree/main/services/homeview-agent/deploy).
-For the installed topology, active Compose overlay order, release identities
-and rollback instructions, use the [homelab operations index](https://github.com/wbw1537/My_Server/blob/main/OPERATIONS.md#debian-personal-agent). Individual rollout and acceptance records are linked there.
+Use the [runtime release guide](docs/runtime-release.md) for a clean install,
+migration from the previous overlays, backups and recovery. The root
+[compose.yaml](compose.yaml) includes the Agent, Console, sandbox, egress
+proxy and [Knowledge Service](services/knowledge/README.md). Only the Agent
+listens on host loopback. Provision ingress and optional external integrations
+at the site. Keep credentials and mutable data outside the bundle.
 
 ## Local release build and plan
 
-Use Python 3.11 or newer. `check` and `package` also need Git, tar, Node
-22.19 or newer, and npm. Packaging needs a Docker Buildx builder capable of
-exporting a single Linux amd64 image. The npm lockfiles control dependency
-installation. npm and the builder need their dependencies available from the
-cache or network.
+With Python 3.11+, Node 22.19+, npm, Git, Docker Compose and Buildx installed,
+prepare the [Knowledge test environment](services/knowledge/README.md#local-development).
+Run from a checkout containing the revision being packaged.
 
 ```sh
-python3 scripts/release.py check --revision HEAD
+export KNOWLEDGE_PYTHON="$PWD/services/knowledge/.venv/bin/python"
 python3 scripts/release.py package --revision HEAD --output /tmp/personal-agent-bundle
 ```
 
-`package` runs the same checks, tests and builds from an isolated export of
-the selected Git commit. It writes `image.tar` and `release.json` to a new
-directory after the build succeeds. The manifest records the source revision,
-platform, image tag, archive SHA-256 and image config digest. The build
-exports a loadable Docker archive directly. Published bundles are identified
-by the recorded digest as well as the commit-derived tag.
-
-`plan` only needs Python and the Docker Compose CLI. Pass the bundle, a site
-profile, the staged Compose directory and the reviewed current image tag.
-The command verifies the archive, compares the staged image selector with the
-reviewed baseline, and checks that Compose renders the proposed selector.
-It does not read live container state. See the
-[My_Server planning example](https://github.com/wbw1537/My_Server/blob/main/services/homeview-agent/deploy/README.md)
-for a complete local invocation. Run planner tests with
-`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_release.py`.
+The package command checks the exported commit before building a Linux amd64
+bundle. Run `check --revision HEAD` for tests alone. Use `plan --site SITE
+--bundle BUNDLE` for offline validation. The older `--profile`, `--compose-dir`
+and `--expect-current` planner is available for inspection of legacy Agent
+selectors only. It cannot migrate a service.
 
 ## Package the device demo
 

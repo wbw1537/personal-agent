@@ -6,22 +6,32 @@ on:
   pull_request:
 
 jobs:
-  test:
+  runtime:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
-      - run: npm ci
-      - run: npm run check
-      - run: npm run build
-      - run: npm run build:fixture
-      - run: npm test
-
-  docker:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: docker build -t personal-agent:ci .
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install './services/knowledge[test]'
+      - run: python scripts/release.py package --revision HEAD --output "$RUNNER_TEMP/runtime"
+      - name: Exercise the offline bundle on a disposable site
+        run: |
+          cd "$RUNNER_TEMP/runtime"
+          site="$RUNNER_TEMP/site"
+          sudo python3 scripts/release.py init --site "$site" --project pa-ci
+          sudo python3 scripts/release.py apply --site "$site" --bundle . --expect-current none
+          docker exec pa-ci-agent-sandbox-1 sh -c 'mkdir -p memory && echo before > memory/test.md'
+          sudo python3 scripts/release.py backup --site "$site" > "$RUNNER_TEMP/backup.json"
+          docker exec pa-ci-agent-sandbox-1 sh -c 'echo after > memory/test.md'
+          sudo python3 scripts/release.py restore --site "$site" --snapshot "$(jq -r .snapshot "$RUNNER_TEMP/backup.json")"
+          test "$(docker exec pa-ci-agent-sandbox-1 cat memory/test.md)" = before

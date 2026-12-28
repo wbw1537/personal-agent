@@ -8,8 +8,13 @@ For memory, prompts, episodes, compaction, sandbox or Knowledge MCP changes,
 read the [memory contract](docs/memory.md). Trace the affected reads, writes,
 permissions and recovery across core state, working state, Markdown Notes,
 the Knowledge Graph and history. Keep the contract, [model instructions](src/memory-prompts.ts)
-and relevant fixtures in sync. Check the external owner before changing a
-storage or tool boundary.
+and relevant fixtures in sync. Check [Knowledge Service](services/knowledge/AGENTS.md)
+and the sandbox together before changing a storage or tool boundary.
+
+Keep the four services in [compose.yaml](compose.yaml) and the [release
+guide](docs/runtime-release.md) synchronized. Test a new release with
+`python3 -B -m unittest discover -s tests -p 'test_*.py'` and the Knowledge
+fixtures. Keep site credentials and live data outside the repository.
 
 For channel, identity, Runtime, model or subagent changes, read the
 [design decisions and regression scenarios](docs/agent-design.md). Trace

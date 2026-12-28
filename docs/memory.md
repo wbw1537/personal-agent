@@ -12,8 +12,8 @@ carry the decisions into the running Agent.
 | --- | --- | --- |
 | `MEMORY.md` | Explicit, enduring identity, communication preferences and guardrails useful across conversations | Per-principal [state documents](../src/state-documents.ts). Foreground `update_state` can patch a bullet or consolidate the document. |
 | `WORKING.md` | The current whiteboard. Open promises, constraints and next actions take priority over recent topics and short references. | Same store. `update_working` replaces the whole document. Preserve unrelated open work. |
-| Markdown Notes | Project background, interests, low-frequency preferences, experience, decisions and their rationale | [Sandbox Bash](../src/sandbox.ts) under `/workspace/memory/`. Use the persistent [workspace mount](../deploy/debian-phase2.compose.yml). |
-| Knowledge Graph | Identifiable entities, aliases, attributes, relationships, intended topology and lifecycle facts | [Knowledge Service](https://github.com/wbw1537/knowledge-service) owns validation, persistence and mutation history. Use the exposed [Knowledge MCP tools](../src/mcp.ts). |
+| Markdown Notes | Project background, interests, low-frequency preferences, experience, decisions and their rationale | [Sandbox Bash](../src/sandbox.ts) under `/workspace/memory/`. Use the persistent [workspace mount](../compose.yaml). |
+| Knowledge Graph | Identifiable entities, aliases, attributes, relationships, intended topology and lifecycle facts | [Knowledge Service](../services/knowledge/README.md) owns validation, persistence and mutation history. Use the exposed [Knowledge MCP tools](../src/mcp.ts). |
 | Episode history | What was said, when, by whom and in what context | Pi session JSONL and [SQLite summaries and transcripts](../src/memory.ts). Use `history_search` to find evidence. |
 
 Store each fact in one primary place. Keep a short reference elsewhere when
@@ -105,7 +105,8 @@ whiteboard. The note remains searchable without a permanent core entry.
   them. A completed summary does not prove that a state proposal was applied.
 - State revisions protect against stale proposals. The SQLite journal covers
   local document writes only. Recover [Agent state and history](../README.md#memory-and-telemetry),
-  the workspace and the Knowledge Service separately. Check references after
+  the workspace and the Knowledge Service from one [coordinated snapshot](runtime-release.md#recovery).
+  A selective restore can leave references stale. Check references after
   restore. The Agent's last 20 document revisions cannot restore a sandbox note.
 
 ## Recall and Dreaming
@@ -193,7 +194,7 @@ track growth of core and working state separately from retrieved excerpts.
 
 Trace both discovery and direct access through the caller, tool scope,
 storage owner and next episode. Check [setup](../README.md#tools-and-mcp)
-and the external service contract when changing a mount or MCP schema.
+and the [graph contract](../services/knowledge/README.md) when changing a mount or MCP schema.
 
 | Scenario | Expected result |
 | --- | --- |
