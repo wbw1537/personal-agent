@@ -7,6 +7,7 @@ import { chmodSync, existsSync, lstatSync, unlinkSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { desktopFile, desktopStream } from './browser-desktop.js';
 import { browserCommand, type BrowserCommand } from './browser.js';
+import { computerBackend, desktopInput, type ComputerBackend } from './computer-use.js';
 
 type Page = { id: string; type: string; url: string };
 const host = '127.0.0.1';
@@ -49,7 +50,9 @@ async function withPage<T>(port: number, id: string, action: (send: Send) => Pro
   } finally { clearTimeout(timer); ws.close(); }
 }
 
-export function createBrowserRelay(port = 9222, auth?: string, desktopPort = 3000) {
+export function createBrowserRelay(port = 9222, auth?: string, desktopPort = 3000, backend?: ComputerBackend) {
+  const computer = backend && desktopInput(backend);
+  let pendingCdp = 0;
   const clients = new Set<Duplex>();
   const desktop = auth ? { host: '127.0.0.1' as const, auth, port: desktopPort } : undefined;
   let control: Duplex | undefined;
@@ -60,6 +63,12 @@ export function createBrowserRelay(port = 9222, auth?: string, desktopPort = 300
     const path = req.url ?? '';
     if (!/^\/json(?:[/?]|$)/.test(path) || !['GET','PUT'].includes(req.method ?? '')) return res.writeHead(404).end();
     if (locked() && path !== '/json/version') return res.writeHead(423).end();
+    if (computer?.busy && path !== '/json/version') return res.writeHead(409).end();
+    if (computer && path !== '/json/version') {
+      pendingCdp++;
+      res.once('close', () => { pendingCdp--; });
+      if (!['/json', '/json/list'].includes(path) || req.method !== 'GET') computer.invalidate();
+    }
     if (path !== '/json/version') activity = Date.now();
     const upstream = request({ host, port, path, method: req.method }, reply => {
       let data = '';
@@ -76,11 +85,12 @@ export function createBrowserRelay(port = 9222, auth?: string, desktopPort = 300
     upstream.end();
   });
   cdp.on('upgrade', (req, socket, head) => {
-    if (locked() || !/^\/devtools\/(browser|page)\/[\w-]+$/.test(req.url ?? '') || req.headers.upgrade?.toLowerCase() !== 'websocket') {
+    if (locked() || computer?.busy || !/^\/devtools\/(browser|page)\/[\w-]+$/.test(req.url ?? '') || req.headers.upgrade?.toLowerCase() !== 'websocket') {
       return socket.destroy();
     }
     // Only headless automation clients inside the sandbox network use this port.
     if (req.headers.origin || !req.headers['sec-websocket-key']) return socket.destroy();
+    computer?.invalidate();
     const client = socket;
     clients.add(client);
     activity = Date.now();
@@ -130,9 +140,11 @@ export function createBrowserRelay(port = 9222, auth?: string, desktopPort = 300
   let frames = 0;
   const api = createServer(async (req, res) => {
     if (desktop && (req.method === 'GET' || req.method === 'HEAD')) return desktopFile(req, res, desktop);
-    if (req.method !== 'POST' || req.url !== '/') return res.writeHead(404).end();
+    const input = req.url === '/computer-use' && computer;
+    if (req.method !== 'POST' || (req.url !== '/' && !input)) return res.writeHead(404).end('{}');
     if (frames >= 3) return res.writeHead(429).end('{}');
     frames++;
+    const stamp = generation;
     try {
       let body = '';
       req.setEncoding('utf8');
@@ -140,13 +152,24 @@ export function createBrowserRelay(port = 9222, auth?: string, desktopPort = 300
         body += part;
         if (body.length > 16_384) throw new Error();
       }
-      res.end(JSON.stringify(await preview(browserCommand.parse(JSON.parse(body)))));
+      if (input) {
+        if (locked() || stamp !== generation) return res.writeHead(423).end('{}');
+        if (clients.size || pendingCdp) return res.writeHead(409).end('{}');
+        const abort = new AbortController();
+        res.once('close', () => abort.abort());
+        if (res.destroyed) return;
+        const reply = await input.send(JSON.parse(body), abort.signal);
+        if (stamp !== generation) return res.writeHead(423).end('{}');
+        res.writeHead(reply.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+          .end(JSON.stringify(reply.data ?? {}));
+      } else res.end(JSON.stringify(await preview(browserCommand.parse(JSON.parse(body)))));
     } catch { res.writeHead(503).end('{}'); }
     finally { frames--; }
   });
   api.on('upgrade', (req, socket, head) => {
     if (!desktop || control) return socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n');
     control = socket;
+    computer?.invalidate();
     generation++;
     socket.once('close', () => { control = undefined; generation++; });
     desktopStream(req, socket, head, desktop, () => {
@@ -161,7 +184,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const path = '/run/browser/console.sock';
   if (existsSync(path) && lstatSync(path).isSocket()) unlinkSync(path);
   const { CUSTOM_USER, PASSWORD } = process.env;
-  const { api, cdp } = createBrowserRelay(9222, CUSTOM_USER && PASSWORD ? CUSTOM_USER + ':' + PASSWORD : undefined);
+  const { api, cdp } = createBrowserRelay(9222, CUSTOM_USER && PASSWORD ? CUSTOM_USER + ':' + PASSWORD : undefined,
+    3000, computerBackend(process.env));
   api.listen(path, () => chmodSync(path, 0o600));
   cdp.listen(9223, '0.0.0.0');
 }

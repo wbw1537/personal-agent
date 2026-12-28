@@ -6,13 +6,18 @@ export type BrowserCommand = z.infer<typeof browserCommand>;
 
 // The only peer is the isolated relay. Never forward URLs, cookies, CDP or headers.
 export function browserRequest(socketPath: string, command: BrowserCommand) {
+  return relayRequest(socketPath, '/', command);
+}
+
+export function relayRequest(socketPath: string, path: '/' | '/computer-use', command: object, signal?: AbortSignal) {
+  const deadline = AbortSignal.timeout(5500);
   return new Promise<{status: number; data: unknown}>((resolve, reject) => {
-    const req = request({ socketPath, path: '/', method: 'POST', signal: AbortSignal.timeout(5500) }, res => {
+    const req = request({ socketPath, path, method: 'POST', signal: signal ? AbortSignal.any([signal, deadline]) : deadline }, res => {
       const chunks: Buffer[] = [];
       let bytes = 0;
       res.on('error', reject);
       res.on('data', (chunk: Buffer) => {
-        if ((bytes += chunk.length) > 4_000_000) return res.destroy(new Error('Frame too large'));
+        if ((bytes += chunk.length) > (path === '/' ? 4_000_000 : 12_000_000)) return res.destroy(new Error('Frame too large'));
         chunks.push(chunk);
       });
       res.on('end', () => {

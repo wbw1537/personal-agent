@@ -594,3 +594,65 @@ test('Console bounds silent model retries and respects stop and partial output',
   assert.equal((await run(turn, AbortSignal.timeout(5000))).text, 'Result');
   assert.equal(calls, 4);
 });
+
+test('computer_use is owner-only and screen pixels reach only the current vision inference', async t => {
+  const root = await temporary(t);
+  const dir = join(root, 'chatgpt');
+  const account = await ChatGPT.open(dir, async () => Response.json(sample), identity);
+  await account.finish(callback(account));
+  const socket = join(root, 'browser.sock');
+  const data = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAC0lEQVR4nGNgQAYAAA4AAamRc7EAAAAASUVORK5CYII=';
+  const { createServer } = await import('node:http');
+  let shots = 0;
+  const relay = createServer((req, res) => {
+    assert.equal(req.url, '/computer-use');
+    shots++;
+    res.end(JSON.stringify({ data, width: 2, height: 2, frame: crypto.randomUUID() }));
+  });
+  await new Promise<void>(resolve => relay.listen(socket, resolve));
+  t.after(() => relay.close());
+  const local = globalThis.fetch;
+  t.after(() => { globalThis.fetch = local; });
+  const requests: any[] = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/models')) return Response.json({ models: [listed] });
+    requests.push(JSON.parse(String(init?.body)));
+    const takeShot = requests.length === 2;
+    const item = takeShot
+      ? { id: 'fc_test', call_id: 'call_test', type: 'function_call', name: 'computer_use', arguments: '{"action":"screenshot"}' }
+      : { id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] };
+    const events = [
+      { type: 'response.output_item.added', output_index: 0, item: { ...item, arguments: '', content: [] } },
+      { type: takeShot ? 'response.function_call_arguments.delta' : 'response.output_text.delta',
+        output_index: 0, delta: takeShot ? item.arguments : 'OK' },
+      { type: 'response.output_item.done', output_index: 0, item },
+      { type: 'response.completed', response: { id: 'resp_test', output: [item], status: 'completed' } },
+    ];
+    return new Response(events.map(e => 'data: ' + JSON.stringify(e) + '\n\n').join(''),
+      { headers: { 'Content-Type': 'text/event-stream' } });
+  };
+  const run = await piRunner({ HOMEVIEW_PI_MODELS: JSON.stringify({ models: {
+    heavy: { provider: 'chatgpt', model: astra, thinkingLevel: 'high' },
+  }, routes: { text: 'heavy' } }), HOMEVIEW_CHATGPT_DIR: dir,
+    HOMEVIEW_PI_SESSION_DIR: join(root, 'sessions'), HOMEVIEW_MEMORY_DIR: join(root, 'memory'),
+    HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_BROWSER_SOCKET: socket, HOMEVIEW_COMPUTER_USE: '1',
+    HOMEVIEW_DEFAULT_PRINCIPAL: 'owner' });
+  t.after(() => run.close?.());
+  const ask = (consoleAccess: boolean) => run({ version: 1, sessionId: 'web-console', principalId: 'owner',
+    request: 'chat', text: 'test', consoleAccess }, AbortSignal.timeout(6000));
+  await ask(false);
+  await ask(true);
+  await ask(false);
+  assert.equal(shots, 1);
+  assert.equal(requests.length, 4);
+  const tools = (i: number) => JSON.stringify([requests[i].tools,
+    requests[i].input.findLast((item: any) => item.type === 'additional_tools')]);
+  assert.doesNotMatch(tools(0), /computer_use/);
+  assert.match(tools(1), /mainland China/);
+  // Responses retains historical tool definitions and announces removals in a developer message.
+  assert.ok(requests[3].input.some((item: any) => item.role === 'developer'
+    && /no longer available[\s\S]*- computer_use/.test(item.content)));
+  assert.ok(JSON.stringify(requests[2].input).includes(data));
+  assert.ok(!JSON.stringify(requests[3].input).includes(data));
+  assert.ok(!(await readFile(join(root, 'sessions/owner.jsonl'), 'utf8')).includes(data));
+});

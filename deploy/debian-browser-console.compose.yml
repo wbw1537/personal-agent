@@ -3,6 +3,7 @@ services:
   personal-agent:
     environment:
       HOMEVIEW_BROWSER_SOCKET: /run/browser/console.sock
+      HOMEVIEW_COMPUTER_USE: ${HOMEVIEW_COMPUTER_USE:-0}
     volumes:
       - type: bind
         source: /run/homeview-browser

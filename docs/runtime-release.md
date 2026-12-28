@@ -93,6 +93,11 @@ HOMEVIEW_BROWSER_PATH=/run/homeview-browser
 HOMEVIEW_BROWSER_SOCKET=/run/browser/console.sock
 ```
 
+The optional [Computer Use integration](computer-use.md#configuration-and-recovery)
+defaults off. `HOMEVIEW_COMPUTER_USE=1` enables the Pi tool with the
+private browser socket. Only the standalone browser project holds the
+Pixelflux credentials. Keep the relay and Agent on matching releases.
+
 The site owns ingress, trusted origins, model enrollment, credentials
 and all optional integrations. Keep secrets out of Compose variables.
 The installed selection in `installed.json` points at copies of the Compose

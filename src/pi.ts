@@ -48,6 +48,7 @@ import { Resources } from './runtime.js';
 import { readDraft } from './runtime-files.js';
 import { ExternalMcp } from './runtime-mcp.js';
 import { sandboxToolFromEnv } from './sandbox.js';
+import { attachScreen, computerTool, type ComputerTurn } from './computer-tool.js';
 import { webSearchToolFromEnv } from './web-search.js';
 
 export { formatTurnEnvelope, resolvePrincipalId } from './turn.js';
@@ -146,9 +147,8 @@ function bootstrapMetricsOf(details: unknown): BootstrapMetrics | undefined {
   return r as unknown as BootstrapMetrics;
 }
 
-type Delivery = {
+type Delivery = ComputerTurn & {
   turn: Turn;
-  signal: AbortSignal;
   envelope: string;
   presentation: ReturnType<typeof resolveOutput>;
   output: Output;
@@ -860,6 +860,16 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     const signal = () => permitted()?.signal;
     const bash = bindBash?.(signal);
     const search = bindSearch?.(signal);
+    const computerTurn = (initial = false) => {
+      const current = permitted();
+      if (!current || !entry || entry.active?.pending || current.turn.trigger || internalTurn(current.turn)
+        || current.turn.workerDelivery || !(current.turn.consoleAccess || current.turn.runtimeAccess)
+        || current.turn.request !== 'chat') return;
+      const model = initial ? current.model : workingModel(entry.session, current.model);
+      return model.model.input.includes('image') ? current : undefined;
+    };
+    const computer = env.HOMEVIEW_COMPUTER_USE === '1' && env.HOMEVIEW_BROWSER_SOCKET && principal === defaultPrincipal
+      ? computerTool(env.HOMEVIEW_BROWSER_SOCKET, computerTurn) : undefined;
     const ownerSignal = () => {
       const c = permitted();
       return c?.turn.runtimeAccess && !c.turn.trigger && !internalTurn(c.turn) ? c.signal : undefined;
@@ -910,9 +920,13 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         },
         timezone: defaultTz,
       }),
-      ...(bash ? [bash] : []), ...(search ? [search] : [])];
+      ...(bash ? [bash] : []), ...(search ? [search] : []), ...(computer ? [computer] : [])];
     const settingsManager = sessionSettings(pool.minContextWindow);
     const extensionFactories: ExtensionFactory[] = [routerPrompt, spillExtension, pi => {
+      if (computer) pi.on('context', ({ messages }) => {
+        const current = permitted()?.screen && computerTurn();
+        if (current?.screen) return attachScreen(messages, current);
+      });
       // Attach the catalog only to the current model input. Do not save a copy
       // with every visual turn or carry it into the next QQ request.
       pi.on('context', ({ messages }) => {
@@ -986,12 +1000,18 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     extensionFactories.push(pi => {
       pi.on('before_agent_start', event => {
         const current = permitted();
-        if (!current || !(current.turn.trigger || internalTurn(current.turn))) return;
+        if (!current) return;
+        const background = current.turn.trigger || internalTurn(current.turn);
+        if (!background && (!computer || computerTurn(true))) return;
         const review = current.turn.workerDelivery?.reviewOnly;
         current.foregroundTools = pi.getActiveTools();
-        const selected = current.foregroundTools.filter(name => name !== 'recall' && name !== 'recall_wait' && (
-          review ? workerReviewTool(name)
-            : current.turn.subagentReturn ? returnTools.has(name) : name !== renderA2uiName));
+        const selected = current.foregroundTools.filter(name => {
+          if (name === 'computer_use') return false;
+          if (!background) return true;
+          if (name === 'recall' || name === 'recall_wait') return false;
+          return review ? workerReviewTool(name)
+            : current.turn.subagentReturn ? returnTools.has(name) : name !== renderA2uiName;
+        });
         pi.setActiveTools(selected);
         event.systemPromptOptions.selectedTools = selected;
         if (review) {

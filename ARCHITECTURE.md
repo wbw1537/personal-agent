@@ -74,7 +74,10 @@ and memory ownership.
 
 With optional browser access, `agent-sandbox` executes
 `bash` commands behind the SSRF-filtering `egress-proxy` and can attach via
-Playwright CLI to the isolated Chrome CDP relay (`agent-browser`). Built-in
+[Playwright Core or CLI](docs/remote-browser.md#connect-from-personal-agent)
+to the isolated Chrome CDP relay (`agent-browser`). The optional
+[`computer_use` tool](docs/computer-use.md) uses the private relay socket
+for desktop capture and input. Built-in
 `web_search` uses DeepSeek Search (or configured AnySearch/JSON providers).
 Foreground turns, `spawn_subagent` (async or synchronous parallel `wait: true`),
 and trigger subagents use activity watchdogs with 5s/10s/30s transient

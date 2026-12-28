@@ -101,6 +101,11 @@ available when the renderer cannot display a diagram.
 
 ## Private browser deployment
 
+See [Remote Browser](remote-browser.md) for choosing a client, connecting
+Playwright and resuming safely after manual control. Optional
+[Computer Use](computer-use.md) sends desktop images to the active vision
+model through a separate private operation. Console previews stay separate.
+
 The browser link opens the native Selkies desktop for the persistent Chrome profile.
 The Agent keeps using the Playwright CDP relay. The private HTTPS origin
 serves the desktop at `/browser/` and the preview API at `/v1/console/browser`. No browser

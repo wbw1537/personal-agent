@@ -14,6 +14,11 @@ component ownership, trust boundaries and cross-repository contracts.
 - **Hybrid MCP, sandbox & speech:** Direct Home Assistant Assist MCP + frozen `codemode` for Windmill, [Worker Orchestrator](https://github.com/wbw1537/worker-orchestrator-mcp) (`codex`/`agy`/`pi`), Colab, Knowledge and Email; built-in DeepSeek `web_search`; hardened `agent-sandbox` + SSRF-blocking `egress-proxy` (with optional CDP browser attachment); stateless audio proxy to [Voice Gateway](https://github.com/wbw1537/voice-gateway).
 - **Proactive automation:** Self-managed `automation.sqlite3` schedules (`once`/`interval`/`cron`), L1 trigger ingress (`POST /internal/v1/triggers`), attention/quiet-hours policy, and L3 channel-filtered SSE outbox (`GET /v1/events/stream`, `GET /v1/events/:id/audio`).
 
+For rendered pages and browser interaction, see the [Remote Browser usage
+guide](docs/remote-browser.md) for tool selection, Playwright connections,
+profile isolation and manual takeover. The optional [Computer Use tool](docs/computer-use.md)
+controls the shared desktop and defaults off.
+
 ## Development
 
 `main` is the single long-lived branch. Start short-lived branches such as

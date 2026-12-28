@@ -156,6 +156,14 @@ Hold exclusive control for the lifetime of the authenticated stream.
 Thumbnails remain separate from interaction.
 A saved message must never fetch a current screenshot.
 
+Keep existing Bash Playwright scripts and expose [Computer Use](computer-use.md)
+as a separate, optional tool. The [two clients](remote-browser-entries.md)
+follow the same [selection guidance](remote-browser.md). For example,
+use Playwright on an ordinary form and the desktop for authorized interaction
+with a known mainland China operator. The model chooses the tool. A failed
+click must never trigger automatic replay through another backend. Test
+both clients against human takeover and stale screenshots.
+
 ## Finish accepted turns across disconnects
 
 Mobile tabs can suspend or lose their transport between two model events.
