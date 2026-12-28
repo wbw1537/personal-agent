@@ -127,10 +127,10 @@ d /run/homeview-browser 0700 10001 10001 -
    existing protected CUSTOM_USER and PASSWORD in the browser project.
    Only the local relay uses them to reach Selkies on loopback port 3000.
    Keep them out of the Agent service and the client.
-2. Add [debian-browser-console.compose.yml](../deploy/debian-browser-console.compose.yml)
-   after the personal-agent sandbox overlay. It includes the sandbox
-   browser network binding and mounts the socket read-only in the Agent.
-   The Agent runs without browser UI when `HOMEVIEW_BROWSER_SOCKET` is unset.
+2. Follow [site integrations](runtime-release.md#site-integrations) to join
+   the sandbox to the browser network and mount the socket read-only in
+   the Agent. The Agent runs without browser UI when `HOMEVIEW_BROWSER_SOCKET`
+   is unset. Legacy installations use the [browser overlay](../deploy/debian-browser-console.compose.yml).
 3. On the private Console site, forward WebSocket upgrades only at
    `/browser/api/websockets`. Preserve the Origin, Cookie, Host override and
    forwarded scheme used by the Console proxy. See the

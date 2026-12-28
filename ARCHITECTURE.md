@@ -119,13 +119,15 @@ data enter as untrusted inputs.
 episode appends a hidden snapshot before the first user message. Foreground
 work can preempt reflection. SQLite commits episode closure, state revisions
 and the document journal together. The [memory contract](docs/memory.md)
-also covers Markdown Notes in the sandbox and the external Knowledge Graph.
+also covers Markdown Notes in the sandbox and the bundled Knowledge Graph.
 Personal Agent owns how it uses those sources alongside `MEMORY.md`,
-`WORKING.md` and searchable history. Each store owns its own recovery.
+`WORKING.md` and searchable history. Each store retains its own journal or files.
+The [release operator](docs/runtime-release.md#recovery) coordinates snapshots
+and recovery across all three storage roots.
 [Recall](src/recall.ts) runs a read-only search within one foreground
 delivery. [Runtime](src/memory-maintenance.ts) schedules incremental
 [Dreaming](src/dreaming.ts) through the principal mailbox. Both use the
-[scoped adapters](src/memory-sources.ts) for external memory.
+[scoped adapters](src/memory-sources.ts) for sandbox and graph access.
 
 [Worker callbacks](src/worker-events.ts) queue a private turn in the
 principal's main conversation. The MCP registry records the delegation context
