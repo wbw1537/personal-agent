@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from uvicorn.config import LOGGING_CONFIG as UVICORN_LOGGING_CONFIG
 import yaml
+from uvicorn.config import LOGGING_CONFIG as UVICORN_LOGGING_CONFIG
 
 from . import __version__
 from .schema import GraphValidationError, validate_domain_graph
