@@ -279,7 +279,13 @@ export function homeviewMcpExtension(
         // Use the site's exposure when building the snapshot, independent of Pi's discovery state.
         else startupTools?.set(tool.name, { ...metadata, exposure: server.exposure });
         const guarded = guardMcpTool(definition, activeSignal, server.limit, workerSubmission);
-        if (server.exposure === 'codemode') pi.registerTool(guarded);
+        if (server.exposure === 'codemode') {
+          // Late discovery rebuilds Pi's registry and reactivates allowlisted
+          // tools. Indirect tools must leave the current turn's scope intact.
+          const selected = registered ? pi.getActiveTools() : undefined;
+          pi.registerTool(guarded);
+          if (selected) pi.setActiveTools(selected);
+        }
         else if (tool.exposure === 'direct') direct.set(tool.name, guarded);
         else direct.delete(tool.name);
       },

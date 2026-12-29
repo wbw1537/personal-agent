@@ -44,6 +44,11 @@ by other bots outside the Agent are unavailable here.
 
 ## Completion notifications
 
+In the signed Android app from version 1.1.0, use **更多 → 系统通知**
+for both proactive alerts and reply completion. The native
+[background connection](android-client.md#system-notifications) uses the
+private Console origin. Other browsers use the Web Push flow below.
+
 Open **更多 → 回复完成通知** and grant notification permission on the
 device where you send messages. Use a secure origin with Web Push support.
 On iPhone, add the Console to the Home Screen and open it there first.

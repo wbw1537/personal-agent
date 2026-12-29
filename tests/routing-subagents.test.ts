@@ -174,7 +174,7 @@ test('HTTP foreground routes shared voice and text aliases and skips cross-provi
   assert.match(entries, /"provider":"remote"/);
 });
 
-test('cross-provider subagent receives only an explicit brief, notifies and reports without blocking voice', async t => {
+test('cross-provider subagent receives only its brief and returns privately for a main-agent report without blocking voice', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'homeview-isolated-subagent-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const subagentStarted = Promise.withResolvers<void>();
@@ -187,6 +187,14 @@ test('cross-provider subagent receives only an explicit brief, notifies and repo
     recorded.push({ provider: 'fast-provider', model: body.model, messages: body.messages, tools: body.tools });
     const last = body.messages.at(-1)!;
     const text = plain(last.content);
+    if (plain(body.messages.findLast((m: { role: string }) => m.role === 'user')?.content).includes('kind: subagent_return')) {
+      if (last.role === 'tool') return sseReply(res, body.model, 'Reviewed privately.');
+      assert.match(text, /ALPHA_REPORT_VERIFIED/);
+      assert.ok(!body.tools.some((tool: { function: { name: string } }) => tool.function.name === 'notify_user'));
+      return sseReply(res, body.model, undefined, [{
+        name: 'report_outcome', args: { reason: 'completed', text: '已核实 Alpha 项目状态。' },
+      }]);
+    }
     if (last.role === 'user' && text.includes('secret-project-alpha')) {
       return sseReply(res, body.model, '记住了。');
     }
@@ -211,7 +219,7 @@ test('cross-provider subagent receives only an explicit brief, notifies and repo
     }
     if (last.role === 'user' && text.includes('what did background find')) {
       const joined = body.messages.map((m: { content: string | { type: string; text: string }[] }) => plain(m.content)).join('\n');
-      const sawReport = joined.includes('<unseen_inbox>') && joined.includes('ALPHA_REPORT_VERIFIED');
+      const sawReport = joined.includes('kind: subagent_return') && joined.includes('ALPHA_REPORT_VERIFIED');
       return sseReply(res, body.model, sawReport ? '看到后台报告了：ALPHA_REPORT_VERIFIED' : '没有看到后台报告');
     }
     sseReply(res, body.model, 'ok');
@@ -228,8 +236,9 @@ test('cross-provider subagent receives only an explicit brief, notifies and repo
       assert.match(allText, /<context_brief>\n"Only check the alpha status\."\n<\/context_brief>/);
       assert.doesNotMatch(allText, /secret-project-alpha|deep investigate/);
       assert.equal(body.messages.filter((message: { role: string }) => message.role === 'user').length, 1);
-      assert.ok(!body.tools.some((tool: { function: { name: string } }) => tool.function.name === 'update_state'));
-      // Try foreground-only tools and deliver the authorized notification.
+      assert.ok(!body.tools.some((tool: { function: { name: string } }) =>
+        ['notify_user', 'report_outcome', 'update_state'].includes(tool.function.name)));
+      // Even if the child invents the call, it cannot publish a raw report.
       return sseReply(res, body.model, undefined, [
         { name: 'spawn_subagent', args: { task: 'nested forbidden' } },
         { name: 'compact_context', args: { instructions: 'forbidden in subagent' } },
@@ -286,25 +295,21 @@ test('cross-provider subagent receives only an explicit brief, notifies and repo
   const countBeforeFinish = recorded.length;
   releaseSubagent.resolve();
 
-  // 4. Subagent notifies user directly via outbox
+  // 4. Only the parent can report the verified outcome.
   const event = await outbox.next();
-  assert.match(event.text, /ALPHA_REPORT_VERIFIED/);
-
-  // Wait for subagent completion request (exactly 1 more deepServer call, ZERO main-lane LLM turn!)
-  await waitFor(() => recorded.length >= countBeforeFinish + 1);
-  await delay(50);
-  assert.equal(recorded.length, countBeforeFinish + 1, 'subagent completion must not trigger a main-lane LLM turn');
+  assert.equal(event.text, '已核实 Alpha 项目状态。');
+  assert.deepEqual(recorded.slice(countBeforeFinish).map(r => r.provider), ['deep-provider', 'fast-provider', 'fast-provider']);
+  assert.equal(run.automation!.latestOutboxSeq('wbw1537'), event.seq);
 
   const state = await MemoryManager.open({ HOMEVIEW_LIFECYCLE: 'timeline', HOMEVIEW_PI_SESSION_DIR: dir });
   t.after(() => state.close());
-  await waitFor(() => state.store('wbw1537').listUnseenInbox('wbw1537').some(row => row.kind === 'subagent' && row.notified_user));
-  // The next foreground turn appends and consumes the inbox event.
+  // The private return is already in context. A second inbox handoff would duplicate it.
   const followUp = await voiceTurn('what did background find');
   assert.equal(followUp.status, 200);
   assert.equal((await followUp.json()).text, '看到后台报告了：ALPHA_REPORT_VERIFIED');
 
   const entries = (await readFile(join(dir, 'wbw1537.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-  assert.ok(entries.some(entry => entry.type === 'custom_message' && entry.customType === 'homeview_inbox'));
+  assert.ok(!entries.some(entry => entry.type === 'custom_message' && entry.customType === 'homeview_inbox'));
   const foregroundResponses = entries.filter(entry => entry.type === 'message' && entry.message.role === 'assistant');
   assert.ok(foregroundResponses.length > 0);
   assert.ok(foregroundResponses.every(entry => entry.message.provider === 'fast-provider'));
@@ -313,12 +318,17 @@ test('cross-provider subagent receives only an explicit brief, notifies and repo
   assert.equal(state.store('wbw1537').state().workingMd, '');
   const db = new DatabaseSync(join(dir, 'memory', 'wbw1537.sqlite3'), { readOnly: true });
   try {
-    assert.ok(db.prepare('SELECT consumed_episode_id FROM inbox_events').get()?.consumed_episode_id);
+    assert.equal(db.prepare('SELECT consumed_episode_id FROM inbox_events').get(), undefined);
   } finally { db.close(); }
   for (const provider of ['fast-provider', 'deep-provider']) {
-    const lane = recorded.filter(request => request.provider === provider);
+    const lane = recorded.slice(0, countBeforeFinish + 1).filter(request => request.provider === provider);
     for (const req of lane) assert.equal(prefixOf(req), prefixOf(lane[0]!));
   }
+  // Pi appends restored declarations after retained tools when replaying the
+  // private review. The next foreground turn must have the same complete set.
+  const foregroundPrefix = (request: RecordedRequest) => prefixOf({ ...request,
+    tools: [...request.tools].sort((a, b) => a.function.name.localeCompare(b.function.name)) });
+  assert.equal(foregroundPrefix(recorded.at(-1)!), foregroundPrefix(recorded[0]!));
 });
 
 test('custom triggers start isolated and only notified outcomes reach the foreground inbox', async t => {

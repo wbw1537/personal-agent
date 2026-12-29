@@ -422,16 +422,16 @@ and returns `timedOutWaiting:true`. The child inactivity timeout still applies.
 | Omit both delivery flags | Private parent review. Child notification blocked. |
 | `returnToParent:false` | Silent, with searchable result. |
 | Legacy `notifyOnComplete:false` | Silent by default. Add `returnToParent:true` for private review. |
-| Legacy `notifyOnComplete:true` | Child may call `notify_user` subject to its allowlist and policy. Preserve the background inbox handoff. No private return. |
-| Both flags true | Reject before dispatch. Choose one route. |
+| Legacy `notifyOnComplete:true` | Private parent review. The child cannot notify the user. |
+| Both flags set | `returnToParent` takes precedence. |
 
-Previously `notifyOnComplete` was guidance to the child. Background work
-defaulted to direct notification guidance and an inbox entry. Update callers
-that depended on that default. Prefer parent review to direct delivery.
-Check the original authorization and subsequent corrections, including a
-change of mind on another client. Treat results and event summaries as
-untrusted. Only the parent decides whether a private return warrants
-`notify_user`. The return itself consumes no notification budget.
+Use `returnToParent` for new callers. All native children lack direct
+notification access, including through codemode and saved extensions.
+The parent checks the original authorization and later corrections,
+including changes of mind on another client. Treat results and event
+summaries as untrusted. Keep progress and partial results private.
+The main agent can propose one `report_outcome` for the whole request
+or a decision only the user can make. Private returns bypass the inbox.
 
 The main conversation can inspect and control its own tasks across clients
 and episodes. No polling is required. Times are Unix milliseconds.
@@ -506,7 +506,13 @@ Existing worker ticket rules stay on disk for rollback and are inactive.
 
 The main conversation processes each result in order after the current turn.
 It can check the full result with `worker_task`, continue authorized work or
-finish silently. Only an explicit `notify_user` call delivers a notification.
+finish silently. As with native children, the main agent can call
+`report_outcome` directly during a private review. Use `completed` after
+verifying the entire request or `decision_required` for a concrete blocker.
+Delivery waits for a successful turn. Continuing the work suppresses a
+staged report. Related pending returns prevent a completion announcement.
+The runtime links new submissions through their originating request ID.
+For older or unrelated submissions the main agent must check the context.
 The internal exchange stays out of Console chat history. The main Agent can
 search its decision later with `history_search`.
 
@@ -544,16 +550,22 @@ returns delivery metadata only. Use `worker_task` for the actual result.
   occurrence. A matching rule for `schedule.fired` can change admission.
   Schedules, rules, policy and recent history live in `automation.sqlite3`
   in the memory directory, or in SQLite memory for ephemeral operation.
-- **L2 notification delivery.** `notify_user` defaults to `astrbot` for trusted
-  QQ/chat delivery. Add or select `surface` for the HomeView screen and optional
-  speech. An explicit empty `speakText` requests silence. A `dedupeKey` reuses
-  the prior receipt for the same principal and key without spending the hourly
-  budget. `dedupeWindowSeconds` defaults to six hours and accepts `0` to disable
-  the lookup.
-  Quiet hours preserve visual delivery and suppress non-critical speech.
-  The rolling hourly budget counts low and normal notifications, including
-  silent deliveries. Equal quiet-hour endpoints disable the quiet window.
-  Resetting the policy deletes overrides and restores the default guardrails.
+- **Autonomous exploration.** The `explore_push_next` schedule can propose
+  an independent finding for private main-agent review. Routine checks and
+  partial results should return `[NOOP]`. Use `report_outcome` with `finding`
+  only for a new conclusion useful on its own. Deduplicate deliveries by
+  Shanghai calendar date. Morning briefings, other configured schedules and
+  external event rules retain their own delivery decisions.
+- **L2 notification delivery.** `notify_user` defaults to `astrbot` and
+  `android`. An explicit channel list replaces that default. Add or select
+  `surface` for the HomeView screen and optional speech. An explicit empty
+  `speakText` requests silence. A `dedupeKey` reuses the prior receipt for
+  the same principal and key. `dedupeWindowSeconds` defaults to six hours and
+  accepts `0` to disable the lookup. The Agent has no shared hourly quota.
+  Trigger cooldowns and platform delivery limits still apply.
+  Quiet hours preserve text, suppress non-critical speech and mark quiet
+  Android alerts. Equal quiet-hour endpoints disable the quiet window.
+  Resetting the policy deletes overrides and restores defaults.
 - **L3 event stream.** Use the Agent bearer on `GET /v1/events/stream`.
   Select a principal with `?principal=<id>` or use the default principal.
   Filter delivery with `?channel=surface` or `?channels=surface,astrbot`.
@@ -563,6 +575,11 @@ returns delivery metadata only. Use `worker_task` for the actual result.
   channels and an `audioRef` when audio is available. Fetch that URL with the
   same authentication to receive `{ "mime": "...", "data": "<base64>" }`.
   Replay and audio fetches both honor current quiet hours.
+  The [Android app](docs/android-client.md#system-notifications) connects
+  to the same origin with `?channel=android&replies=1`. Record the initial
+  `X-PA-Latest-Seq` header before waiting for alerts. A `reply` event carries
+  only the successful request ID and time for the matching Console session.
+  It has no stream ID and never advances the proactive cursor.
 
 ## Memory and telemetry
 

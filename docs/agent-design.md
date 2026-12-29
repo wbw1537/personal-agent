@@ -398,21 +398,32 @@ and mandate on `worker_submit`. Resolve them when the turn starts, since a fast
 callback may arrive before the MCP response. When the original episode has
 closed, continue in the current one and use the saved reference to search
 history. Keep the worker data untrusted. It grants no approval or Runtime
-access. Internal replies stay private. Use `notify_user` only when the user
-needs the result or must make a decision.
+access. Internal replies stay private. Only the main agent can propose
+a [user outcome](../src/outcome.ts) through a direct `report_outcome` call.
+Check the reason and the pending work again when the turn succeeds. A
+follow-up delegation or worker response keeps the turn private. Suppress
+`completed` while a linked worker or native child is outstanding or the
+current worker requests interaction. Permit `decision_required` when the
+main agent cannot resolve a blocker without the user. Disable both tools
+for read-only recovery, including nested calls.
 
 For example, while investigating a backup failure, the Agent can check a
 worker's diagnosis, compare a second result, then give one answer. If the user
 has cancelled the investigation, the Agent can stop silently. Two results in
 the same second must both run. A retry of the same ticket event reuses its
 receipt, and distinct interaction IDs for one task each get a turn.
+Correlate submissions by an opaque request ID in existing origin records.
+Task status alone cannot prove that the user goal has been met. The main
+agent still checks intent, verification and previous deliveries. A receipt
+without a request ID must not block other requests for that principal.
 
 Both webhook routes distinguish admission from successful consumption. A
 mailbox wait consumes no attempt. A failed model turn keeps the payload and
 its next due time across restarts. New tickets can run during backoff. Record
 possible effects before a tool runs. For example, after a timeout following
-a notification, an automatic retry can review the result but cannot notify
-again, even through codemode. Interrupted attempts and explicit resends of
+a worker command, an automatic retry can review the result but cannot notify,
+even through codemode. A staged outcome takes effect only at successful
+turn end and has a stable outbox deduplication key. Interrupted attempts and explicit resends of
 failed tickets also use read-only review. Apply the review tool list after
 MCP discovery because Pi can activate codemode during startup. Check every
 tool call again at execution and keep review compaction from writing working
@@ -477,6 +488,9 @@ queued corrections and checks for cancellation before considering a
 notification. Never splice it into a streaming answer or treat the child's
 text as approval. An expired wait frees the parent while the child continues.
 
+Native children cannot use `notify_user` even with the legacy
+`notifyOnComplete:true` flag. That flag now requests private review.
+An explicit `returnToParent` wins. A silent task remains searchable.
 The terminal write in [the task store](../src/subagents.ts) also selects
 the return path. A private turn can be replayed after a crash. Limit it to
 review, reading the referenced result and policy-controlled notification.
@@ -484,6 +498,26 @@ Record a send in the same transaction as the notification outbox entry.
 The parent never automatically repeats work after a crash. Test the
 [real Pi loop and recovery](../tests/subagents.test.ts) with a blocked
 parent, a queued correction, multiple principals and a failed delivery.
+
+### Choose what reaches the phone
+
+The morning briefing and user-configured external alerts can notify directly.
+Free exploration uses the scheduler's stable `explore_push_next` ID. A
+routine step returns `[NOOP]` and costs no review. Route a candidate to
+the same private parent queue as a native return. Only the main agent
+can publish a self-contained `finding`, once per Shanghai calendar day.
+Keep the trigger transcript searchable without duplicating the result in
+the foreground inbox. A worker diagnosis cannot use the finding route.
+
+A burst of stock alerts must not displace a request for approval. Remove
+the shared hourly quota, retain source-specific cooldowns, deduplication
+and quiet hours. A single outbox entry targets QQ and Android by default.
+Honor explicit lists, including QQ-only alerts. The Console timeline
+retains all channels. The [Android client](android-client.md) keeps its
+own replay cursor. Ordinary reply completion only reaches the initiating
+Console session, with no conversation text or durable notification entry.
+Test a reconnect, a second device, a superseded turn and logout in the
+[Console fixtures](../tests/console-api.test.ts).
 
 **Single-model check.** Remove the overrides and explicit model choices.
 All tasks should run on one default while independent reviews, parallel

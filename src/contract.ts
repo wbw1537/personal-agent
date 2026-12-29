@@ -142,7 +142,7 @@ export const triggerInput = z.object({
 }).refine(input => input.kind !== undefined || input.eventType !== undefined);
 
 export type TriggerResponse = { accepted: boolean; decision: TriggerDecision; ruleId?: string; eventId: string };
-export const proactiveChannels = ['astrbot', 'surface'] as const;
+export const proactiveChannels = ['astrbot', 'android', 'surface'] as const;
 export type ProactiveChannel = typeof proactiveChannels[number];
 export type ProactiveEvent = {
   seq: number; id: string; principalId: string; urgency: Urgency; title?: string; text: string;
@@ -159,7 +159,7 @@ export type Turn = z.infer<typeof turnInput> & {
   subagentReturn?: import('./subagents.js').SubagentReturn;
   trigger?: {
     source: TriggerSource; kind: string; ruleId?: string; quietHours: boolean;
-    model?: string; eventId?: string; inboxPolicy?: InboxPolicy;
+    model?: string; eventId?: string; inboxPolicy?: InboxPolicy; exploration?: boolean;
   };
 };
 export type SubagentRequest = {
@@ -173,6 +173,7 @@ export type SubagentRequest = {
   thinkingLevel?: Turn['thinkingLevel'];
   timezone?: string;
   isTrigger?: boolean;
+  /** @deprecated Native children always return privately. */
   notifyOnComplete?: boolean;
   inboxPolicy?: InboxPolicy;
   allowedTools?: readonly string[];
@@ -189,6 +190,7 @@ export type ExtensionHandlerJob = {
   input: Record<string, unknown>;
   timezone?: string;
   allowedTools?: readonly string[];
+  denyNotify?: boolean;
   inboxPolicy?: InboxPolicy;
 };
 export type ExtensionHandlerDecision =

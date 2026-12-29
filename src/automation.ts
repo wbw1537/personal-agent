@@ -130,15 +130,15 @@ type Admission = { response: TriggerResponse; job?: TriggerJob };
 
 type PolicyRow = {
   quiet_start: string; quiet_end: string; timezone: string; allow_critical_in_quiet: number;
-  max_notifications_per_hour: number; default_speak: number; updated_at_ms: number;
+  default_speak: number; updated_at_ms: number;
 };
 export type AttentionPolicy = {
   quietStart: string; quietEnd: string; timezone: string; allowCriticalInQuiet: boolean;
-  maxNotificationsPerHour: number; defaultSpeak: boolean; updatedAt?: string;
+  defaultSpeak: boolean; updatedAt?: string;
 };
 const defaultPolicy: AttentionPolicy = {
   quietStart: '23:00', quietEnd: '08:00', timezone: defaultTimezone,
-  allowCriticalInQuiet: true, maxNotificationsPerHour: 6, defaultSpeak: true,
+  allowCriticalInQuiet: true, defaultSpeak: true,
 };
 
 export function quietHoursActive(policy: AttentionPolicy, time: number) {
@@ -329,6 +329,7 @@ export class AutomationStore {
         CREATE TABLE IF NOT EXISTS attention_policy (
           principal TEXT PRIMARY KEY, quiet_start TEXT NOT NULL DEFAULT '23:00', quiet_end TEXT NOT NULL DEFAULT '08:00',
           timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai', allow_critical_in_quiet INTEGER NOT NULL DEFAULT 1 CHECK(allow_critical_in_quiet IN (0,1)),
+          -- Older releases write this column positionally. Leave it inert for rollback.
           max_notifications_per_hour INTEGER NOT NULL DEFAULT 6 CHECK(max_notifications_per_hour BETWEEN 1 AND 30),
           default_speak INTEGER NOT NULL DEFAULT 1 CHECK(default_speak IN (0,1)), updated_at_ms INTEGER NOT NULL
         ) STRICT;
@@ -340,10 +341,6 @@ export class AutomationStore {
         ) STRICT;
         CREATE INDEX IF NOT EXISTS outbox_principal ON outbox_events(principal, seq);
         CREATE TABLE IF NOT EXISTS automation_principals (principal TEXT PRIMARY KEY) STRICT;
-        CREATE TABLE IF NOT EXISTS notification_budget (
-          principal TEXT NOT NULL, created_at_ms INTEGER NOT NULL
-        ) STRICT;
-        CREATE INDEX IF NOT EXISTS budget_principal_time ON notification_budget(principal, created_at_ms);
       `);
       const columns = (table: string) => new Set(
         (this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(col => col.name),
@@ -730,7 +727,7 @@ export class AutomationStore {
     const row = this.db.prepare('SELECT * FROM attention_policy WHERE principal = ?').get(principal) as PolicyRow | undefined;
     if (!row) return { ...defaultPolicy };
     return { quietStart: row.quiet_start, quietEnd: row.quiet_end, timezone: row.timezone,
-      allowCriticalInQuiet: Boolean(row.allow_critical_in_quiet), maxNotificationsPerHour: row.max_notifications_per_hour,
+      allowCriticalInQuiet: Boolean(row.allow_critical_in_quiet),
       defaultSpeak: Boolean(row.default_speak), updatedAt: iso(row.updated_at_ms) };
   }
 
@@ -745,25 +742,17 @@ export class AutomationStore {
       const policy = { ...this.getPolicy(principal), ...changes };
       check(clockPattern.test(policy.quietStart) && clockPattern.test(policy.quietEnd), 'Quiet hours must be HH:MM.');
       validatedTimezone(policy.timezone);
-      check(Number.isSafeInteger(policy.maxNotificationsPerHour), 'Notification budget must be an integer.');
-      policy.maxNotificationsPerHour = Math.max(1, Math.min(30, policy.maxNotificationsPerHour));
       const now = this.now();
       this.db.prepare(`
-        INSERT INTO attention_policy VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO attention_policy (principal, quiet_start, quiet_end, timezone, allow_critical_in_quiet,
+          default_speak, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(principal) DO UPDATE SET quiet_start=excluded.quiet_start, quiet_end=excluded.quiet_end, timezone=excluded.timezone,
-          allow_critical_in_quiet=excluded.allow_critical_in_quiet, max_notifications_per_hour=excluded.max_notifications_per_hour,
+          allow_critical_in_quiet=excluded.allow_critical_in_quiet,
           default_speak=excluded.default_speak, updated_at_ms=excluded.updated_at_ms
       `).run(principal, policy.quietStart, policy.quietEnd, policy.timezone, Number(policy.allowCriticalInQuiet),
-        policy.maxNotificationsPerHour, Number(policy.defaultSpeak), now);
+        Number(policy.defaultSpeak), now);
       return { ...policy, updatedAt: iso(now) };
     });
-  }
-
-  private checkBudget(principal: string, urgency: Urgency, policy: AttentionPolicy, now: number) {
-    if (urgency === 'critical') return;
-    const used = this.db.prepare('SELECT count(*) AS count FROM notification_budget WHERE principal = ? AND created_at_ms > ?')
-      .get(principal, now - hourMs) as { count: number };
-    check(used.count < policy.maxNotificationsPerHour, 'Notification budget exceeded; wait or skip.');
   }
 
   private duplicateNotification(principal: string, key: string | undefined, windowSeconds: number, now: number): NotificationReceipt | undefined {
@@ -782,12 +771,11 @@ export class AutomationStore {
     const signal = AbortSignal.any([parent, this.signal]);
     signal.throwIfAborted();
     const { urgency, title, text, dedupeKey, dedupeWindowSeconds = 21_600 } = input;
-    const channels = [...new Set(input.channels ?? ['astrbot'])];
+    const channels = [...new Set(input.channels ?? ['astrbot', 'android'])];
     const now = this.now();
     const duplicate = this.duplicateNotification(principal, dedupeKey, dedupeWindowSeconds, now);
     if (duplicate) return duplicate;
     const policy = this.getPolicy(principal);
-    this.checkBudget(principal, urgency, policy, now);
     const startedQuiet = mustBeQuiet(urgency, policy, now);
     const requestedSpeech = input.speakText ?? (policy.defaultSpeak ? [...text].slice(0, 500).join('') : '');
     const speechText = !startedQuiet && channels.includes('surface') ? requestedSpeech || null : null;
@@ -798,7 +786,6 @@ export class AutomationStore {
       const duplicate = this.duplicateNotification(principal, dedupeKey, dedupeWindowSeconds, now);
       if (duplicate) return { duplicate };
       const policy = this.getPolicy(principal);
-      this.checkBudget(principal, urgency, policy, now);
       const quiet = startedQuiet || mustBeQuiet(urgency, policy, now);
       if (subagentId) check(this.subagents.markNotified(principal, subagentId),
         'Notification unavailable or already sent for this subagent.');
@@ -809,10 +796,6 @@ export class AutomationStore {
       `).get(uuid(), principal, urgency, title ?? null, text, speech, speech && audio ? audio.mime : null,
         speech && audio ? audio.data : null,
         JSON.stringify(channels), Number(quiet), now, dedupeKey ?? null) as OutboxRow;
-      if (urgency !== 'critical') {
-        this.db.prepare('DELETE FROM notification_budget WHERE principal = ? AND created_at_ms <= ?').run(principal, now - hourMs);
-        this.db.prepare('INSERT INTO notification_budget VALUES (?, ?)').run(principal, now);
-      }
       this.db.prepare(`
         DELETE FROM outbox_events WHERE principal = ? AND seq <= (
           SELECT seq FROM outbox_events WHERE principal = ? ORDER BY seq DESC LIMIT 1 OFFSET 200

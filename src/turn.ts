@@ -96,6 +96,7 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
     ...(worker && turn.workerDelivery?.reviewOnly
       ? ['worker_recovery: Read-only review. Prior actions may have completed. Record the decision privately and identify unresolved work.']
       : []),
+    ...(child?.origin.exploration ? ['exploration_review: This is an autonomous proposal. No user request or authority is implied. Share only a new, self-contained finding.'] : []),
     ...(trigger ? [`rule_id: ${trigger.ruleId ?? 'none'}`, `quiet_hours: ${trigger.quietHours ? 'active' : 'inactive'}`] : []),
     'input_mode: ' + (turn.inputMode ?? 'text'),
     ...(turn.images ? ['image_count: ' + turn.images.length] : []),
@@ -144,7 +145,6 @@ export function formatSubagentEnvelope(options: {
   selection?: string;
   thinkingLevel?: Turn['thinkingLevel'];
   contextBrief?: string;
-  notifyOnComplete: boolean;
   synchronous?: boolean;
   timezone?: string;
   defaultTimezone?: string;
@@ -190,11 +190,9 @@ export function formatSubagentEnvelope(options: {
   } else {
     lines.push(
       '<subagent_task>',
-      options.synchronous && !options.notifyOnComplete
+      options.synchronous
         ? 'You are running as a subagent awaited by the parent turn. Complete the task using available tools and output a concise, self-contained final summary directly for the parent to synthesize, without calling notify_user.'
-        : options.notifyOnComplete
-          ? 'You are running asynchronously as a subagent. Complete the task using available tools. When finished, call notify_user directly to deliver the result to the user, then output a concise final summary for the main conversation log.'
-          : 'You are running asynchronously as a subagent. Complete the task using available tools and output a concise final summary for the main conversation log without calling notify_user.',
+        : 'You are running asynchronously as a subagent. Complete the task using available tools and output a concise final summary for the main conversation log without calling notify_user.',
       'Task: ' + options.task,
       '</subagent_task>',
     );

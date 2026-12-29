@@ -22,7 +22,7 @@ export const workerEvent = z.object({
 }).refine(event => event.kind !== 'ticket.interaction_required' || !!event.payload.interactionId);
 
 type WorkerEvent = z.infer<typeof workerEvent>;
-type Origin = { episodeId: string; request: string; mandate: string };
+type Origin = { episodeId: string; request: string; mandate: string; requestId?: string };
 export type WorkerReturn = WorkerEvent & { origin?: Origin };
 export type WorkerDelivery = { id: string; attempt: number; reviewOnly: boolean };
 
@@ -71,6 +71,18 @@ export class WorkerEvents {
     const row = this.db.prepare('SELECT context FROM worker_origins WHERE principal=? AND env=? AND task_id=?')
       .get(principal, payload.env, payload.taskId) as { context: string } | undefined;
     return row && JSON.parse(row.context);
+  }
+
+  // Only siblings submitted by this user turn can postpone its final report.
+  // A question from a worker leaves its terminal receipt outstanding.
+  awaitingResult(principal: string, requestId: string, current?: string) {
+    return !!this.db.prepare(`SELECT 1 FROM worker_origins o
+      WHERE principal=? AND json_extract(context,'$.requestId')=? AND NOT EXISTS (
+        SELECT 1 FROM worker_events w WHERE w.principal=o.principal
+        AND json_extract(w.identity,'$[2]')=o.env AND json_extract(w.identity,'$[3]')=o.task_id
+        AND json_extract(w.identity,'$[4]')!='ticket.interaction_required'
+        AND (w.status!='pending' OR w.id=?)
+      ) LIMIT 1`).get(principal, requestId, current ?? null);
   }
 
   accept(event: WorkerEvent) {

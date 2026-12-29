@@ -16,6 +16,14 @@ async function bind(subscription: PushSubscription, signal?: AbortSignal) {
 }
 
 export function CompletionNotifications() {
+  if (navigator.userAgent.includes('PersonalAgentAndroid/1.1')) {
+    return <a href="/android-notifications"><Icon name="bell" />系统通知
+      <span className="push-state">管理</span></a>;
+  }
+  return <WebNotifications />;
+}
+
+function WebNotifications() {
   const [enabled, setEnabled] = useState(false);
   const [busy, setBusy] = useState(supported);
   const [notice, setNotice] = useState('');

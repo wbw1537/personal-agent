@@ -214,13 +214,16 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     const pending = streams.current;
     void load(signal);
 
-    function openReply(event: MessageEvent) {
-      if (event.data?.type !== 'open-reply') return;
+    function openLatest() {
+      settings.current?.close();
       follow.current = true;
       setShowLatest(false);
       setRefreshHistory(true);
     }
-    navigator.serviceWorker?.addEventListener('message', openReply, { signal });
+    navigator.serviceWorker?.addEventListener('message', event => {
+      if (event.data?.type === 'open-reply') openLatest();
+    }, { signal });
+    window.addEventListener('personal-agent-open', openLatest, { signal });
     const source = new EventSource('/v1/events/stream?after=0&history=1');
     source.addEventListener('history', (message: MessageEvent<string>) => {
       if (!signal.aborted) setHistoryVersion(message.data);

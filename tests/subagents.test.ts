@@ -9,6 +9,7 @@ import { turnInput } from '../src/contract.js';
 import { PrincipalMailbox } from '../src/mailbox.js';
 import { piRunner } from '../src/pi.js';
 import { startSubagentReturns, type SubagentStore } from '../src/subagents.js';
+import { startTriggers } from '../src/triggers.js';
 
 type Call = { name: string; args: object };
 type Message = { role: string; content: string | { text: string }[] };
@@ -19,6 +20,7 @@ const tool = (body: RequestBody) => plain(body.messages.at(-1));
 const callback = (text: string) => JSON.parse(text.split('<untrusted_subagent_result>\n')[1]!.split('\n')[0]!);
 const spawn = (task: string, options = {}) => ({ name: 'spawn_subagent', args: { task, ...options } });
 const notify = { name: 'notify_user', args: { urgency: 'normal', text: 'notify fixture' } };
+const report = { name: 'report_outcome', args: { reason: 'completed', text: 'verified whole result' } };
 
 function job(store: SubagentStore, id: string, offset = 0, principal = 'owner') {
   const record = store.get(principal, id, offset);
@@ -121,7 +123,8 @@ test('real Pi async return reviews the right conversation in private and blocks 
   assert.ok(!incoming.tools.some(t => ['spawn_subagent', 'runtime', 'update_state'].includes(t.function.name)));
   assert.equal(store.list('owner').items.length, 1);
   assert.equal(run.automation!.latestOutboxSeq('owner'), 0);
-  assert.ok(requests.some(r => JSON.stringify(r.messages).includes('Child notification is disabled')));
+  assert.ok(requests.filter(r => user(r).includes('kind: subagent\n')).every(r =>
+    !r.tools.some(tool => ['notify_user', 'report_outcome'].includes(tool.function.name))));
   const details = job(store, id);
   assert.ok(details.usage.output > 0);
   assert.ok(details.nextOffset);
@@ -138,7 +141,7 @@ test('real Pi async return reviews the right conversation in private and blocks 
   assert.doesNotMatch(JSON.stringify(rest), /notify fixture|fake-model-key|RESULT|hidden/);
 });
 
-test('sync success and error, silence and legacy notification select one disposition', async t => {
+test('sync success, silence and legacy flags never let the child notify directly', async t => {
   const { ask, store, returns, run } = await fixture(t, body => {
     const prompt = user(body);
     const continuation = body.messages.at(-1)?.role === 'tool';
@@ -156,19 +159,20 @@ test('sync success and error, silence and legacy notification select one disposi
     }[name];
     return reply(undefined, [spawn(name, options)]);
   });
-  for (const name of ['sync', 'failure', 'silent', 'quiet', 'legacy']) {
+  for (const name of ['sync', 'failure', 'silent', 'quiet', 'legacy', 'conflict']) {
     const output = JSON.parse((await ask(name)).text);
     if (name === 'sync') assert.equal(output.summary, 'child answer');
     if (name === 'failure') assert.equal(output.status, 'failed');
     await until(() => Boolean(job(store, output.subagentId).endedAt));
+    const callback = ['sync', 'failure'].includes(name) ? 'synchronous'
+      : ['legacy', 'conflict'].includes(name) ? 'delivered' : 'disabled';
+    await until(() => job(store, output.subagentId).callback.status === callback);
     const record = job(store, output.subagentId);
-    assert.equal(record.callback.status, ['sync', 'failure'].includes(name) ? 'synchronous' : 'disabled');
-    assert.equal(record.notified, name === 'legacy');
+    assert.equal(record.notified, false);
     assert.equal(record.status, name === 'failure' ? 'failed' : 'completed');
   }
-  assert.match((await ask('conflict')).text, /Choose either/);
-  assert.equal(returns().length, 0);
-  assert.equal(run.automation!.latestOutboxSeq('owner'), 1);
+  assert.equal(returns().length, 2);
+  assert.equal(run.automation!.latestOutboxSeq('owner'), 0);
   const page = store.list('owner', 'completed', 2);
   const last = store.list('owner', 'completed', 2, page.nextCursor);
   assert.equal(new Set([...page.items, ...last.items].map(item => item.subagentId)).size, 4);
@@ -185,6 +189,8 @@ test('private review limits reads to its own task and commits one parent notific
       return reply(undefined, [
         { name: 'subagent_get', args: { id: otherId } },
         notify, { name: 'codemode', args: { code: 'return await tools.notify_user({urgency:"normal",text:"notify fixture"})' } },
+        { name: 'codemode', args: { code: 'return await tools.report_outcome({reason:"completed",text:"nested"})' } },
+        report, report,
       ]);
     }
     if (prompt.includes('kind: subagent\n')) return reply('untrusted report');
@@ -205,10 +211,82 @@ test('private review limits reads to its own task and commits one parent notific
   const results = review.messages.slice(review.messages.findLastIndex(m => m.role === 'user') + 1)
     .filter(m => m.role === 'tool').map(plain);
   assert.match(results[0]!, /not_found/);
-  assert.match(results.join(' '), /already sent for this subagent/);
+  assert.match(results.join(' '), /already pending/);
   assert.equal(job(store, id).notified, true);
   assert.equal(job(store, otherId).notified, false);
-  assert.deepEqual(sent, ['notify fixture']);
+  assert.deepEqual(sent, ['verified whole result']);
+});
+
+test('only the last private review for a parallel request can announce completion', async t => {
+  const second = Promise.withResolvers<void>();
+  const { ask, run, store, returns } = await fixture(t, async body => {
+    const prompt = user(body);
+    if (prompt.includes('kind: subagent_return')) {
+      return body.messages.at(-1)?.role === 'tool' ? reply('private') : reply(undefined, [report]);
+    }
+    if (prompt.includes('kind: subagent\n')) {
+      if (prompt.includes('Task: b')) await second.promise;
+      return reply('a private part');
+    }
+    return body.messages.at(-1)?.role === 'tool' ? reply('started') : reply(undefined, [spawn('a'), spawn('b')]);
+  });
+  await ask('combine two results');
+  await until(() => store.list('owner').items.some(r => r.callback.status === 'delivered'));
+  assert.equal(run.automation!.latestOutboxSeq('owner'), 0);
+  second.resolve();
+  await until(() => store.list('owner').items.every(r => r.callback.status === 'delivered'));
+  assert.equal(returns().length, 2);
+  assert.equal(run.automation!.latestOutboxSeq('owner'), 1);
+  assert.equal(run.automation!.nextOutboxEvent('owner', 0)?.text, 'verified whole result');
+});
+
+test('exploration only proposes findings to the main conversation, routine schedules keep direct delivery', async t => {
+  let candidate = '[NOOP]';
+  let proposed = 0;
+  const { run, requests, returns, store } = await fixture(t, body => {
+    const prompt = user(body);
+    if (prompt.includes('kind: subagent_return')) {
+      if (body.messages.at(-1)?.role === 'tool') return reply('private review');
+      if (prompt.includes('incremental')) return reply('keep private');
+      return reply(undefined, [report, { name: 'report_outcome', args: { reason: 'finding', text: 'standalone result' } }]);
+    }
+    if (body.messages.at(-1)?.role === 'tool') {
+      proposed++;
+      return reply(candidate);
+    }
+    return reply(undefined, [notify]);
+  });
+  const automation = run.automation!;
+  const triggers = startTriggers(automation, new PrincipalMailbox(run), 60_000, run.runSubagent);
+  t.after(() => triggers.stop());
+  const fire = (id: string) => {
+    const schedule = automation.upsertSchedule('owner', { id, name: 'explore_push_next',
+      kind: 'once', enabled: true, delaySeconds: 10, prompt: 'Check new discoveries and notify.' });
+    const { job } = automation.claimSchedule('owner:' + id, Date.parse(schedule.nextRunAt))!;
+    triggers.enqueue(job!);
+  };
+  fire('explore_push_next');
+  await until(() => proposed === 1 && !run.busy?.());
+  assert.equal(returns().length, 0);
+  assert.equal(automation.latestOutboxSeq('owner'), 0);
+  candidate = 'incremental';
+  fire('explore_push_next');
+  await until(() => returns().length === 1 && !run.busy?.());
+  assert.equal(automation.latestOutboxSeq('owner'), 0);
+  candidate = 'new finding ' + '界'.repeat(650) + ' final evidence';
+  for (let i = 2; i <= 3; i++) {
+    fire('explore_push_next');
+    await until(() => returns().length === i && store.list('owner').items.every(r => r.callback.status === 'delivered'));
+  }
+  assert.equal(automation.latestOutboxSeq('owner'), 1);
+  assert.equal(automation.nextOutboxEvent('owner', 0)?.text, 'standalone result');
+  assert.match(user(returns()[1]!), /final evidence/);
+  assert.ok(requests.filter(r => user(r).includes('kind: trigger')).every(r =>
+    !r.tools.some(tool => tool.function.name === 'notify_user')));
+  fire('morning_brief_0800');
+  await until(() => automation.latestOutboxSeq('owner') === 2);
+  assert.equal(automation.nextOutboxEvent('owner', 1)?.text, 'notify fixture');
+  assert.equal(returns().length, 3);
 });
 
 test('wait expiry races completion without cancelling or consuming twice', async t => {
@@ -502,7 +580,7 @@ test('temporary terminal and acknowledgement write failures do not rerun child o
   assert.equal(job(store, id).summary, 'finished once');
 });
 
-test('private returns run under exhausted budget and cannot be steered by a foreground interrupt', async t => {
+test('private returns suppress unclassified notifications and cannot be steered by a foreground interrupt', async t => {
   const hold = Promise.withResolvers<void>();
   const reviewing = Promise.withResolvers<void>();
   const { ask, run, store, returns, requests } = await fixture(t, async body => {
@@ -519,7 +597,7 @@ test('private returns run under exhausted budget and cannot be steered by a fore
     return body.messages.at(-1)?.role === 'tool' ? reply(tool(body)) : reply(undefined, [spawn('check')]);
   }, true);
   const automation = run.automation!;
-  automation.setPolicy('owner', { maxNotificationsPerHour: 1, quietStart: '00:00', quietEnd: '23:59' });
+  automation.setPolicy('owner', { quietStart: '00:00', quietEnd: '23:59' });
   await automation.notify('owner', { text: 'prior', urgency: 'normal' }, automation.signal);
   const id = JSON.parse((await ask('investigate')).text).subagentId;
   await reviewing.promise;
@@ -533,7 +611,8 @@ test('private returns run under exhausted budget and cannot be steered by a fore
   assert.equal(store.list('owner').items.length, 1);
   assert.equal(automation.latestOutboxSeq('owner'), 1);
   assert.equal(job(store, id).notified, false);
-  assert.ok(requests.some(r => JSON.stringify(r.messages).includes('Notification budget exceeded')));
+  assert.equal(returns()[0]!.tools.some(t => t.function.name === 'notify_user'), false);
+  assert.ok(returns()[0]!.tools.some(t => t.function.name === 'report_outcome'));
 });
 
 test('a full mailbox spends no attempts and eventually delivers after admission opens', async t => {

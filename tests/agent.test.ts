@@ -1741,7 +1741,7 @@ test('Worker review applies the tool filter after MCP discovery and cannot repea
   assert.ok(!names(requests[0]!).includes('render_a2ui'));
   for (const request of requests.slice(-reviews)) {
     assert.ok(names(request).includes('history_search'));
-    assert.ok(!names(request).some(name => ['codemode', 'notify_user', 'render_a2ui'].includes(name)));
+    assert.ok(!names(request).some(name => ['codemode', 'notify_user', 'report_outcome', 'render_a2ui'].includes(name)));
   }
   await run({ ...turn, request: 'chat', principalId: 'owner', text: 'check foreground' }, AbortSignal.timeout(8000));
   for (const name of ['notify_user', 'codemode', 'render_a2ui']) assert.ok(names(requests.at(-1)!).includes(name));
@@ -1813,7 +1813,7 @@ test('an early direct MCP callback waits for submission context and lets the mai
     ]);
     if (requests.length === 2) return streamReply(res, '检查中。');
     if (requests.length === 3) return streamReply(res, undefined, [
-      { name: 'notify_user', args: { urgency: 'normal', text: '需要你选择目录。' } },
+      { name: 'report_outcome', args: { reason: 'decision_required', text: '需要你选择目录。' } },
     ]);
     streamReply(res, 'Waiting for a decision.');
   });
@@ -1828,6 +1828,9 @@ test('an early direct MCP callback waits for submission context and lets the mai
   const timeout = AbortSignal.timeout(8000);
   while (run.automation!.workers.pending().length) await delay(10, undefined, { signal: timeout });
   assert.equal(requests.length, 4);
+  assert.equal(requests[0]!.tools.some(t => t.function.name === 'report_outcome'), false);
+  assert.ok(requests[2]!.tools.some(t => t.function.name === 'report_outcome'));
+  assert.equal(requests[2]!.tools.some(t => t.function.name === 'notify_user'), false);
   assert.match(latestUser(requests[2]!), /"mandate":"inspect only"/);
   assert.match(latestUser(requests[2]!), /"request":"检查目录"/);
   assert.equal(run.automation!.nextOutboxEvent('owner', 0)?.text, '需要你选择目录。');

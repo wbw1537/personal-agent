@@ -159,7 +159,7 @@ test('light idle close has no reflection and the next episode gets one ordered b
   assert.match(all(foreground), /<model>\s*The leading turn_meta identifies the selected model\..*runtime status.*\s*<\/model>/);
   assert.ok(f.requests.slice(0, 3).every(request => prefix(request) === prefix(foreground)));
   assert.equal(prefix(f.requests[3]!), prefix({ ...foreground,
-    tools: foreground.tools?.filter(tool => !['render_a2ui', 'read_attachment', 'recall', 'recall_wait'].includes(tool.function.name) && !tool.function.name.startsWith('subagent_')) }));
+    tools: foreground.tools?.filter(tool => !['render_a2ui', 'read_attachment', 'recall', 'recall_wait', 'notify_user'].includes(tool.function.name) && !tool.function.name.startsWith('subagent_')) }));
   await run.close?.();
 });
 

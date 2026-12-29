@@ -11,6 +11,8 @@ type Terminal = Exclude<Status, 'running' | 'cancel_requested'>;
 export type SubagentUsage = TurnUsage & { cacheWrite: number; totalTokens: number };
 type Origin = {
   episodeId: string; sessionId: string;
+  requestId?: string;
+  exploration?: boolean;
   request: string; task: string; requestTruncated?: boolean; taskTruncated?: boolean;
 };
 type Policy = 'parent' | 'silent' | 'notify';
@@ -94,7 +96,7 @@ export class SubagentStore {
       .run(principal, this.now() - retentionMs, principal);
   }
 
-  start(principal: string, id: string, origin: Origin, model: string, policy: Policy) {
+  start(principal: string, id: string, origin: Origin, model: string, policy: Exclude<Policy, 'notify'>) {
     return transaction(this.db, () => {
       this.prune(principal);
       if (this.db.prepare('SELECT 1 FROM subagents WHERE principal=? LIMIT 1 OFFSET 255').get(principal)) return false;
@@ -105,6 +107,32 @@ export class SubagentStore {
       this.append(id, { type: 'started' });
       return true;
     });
+  }
+
+  awaitingResult(principal: string, requestId: string, current?: string) {
+    return !!this.db.prepare(`SELECT 1 FROM subagents WHERE principal=? AND policy='parent'
+      AND callback IN ('waiting','pending','delivering') AND id IS NOT ?
+      AND json_extract(origin,'$.requestId')=? LIMIT 1`).get(principal, current ?? null, requestId);
+  }
+
+  // Only an actual candidate needs a private review. Reuse the same durable
+  // receipt and retry path as an asynchronous child, without starting a job.
+  reviewExploration(principal: string, id: string, model: string, finding: string) {
+    const origin: Origin = { episodeId: '', sessionId: 'automation', exploration: true,
+      request: '', task: 'Review a proposed finding from autonomous exploration.' };
+    const saved = transaction(this.db, () => {
+      this.prune(principal);
+      if (this.db.prepare('SELECT 1 FROM subagents WHERE principal=? LIMIT 1 OFFSET 255').get(principal)) return false;
+      const at = this.now();
+      this.db.prepare(`INSERT INTO subagents
+        (id,principal,origin,model,policy,started,updated,ended,status,result,callback,indexed)
+        VALUES(?,?,?,?,'parent',?,?,?,'completed',?,'pending',1)`)
+        .run(id, principal, JSON.stringify(origin), model, at, at, at, finding);
+      this.append(id, { type: 'terminal', status: 'completed' });
+      return true;
+    });
+    if (saved) this.wake?.(principal);
+    return saved;
   }
 
   private append(id: string, event: Event) {
@@ -128,7 +156,7 @@ export class SubagentStore {
   // Called inside the notification outbox transaction, including on callback replay.
   markNotified(principal: string, id: string) {
     return this.db.prepare(`UPDATE subagents SET notified=1 WHERE principal=? AND id=? AND notified=0
-      AND ((policy='notify' AND status='running') OR (policy='parent' AND callback='delivering'))`)
+      AND policy='parent' AND callback='delivering'`)
       .run(principal, id).changes === 1;
   }
 
@@ -242,9 +270,10 @@ export class SubagentStore {
     const row = this.db.prepare(`SELECT * FROM subagents WHERE principal=? AND callback='pending'
       ORDER BY next_try,seq LIMIT 1`).get(principal) as Row | undefined;
     if (!row) return;
-    const summary = excerpt(row.result ?? '', 1024);
+    const origin = JSON.parse(row.origin) as Origin;
+    const summary = origin.exploration ? row.result ?? '' : excerpt(row.result ?? '', 1024);
     const event: SubagentReturn = {
-      subagentId: row.id, origin: JSON.parse(row.origin), status: row.status, error: row.error, summary,
+      subagentId: row.id, origin, status: row.status, error: row.error, summary,
       truncated: Boolean(row.truncated) || summary !== row.result, attempt: row.attempts + 1, notified: Boolean(row.notified),
     };
     return { event, delay: row.next_try - this.now() };

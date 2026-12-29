@@ -8,20 +8,64 @@ import { test, type TestContext } from 'node:test';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import { AutomationStore } from '../src/automation.js';
+import { AutomationStore, type TriggerJob } from '../src/automation.js';
 import type { ProactiveEvent } from '../src/contract.js';
 import {
   ExtensionInputError, ExtensionRuntime, ExtensionStore, intersectAllowedTools, isPrivilegedTool, isToolAllowed,
   MAX_EXTENSION_KV_VALUE_BYTES,
 } from '../src/extensions.js';
 import { agentServer } from '../src/http.js';
+import { PrincipalMailbox } from '../src/mailbox.js';
 import { piRunner } from '../src/pi.js';
+import { startTriggers } from '../src/triggers.js';
 
 const principal = 'wbw1537';
 const agentToken = 'extensions-fixture-agent-secret';
 const triggerToken = 'extensions-fixture-trigger-secret';
 const agentAuth = { Authorization: 'Bearer ' + agentToken, 'Content-Type': 'application/json' };
 const triggerAuth = { Authorization: 'Bearer ' + triggerToken, 'Content-Type': 'application/json' };
+
+test('exploration extensions cannot bypass review via direct, handler or fallback delivery', async t => {
+  const automation = new AutomationStore();
+  const store = new ExtensionStore();
+  const calls: string[] = [];
+  const recorded: string[] = [];
+  const runtime = new ExtensionRuntime(store, async (_owner, tool) => { calls.push(tool); return {}; });
+  store.saveVersion(principal, {
+    id: 'investigate', manifest: { description: 'fixture', kind: 'handler', allowedTools: ['notify_user'] },
+    code: `
+      if (input.summary === 'fail') throw Error('private failure');
+      try { await tools.notify_user({ urgency: 'normal', text: 'direct' }); }
+      catch { /* Continue with a proposal when direct delivery is unavailable. */ }
+      return { action: 'notify', text: 'evidence', urgency: 'normal' };
+    `,
+  });
+  store.activateVersion(principal, 'investigate', 1);
+  const mailbox = new PrincipalMailbox(async () => ({ version: 1, text: '' }));
+  const triggers = startTriggers(automation, mailbox, 60_000, undefined, undefined,
+    (job, signal) => runtime.runHandler(job, signal), result => recorded.push(result.id));
+  t.after(() => { triggers.stop(); store.close(); automation.close(); });
+  const fire = async (id: string, source: string, summary: string) => {
+    const job: TriggerJob = { eventId: id, handlerType: 'extension', extensionId: 'investigate',
+      fallbackPolicy: 'notify_template', priority: 'normal', respectQuietHours: true,
+      event: { principal, source, kind: 'schedule.fired', payload: { scheduleId: 'explore_push_next' }, summary } };
+    triggers.enqueue(job);
+    await waitFor(() => recorded.includes(id));
+  };
+  await fire('first', 'schedule', 'proposed');
+  await fire('second', 'schedule', 'fail');
+  assert.deepEqual(calls, []);
+  assert.equal(automation.latestOutboxSeq(principal), 0);
+  const review = automation.subagents.next(principal)!.event;
+  assert.equal(review.origin.exploration, true);
+  assert.equal(review.summary, 'evidence');
+  // An external alert cannot claim the reserved schedule by copying its payload.
+  await fire('third', 'monitor', 'important');
+  assert.deepEqual(calls, ['notify_user']);
+  assert.equal(automation.nextOutboxEvent(principal, 0)?.text, 'evidence');
+  await fire('fourth', 'monitor', 'fail');
+  assert.match(automation.nextOutboxEvent(principal, 1)!.text, /Fallback alert/);
+});
 
 type RecordedRequest = {
   model: string;

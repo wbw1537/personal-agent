@@ -12,6 +12,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.view.WindowInsets;
 import android.webkit.*;
 import android.widget.FrameLayout;
@@ -20,11 +21,12 @@ import java.util.LinkedHashSet;
 
 public final class ConsoleActivity extends Activity {
     private static final int MICROPHONE = 1;
+    private static final int NOTIFICATIONS = 2;
     private WebView web;
     private PermissionRequest pending;
     private ValueCallback<Uri[]> attachments;
     private AlertDialog sources;
-    private int pickerCode = MICROPHONE;
+    private int pickerCode = NOTIFICATIONS;
     private String origin;
 
     @Override public void onCreate(Bundle state) {
@@ -43,6 +45,7 @@ public final class ConsoleActivity extends Activity {
         root.addView(web);
         setContentView(root);
         WebSettings settings = web.getSettings();
+        settings.setUserAgentString(settings.getUserAgentString() + " PersonalAgentAndroid/1.1");
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setAllowContentAccess(false);
@@ -57,9 +60,17 @@ public final class ConsoleActivity extends Activity {
                 finishPicker(null);
             }
 
+            @Override public void onPageFinished(WebView view, String url) {
+                if (onConsole()) NotificationService.resume(ConsoleActivity.this);
+            }
+
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
                 if (!request.isForMainFrame()) return true;
+                if (trusted(url) && "/android-notifications".equals(url.getEncodedPath())) {
+                    if (onConsole() && request.hasGesture() && hasWindowFocus()) manageNotifications();
+                    return true;
+                }
                 if (trusted(url) && "/".equals(url.getPath())) return false;
                 if (request.hasGesture() && "https".equals(url.getScheme()) && url.getHost() != null) {
                     try {
@@ -132,7 +143,7 @@ public final class ConsoleActivity extends Activity {
 
     private void openPicker(boolean photos, boolean multiple) {
         // A reload can cancel the WebView callback while the old picker is still open.
-        pickerCode = pickerCode == 0xffff ? MICROPHONE + 1 : pickerCode + 1;
+        pickerCode = pickerCode == 0xffff ? NOTIFICATIONS + 1 : pickerCode + 1;
         if (photos && Build.VERSION.SDK_INT >= 33) {
             Intent picker = new Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*");
             if (multiple) picker.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit());
@@ -190,11 +201,61 @@ public final class ConsoleActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
+        if (code == NOTIFICATIONS) {
+            if (onConsole() && results.length == 1 && results[0] == PackageManager.PERMISSION_GRANTED) {
+                enableNotifications();
+            } else {
+                Toast.makeText(this, "未开启通知，可在系统设置中允许", Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
         if (code != MICROPHONE || pending == null) return;
         if (results.length == 1 && results[0] == PackageManager.PERMISSION_GRANTED) {
             pending.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
         } else pending.deny();
         pending = null;
+    }
+
+    private void manageNotifications() {
+        boolean enabled = NotificationService.enabled(this);
+        new AlertDialog.Builder(this).setTitle(enabled ? "系统通知已开启" : "开启系统通知")
+            .setMessage("直连家庭服务，接收主动提醒和本机的回复完成提示。后台会保留一条连接通知，断线时自动重连。"
+                + (enabled ? "\n\n可在系统设置中分别管理提醒声音和锁屏显示。" : ""))
+            .setPositiveButton(enabled ? "关闭通知" : "开启", (dialog, which) -> {
+                if (enabled) NotificationService.disable(this);
+                else if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{ Manifest.permission.POST_NOTIFICATIONS }, NOTIFICATIONS);
+                } else enableNotifications();
+            })
+            .setNegativeButton("取消", null)
+            .setNeutralButton("系统设置", (dialog, which) -> startActivity(
+                new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())))
+            .show();
+    }
+
+    private void enableNotifications() {
+        if (!NotificationService.enable(this)) {
+            Toast.makeText(this, "请在系统设置允许通知后重试", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        NotificationService.visible = true;
+        NotificationService.resume(this);
+    }
+
+    @Override protected void onPause() {
+        NotificationService.visible = false;
+        super.onPause();
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (NotificationService.OPEN.equals(intent.getAction()) && onConsole()) {
+            web.evaluateJavascript("window.dispatchEvent(new Event('personal-agent-open'))", null);
+        }
     }
 
     @Override public void onBackPressed() {

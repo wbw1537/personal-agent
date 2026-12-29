@@ -29,6 +29,57 @@ The script verifies the signature and alignment of
 `dist/android/PersonalAgent.apk`. Publish the signed file on the private
 origin. Verify its digest against the downloaded bytes.
 
+## System notifications
+
+Update the Agent and Console, then install the signed 1.1.0 APK over the
+old app. In the app, open **更多 → 系统通知 → 管理 → 开启** and allow
+[notifications](https://developer.android.com/develop/ui/compose/notifications/notification-permission)
+on Android 13 and later. This setting is off on first install. The
+[foreground service](../android/NotificationService.java) maintains one
+visible connection notification. Use its **关闭通知** action to disconnect
+and clear the opt-in, or use the same menu in the app. **系统设置** opens
+Android controls for individual notification channels.
+
+| Channel | Behavior |
+| --- | --- |
+| 后台连接 | Ongoing status, silent by default. |
+| 主动提醒 | Normal alerts including main-agent outcomes. |
+| 紧急告警 | Critical alerts allowed by quiet-hours policy. |
+| 静默提醒 | Low urgency and quiet-hours downgrades, silent by default. |
+| 回复完成 | Generic hint for a successful reply to this session while the app is in the background. |
+
+The [client](../android/NotificationFeed.java) uses the configured HTTPS
+origin and its public CA. It forwards only the Console session cookie
+and refuses redirects. The direct stream needs a working private route.
+The app never embeds an Agent bearer token and needs no external push
+provider. Alerts use private lock-screen visibility with a generic public
+version. Check the phone's lock-screen settings for sensitive content.
+
+First connection starts at the latest sequence. On reconnect the app
+requests newer Android alerts in the owner's last 200 outbox entries.
+Save the cursor after posting. Reply signals use a separate ID and no
+message text. Only the latest successful completion is available for
+15 minutes in the originating server session. A service restart clears
+these transient signals. Tap a notification to return to the Console.
+
+The user-enabled [special-use foreground service](https://developer.android.com/develop/background-work/services/fgs/service-types#special-use)
+attempts to resume on device boot, APK replacement and app launch.
+Reopen the app after a force stop or to renew an expired session.
+[Doze](https://developer.android.com/training/monitoring-device-state/doze-standby),
+device power management and network availability can delay delivery.
+The app does not request battery exemptions or hold a wake lock.
+
+Run the host-side stream tests with JDK 17. Set `ANDROID_JSON_JAR` to
+the test-only `com.vaadin.external.google:android-json:0.0.20131108.vaadin1`
+jar. Android supplies `org.json` in the APK runtime.
+
+```sh
+classes=$(mktemp -d)
+javac --release 11 -cp "$ANDROID_JSON_JAR" -d "$classes" \
+  android/NotificationFeed.java android/tests/NotificationFeedTest.java
+java -ea -cp "$classes:$ANDROID_JSON_JAR" dev.wbw1537.personalagent.NotificationFeedTest
+```
+
 ## Attachments
 
 Install version 1.0.1 or later over the existing app to enable the Console
@@ -53,8 +104,13 @@ persistent URI grant is needed.
   Enable JavaScript and DOM storage for the Console. Avoid a general-purpose
   JavaScript bridge.
 * Support Back, the soft keyboard, system insets and rotation. Test text
-  composition and interrupted streams. A WebView alone does not keep a
-  server turn alive after Android kills its process.
+  composition and interrupted streams. Reopen an interrupted conversation
+  and verify that the server result appears in history.
+* Deny the notification permission and verify chat still works. Enable it,
+  background the app, check a reply, then test quiet and urgent alerts on
+  a locked screen. Interrupt the route, reconnect, verify one copy of each
+  missed alert, disable notifications and reboot. The connection must stay
+  off until explicitly enabled again.
 * Tap **＋ → 从相册选择** and select a JPEG and a PNG. Confirm both appear
   above the draft, remove one, send, then reopen the conversation and check
   the remaining image above the message. Try **＋ → 选择文件** with a PDF.
@@ -68,6 +124,4 @@ persistent URI grant is needed.
 * Check [local network permission](https://developer.android.com/privacy-and-security/local-network-permission)
   for apps targeting API 37 or later. WebView inherits the app's permission.
 
-A separate native message list, rendering engine, background notification
-service or share target can wait for a concrete need. No APK build or
-Android dependency is required for the current Console.
+The browser Console runs independently of the Android build.

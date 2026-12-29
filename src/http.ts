@@ -138,19 +138,21 @@ function outboxStream(store: AutomationStore) {
   // A Console can miss turns on another adapter while disconnected. Keep
   // this invalidation token separate from the durable notification cursor.
   let historyVersion = randomUUID();
-  const clients = new Map<ServerResponse, { principal: string; send: () => void }>();
+  const clients = new Map<ServerResponse, { principal: string; send: () => void; authorized?: () => boolean }>();
   const unsubscribe = store.onOutbox(event => {
     for (const client of clients.values()) {
       if (client.principal === event.principalId) client.send();
     }
   });
   const timer = setInterval(() => {
-    for (const res of clients.keys()) {
+    for (const [res, client] of clients) {
+      if (client.authorized && !client.authorized()) { res.end(); continue; }
       if (!res.destroyed && !res.writableEnded && !res.writableNeedDrain) res.write(': keepalive\n\n');
     }
   }, 20_000).unref();
 
-  function open(req: IncomingMessage, res: ServerResponse, params: URLSearchParams, principal: string, watchHistory: boolean) {
+  function open(req: IncomingMessage, res: ServerResponse, params: URLSearchParams, principal: string, watchHistory: boolean,
+    authorized?: () => boolean, latestReply?: () => { id: string; at: number } | undefined) {
     const after = req.headers['last-event-id'] ?? params.get('after') ?? undefined;
     if (!principalPattern.test(principal) || (after !== undefined &&
       (typeof after !== 'string' || !/^\d+$/.test(after) || !Number.isSafeInteger(Number(after))))) {
@@ -161,11 +163,19 @@ function outboxStream(store: AutomationStore) {
       if (!/^[a-z0-9_-]{1,32}$/.test(channel)) return json(res, 400, { error: 'Invalid event stream channel' });
     }
     if (clients.size >= 16) return json(res, 429, { error: 'Too many event stream subscribers' });
-    let cursor = after === undefined ? store.latestOutboxSeq(principal) : Number(after);
+    const latest = store.latestOutboxSeq(principal);
+    let cursor = after === undefined ? latest : Number(after);
+    let sentReply: string | undefined;
     let sentVersion: string | undefined;
     const send = () => {
       try {
+        if (authorized && !authorized()) { res.end(); return; }
         while (!res.destroyed && !res.writableEnded && !res.writableNeedDrain) {
+          const reply = latestReply?.();
+          if (reply && sentReply !== reply.id) {
+            sentReply = reply.id;
+            if (!res.write(`event: reply\ndata: ${JSON.stringify(reply)}\n\n`)) return;
+          }
           if (watchHistory && sentVersion !== historyVersion) {
             sentVersion = historyVersion;
             if (!res.write(`event: history\ndata: ${sentVersion}\n\n`)) return;
@@ -180,12 +190,13 @@ function outboxStream(store: AutomationStore) {
         res.destroy();
       }
     };
-    clients.set(res, { principal, send });
+    clients.set(res, { principal, send, authorized });
     res.once('close', () => clients.delete(res));
     res.on('drain', send);
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store',
       Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
+      'X-PA-Latest-Seq': String(latest),
     });
     res.flushHeaders();
     send();
@@ -207,6 +218,9 @@ function outboxStream(store: AutomationStore) {
   return {
     open, close,
     get historyVersion() { return historyVersion; },
+    replyCompleted(principal: string) {
+      for (const client of clients.values()) if (client.principal === principal) client.send();
+    },
     historyChanged(principal: string) {
       historyVersion = randomUUID();
       for (const client of clients.values()) {
@@ -529,7 +543,10 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
         return notificationAudio ? json(res, 200, notificationAudio) : json(res, 404, { error: 'Notification audio unavailable' });
       }
       if (!triggers || store.signal.aborted) return json(res, 503, { error: 'Event stream unavailable' });
-      return events.open(req, res, params, principal, defaultPrincipalAuth && params.get('history') === '1');
+      const sessionId = cookieSession && cookie.id;
+      return events.open(req, res, params, principal, defaultPrincipalAuth && params.get('history') === '1',
+        sessionId && !trustedLanAuth ? () => Boolean(sessions.authenticate(sessionId, false)) : undefined,
+        sessionId && params.get('replies') === '1' ? () => sessions.latestReply(sessionId) : undefined);
     }
     if (audioPath) {
       if (!audio) return audioError(res, 503, 'Voice Gateway unavailable');
@@ -617,6 +634,8 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     if (id) {
       turns.finish(id, result);
       if (result.type === 'done' && !result.superseded && cookieSession && cookie.id && origin) {
+        sessions.completed(cookie.id, id);
+        events.replyCompleted(defaultPrincipal);
         const subscription = sessions.push(cookie.id);
         if (subscription) void push.completed(subscription, origin, id).catch(() => {
           console.warn(JSON.stringify({ event: 'console_push_failed' }));

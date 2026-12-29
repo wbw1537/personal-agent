@@ -39,7 +39,7 @@ function check(condition: unknown, message: string): asserts condition {
 
 export const forbiddenExtensionTools = new Set([
   'runtime', 'extension_manage', 'compact_context', 'render_a2ui', 'speak', 'update_state', 'spawn_subagent', 'codemode',
-  'subagent_list', 'subagent_get', 'subagent_events', 'subagent_cancel', 'subagent_steer',
+  'subagent_list', 'subagent_get', 'subagent_events', 'subagent_cancel', 'subagent_steer', 'report_outcome',
 ]);
 
 const safeBuiltinExtensionTools = new Set([
@@ -82,7 +82,7 @@ const handlerReturnSchema = z.discriminatedUnion('action', [
     title: z.string().min(1).max(160).optional(),
     text: z.string().min(1).max(3000),
     speakText: z.string().max(500).optional(),
-    channels: z.array(z.enum(proactiveChannels)).min(1).max(2).optional(),
+    channels: z.array(z.enum(proactiveChannels)).min(1).max(proactiveChannels.length).optional(),
     dedupeKey: z.string().min(1).max(160).optional(),
     dedupeWindowSeconds: z.number().int().min(0).max(86400).optional(),
     inbox: z.boolean().optional(),
@@ -1170,6 +1170,7 @@ export class ExtensionRuntime {
       input: job.input,
       signal,
       outerAllowedTools: job.allowedTools,
+      denyNotify: job.denyNotify,
       timezone: job.timezone,
     });
     if (!report.ok) {

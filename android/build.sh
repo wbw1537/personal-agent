@@ -25,7 +25,8 @@ XML
 echo "<resources><string name=\"origin\">$CONSOLE_ORIGIN</string></resources>" > "$tmp/res/values/origin.xml"
 "$tools/aapt2" compile --dir "$tmp/res" -o "$tmp/res.zip"
 "$tools/aapt2" link -o "$tmp/app.apk" -I "$platform" --manifest AndroidManifest.xml --java "$tmp/src" "$tmp/res.zip"
-javac --release 11 -classpath "$platform" -encoding UTF-8 -d "$tmp/classes" "$tmp/src/dev/wbw1537/personalagent/R.java" ConsoleActivity.java
+javac --release 11 -classpath "$platform" -encoding UTF-8 -d "$tmp/classes" "$tmp/src/dev/wbw1537/personalagent/R.java" \
+    ConsoleActivity.java NotificationService.java NotificationFeed.java
 jar cf "$tmp/classes.jar" -C "$tmp/classes" .
 "$tools/d8" --release --lib "$platform" --min-api 26 --output "$tmp" "$tmp/classes.jar"
 zip -qj "$tmp/app.apk" "$tmp/classes.dex"

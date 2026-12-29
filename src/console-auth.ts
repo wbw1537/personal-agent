@@ -8,7 +8,10 @@ const absoluteTtl = 24 * 60 * 60 * 1000;
 const maxAge = absoluteTtl / 1000;
 export const hash = (value: string) => createHash('sha256').update(value).digest();
 
-type Session = { push?: PushSubscription; principalId: string; idleUntil: number; expiresAt: number };
+type Session = {
+  push?: PushSubscription; principalId: string; idleUntil: number; expiresAt: number;
+  reply?: { id: string; at: number };
+};
 export type ConsoleAuthMode = 'token' | 'trusted-lan';
 export type ConsoleAuth =
   | { authenticated: false }
@@ -78,6 +81,19 @@ export class ConsoleSessionStore {
 
   push(id: string) {
     return this.authenticate(id, false) && this.sessions.get(hash(id).toString('hex'))?.push;
+  }
+
+  completed(id: string, requestId: string) {
+    if (!this.authenticate(id, false)) return;
+    this.sessions.get(hash(id).toString('hex'))!.reply = { id: requestId, at: this.now() };
+  }
+
+  // An opt-in listener can recover its latest completion after a short disconnect.
+  // Never send answer text or extend the browser's session from a heartbeat.
+  latestReply(id: string) {
+    if (!this.authenticate(id, false)) return;
+    const reply = this.sessions.get(hash(id).toString('hex'))?.reply;
+    return reply && this.now() - reply.at < 15 * 60_000 ? reply : undefined;
   }
 
   revoke(id: string | undefined) {

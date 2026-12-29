@@ -149,8 +149,12 @@ principal before reading or controlling work. See the
 The automation store holds schedules, trigger admission rules, attention
 policy, audit and notification outbox. A dedicated credential authenticates L1
 trigger producers, rules decide whether to dispatch background work, and
-delivery policy gates notifications. L3 subscribers use a persisted cursor to
-recover notifications. A claimed schedule advances before background dispatch,
+delivery policy gates notifications. [Main-agent review](src/outcome.ts)
+keeps private returns out of the outbox until a verified outcome or a
+user decision. L3 subscribers use a persisted cursor to recover notifications.
+The opt-in [Android service](android/NotificationService.java) shares the
+Console origin and listens directly for alerts and session-local reply signals.
+A claimed schedule advances before background dispatch,
 so a crash in that interval can lose the run. Clients retain ownership of
 presentation and playback.
 

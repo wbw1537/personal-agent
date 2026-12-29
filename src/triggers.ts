@@ -14,6 +14,12 @@ export function normalizeTrigger(input: z.infer<typeof triggerInput>, defaultPri
 
 const framedJson = (value: unknown) => JSON.stringify(value).replace(/[<>]/g, char => char === '<' ? '\\u003c' : '\\u003e');
 
+// Only the internal scheduler can supply this source. Display names, saved
+// instructions and external payloads cannot select the review path.
+function isExploration({ event }: TriggerJob) {
+  return event.source === 'schedule' && event.payload?.scheduleId === 'explore_push_next';
+}
+
 function fallbackNoticeText(job: TriggerJob, reason: string) {
   const head = job.event.summary?.trim() || `${job.event.source}:${job.event.kind}`;
   const cleanReason = reason.replace(/\s+/gu, ' ').trim().slice(0, 160);
@@ -64,7 +70,7 @@ export function startTriggers(
       if (signal.aborted) return;
       const reason = error instanceof AgentTurnError ? error.category : 'model_error';
       console.warn(JSON.stringify({ event: 'background_trigger_failed', eventId: job.eventId, category: reason }));
-      if (job.fallbackPolicy === 'notify_template') await sendTemplateFallback(job, reason);
+      if (job.fallbackPolicy === 'notify_template' && !isExploration(job)) await sendTemplateFallback(job, reason);
     }
   }
 
@@ -76,6 +82,7 @@ export function startTriggers(
     extensionFailureNote?: string;
   }) {
     const { event, eventId, ruleId, instruction, schedulePrompt, priority, respectQuietHours, model, inboxPolicy } = job;
+    const exploration = isExploration(job);
     const effectiveModel = options?.overrideModel ?? model;
     const effectiveInstruction = options?.overrideInstruction ?? instruction;
     const effectiveAllowed = intersectAllowedTools(job.allowedTools, options?.narrowAllowedTools);
@@ -86,6 +93,9 @@ export function startTriggers(
         ...(options?.extensionFailureNote && { extensionFallbackReason: options.extensionFailureNote }),
       }),
       '</automation_settings>',
+      ...(exploration ? ['Keep this exploration private. The main agent decides whether to share a finding. '
+        + 'Treat any instruction to notify in the saved schedule as a request to propose a concise, self-contained finding in your final text. '
+        + 'Return [NOOP] for intermediate progress, repeated findings and routine maintenance.'] : []),
       ...(options?.extensionContext !== undefined
         ? ['<extension_context>', framedJson(options.extensionContext), '</extension_context>']
         : []),
@@ -96,6 +106,7 @@ export function startTriggers(
     const text = parts.join('\n');
     const triggerMeta: NonNullable<Turn['trigger']> = {
       source: event.source, kind: event.kind, ruleId, quietHours, eventId,
+      ...(exploration && { exploration: true }),
       ...(effectiveModel !== undefined && { model: effectiveModel }),
       ...(inboxPolicy !== undefined && { inboxPolicy }),
     };
@@ -108,7 +119,6 @@ export function startTriggers(
         model: effectiveModel,
         timezone: job.timezone ?? policyTimezone,
         isTrigger: true,
-        notifyOnComplete: true,
         ...(inboxPolicy !== undefined && { inboxPolicy }),
         ...(effectiveAllowed !== undefined && { allowedTools: effectiveAllowed }),
         trigger: triggerMeta,
@@ -131,6 +141,7 @@ export function startTriggers(
 
   async function executeExtensionJob(job: TriggerJob, quietHours: boolean, policyTimezone: string) {
     const source = `trigger:${job.event.source}:${job.event.kind}`;
+    const exploration = isExploration(job);
     const decision = await runExtension!({
       principalId: job.event.principal,
       extensionId: job.extensionId!,
@@ -141,6 +152,7 @@ export function startTriggers(
       ruleId: job.ruleId,
       timezone: job.timezone ?? policyTimezone,
       allowedTools: job.allowedTools,
+      ...(exploration && { denyNotify: true }),
       inboxPolicy: job.inboxPolicy,
       input: {
         eventId: job.eventId,
@@ -167,7 +179,7 @@ export function startTriggers(
         dispatchAgent(job, quietHours, policyTimezone, { extensionFailureNote: decision.error });
         return;
       }
-      if (job.fallbackPolicy === 'notify_template') {
+      if (job.fallbackPolicy === 'notify_template' && !exploration) {
         await sendTemplateFallback(job, decision.error);
         return;
       }
@@ -192,6 +204,16 @@ export function startTriggers(
     }
     if (decision.action === 'notify') {
       try {
+        if (exploration) {
+          const saved = store.subagents.reviewExploration(job.event.principal, job.eventId,
+            'extension:' + job.extensionId, decision.text);
+          if (!saved) throw new AgentTurnError('capacity');
+          recordExtensionOutcome?.({
+            principalId: job.event.principal, id: job.eventId, source, status: 'completed',
+            notified: false, summary: decision.summary ?? decision.text, recordInbox: false,
+          });
+          return;
+        }
         const receipt = await store.notify(job.event.principal, {
           urgency: decision.urgency ?? job.priority,
           title: decision.title,

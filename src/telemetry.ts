@@ -140,8 +140,9 @@ const knownArguments: Record<string, readonly string[]> = {
   trigger_rule_delete: ['id'],
   trigger_history_list: ['source', 'decision', 'limit'],
   attention_policy_get: [],
-  attention_policy_set: ['quietStart', 'quietEnd', 'timezone', 'allowCriticalInQuiet', 'maxNotificationsPerHour', 'defaultSpeak', 'reset'],
+  attention_policy_set: ['quietStart', 'quietEnd', 'timezone', 'allowCriticalInQuiet', 'defaultSpeak', 'reset'],
   notify_user: ['urgency', 'title', 'text', 'speakText', 'channels', 'dedupeKey', 'dedupeWindowSeconds'],
+  report_outcome: ['reason', 'title', 'text'],
   extension_manage: ['action', 'id', 'version', 'code', 'manifest', 'changelog', 'includeDisabled', 'includeCode', 'clearKv', 'input', 'replayTriggerEventId', 'dryRun', 'mockTools', 'prefix', 'limit'],
   extension_call: ['id', 'input'],
 };

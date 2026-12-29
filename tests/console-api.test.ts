@@ -9,6 +9,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { bearerMatches, ConsoleSessionStore, hash, parseAllowedOrigins } from '../src/console-auth.js';
 import type { Runner } from '../src/contract.js';
 import { agentServer } from '../src/http.js';
+import { AutomationStore } from '../src/automation.js';
 import { sseFrames } from '../web/src/sse.js';
 import { MemoryManager } from '../src/memory.js';
 import { piRunner } from '../src/pi.js';
@@ -315,6 +316,62 @@ test('Console replays owner notifications and learns about completed QQ turns in
   assert.deepEqual((await resumed.next()).value, { event: 'history', data: updated.historyVersion });
   assert.equal(JSON.parse((await resumed.next()).value!.data).id, missed.id);
   await resumed.return();
+});
+
+test('Android has its own cursor and receives only its own successful Console reply signal', { timeout: 10000 }, async t => {
+  const automation = new AutomationStore();
+  t.after(() => automation.close());
+  const Origin = 'https://private-console.example';
+  const run: Runner = async turn => {
+    if (turn.text === 'fail') throw Error('failed');
+    return { version: 1, text: 'private answer', ...(turn.text === 'cancel' && { superseded: true }) };
+  };
+  const base = await listen(t, agentServer(run, token, undefined, {
+    automation, allowedOrigins: Origin, defaultPrincipal: principal,
+  }));
+  const auth = base + '/v1/console/auth';
+  const login = async () => (await fetch(auth, { method: 'POST', headers: bearer }))
+    .headers.get('set-cookie')!.split(';')[0]!;
+  const Cookie = await login();
+  const other = await login();
+  const url = base + '/v1/events/stream?channel=android&replies=1';
+  const connect = (cookie: string, after?: number) => fetch(url, {
+    headers: { Cookie: cookie, Origin, ...after !== undefined && { 'Last-Event-ID': String(after) } },
+    signal: AbortSignal.timeout(6000),
+  });
+  const notify = (text: string, channels?: ('astrbot' | 'surface' | 'android')[]) =>
+    automation.notify(principal, { urgency: 'normal', text, channels }, automation.signal);
+  const old = await notify('old alert');
+  const response = await connect(Cookie);
+  assert.equal(response.headers.get('x-pa-latest-seq'), String(old.seq));
+  const stream = sseFrames(response.body!);
+  const send = async (id: string, text: string, cookie = Cookie) =>
+    postTurn(base, { sessionId: 'web-console', text }, { Cookie: cookie, Origin, 'x-console-request-id': id.repeat(32) });
+  await send('1', 'other device', other);
+  await send('2', 'fail');
+  await send('3', 'cancel');
+  await notify('screen only', ['surface']);
+  await notify('QQ only', ['astrbot']);
+  const live = await notify('arrived');
+  const frame = (await stream.next()).value!;
+  assert.equal(frame.event, 'proactive');
+  assert.equal(JSON.parse(frame.data).id, live.id);
+  await send('4', 'show result');
+  const reply = (await stream.next()).value!;
+  assert.equal(reply.event, 'reply');
+  const signal = JSON.parse(reply.data);
+  assert.deepEqual(Object.keys(signal).sort(), ['at', 'id']);
+  assert.equal(signal.id, '4'.repeat(32));
+  assert.equal(automation.latestOutboxSeq(principal), live.seq);
+  await stream.return();
+  const missed = await notify('mobile only', ['android']);
+  const recovered = sseFrames((await connect(Cookie, live.seq)).body!);
+  assert.deepEqual((await recovered.next()).value, reply);
+  assert.equal(JSON.parse((await recovered.next()).value!.data).id, missed.id);
+  await fetch(auth, { method: 'DELETE', headers: { Cookie, Origin } });
+  await notify('after logout');
+  assert.equal((await recovered.next()).done, true);
+  assert.equal((await connect(Cookie)).status, 401);
 });
 
 test('console episodes read the saved branch and fallback transcripts without initializing Pi or MCP', async t => {

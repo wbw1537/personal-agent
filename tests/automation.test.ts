@@ -149,14 +149,14 @@ test('automation CRUD stays principal-scoped and editable across SQLite reopen',
 
   const defaults = store.getPolicy(principal);
   assert.deepEqual(defaults, { quietStart: '23:00', quietEnd: '08:00', timezone: 'Asia/Shanghai',
-    allowCriticalInQuiet: true, maxNotificationsPerHour: 6, defaultSpeak: true });
+    allowCriticalInQuiet: true, defaultSpeak: true });
   assert.equal(quietHoursActive(defaults, date('2026-11-24T15:00:00Z')), true);
   assert.equal(quietHoursActive(defaults, date('2026-11-25T00:00:00Z')), false);
   const policy = store.setPolicy(principal, { quietStart: '11:20', quietEnd: '12:30', timezone: 'UTC',
-    allowCriticalInQuiet: false, maxNotificationsPerHour: 999, defaultSpeak: false });
-  assert.equal(policy.maxNotificationsPerHour, 30);
+    allowCriticalInQuiet: false, defaultSpeak: false });
   assert.equal(quietHoursActive(policy, date('2026-11-24T11:20:00Z')), true);
-  assert.equal(store.setPolicy('another', { maxNotificationsPerHour: 0 }).maxNotificationsPerHour, 1);
+  const attention = automationTools(store, principal, signal).find(t => t.name === 'attention_policy_set')!;
+  assert.equal(Check(attention.parameters, { maxNotificationsPerHour: 1 }), false);
   assert.throws(() => store.setPolicy(principal, { quietStart: '24:00' }), /HH:MM/);
   const sent = await store.notify(principal, { urgency: 'low', text: 'Persist me' }, signal());
   store.close();
@@ -192,8 +192,8 @@ test('schedule, rule, audit and outbox caps apply per principal', async t => {
   assert.ok(store.upsertRule(other, { id: 'rule-0', source: 'custom', eventMatch: '*', mode: 'observe' }));
   store.admit({ principal: other, source: 'custom', kind: 'others' });
   for (let i = 0; i < 501; i++) store.admit({ principal, source: 'windmill', kind: 'run.' + i });
-  store.setPolicy(principal, { maxNotificationsPerHour: 1, defaultSpeak: false });
-  const first = await store.notify(principal, { urgency: 'low', text: 'Budget debit' }, signal());
+  store.setPolicy(principal, { defaultSpeak: false });
+  const first = await store.notify(principal, { urgency: 'low', text: 'First' }, signal());
   const otherEvent = await store.notify(other, { urgency: 'critical', text: 'Other' }, signal());
   for (let i = 0; i < 201; i++) await store.notify(principal, { urgency: 'critical', text: 'Urgent ' + i }, signal());
   assert.equal(store.listHistory(principal, { limit: 100 }).length, 50);
@@ -202,7 +202,7 @@ test('schedule, rule, audit and outbox caps apply per principal', async t => {
   assert.equal(store.nextOutboxEvent(principal, 0)!.text, 'Urgent 1');
   assert.equal(store.nextOutboxEvent(other, 0)!.seq, otherEvent.seq);
   assert(first.seq < store.nextOutboxEvent(principal, 0)!.seq);
-  await assert.rejects(store.notify(principal, { urgency: 'normal', text: 'Still over budget' }, signal()), /budget exceeded/);
+  await store.notify(principal, { urgency: 'normal', text: 'Retained independently of other channels' }, signal());
   const db = new DatabaseSync(join(directory, 'automation.sqlite3'), { readOnly: true });
   try {
     assert.equal(db.prepare('SELECT count(*) AS n FROM trigger_events WHERE principal=?').get(principal)!.n, 500);
@@ -417,11 +417,11 @@ test('scheduler claims a persisted one-shot only once across connections and res
   } finally { restarted.close(); }
 });
 
-test('notify_user validates channel and dedupe arguments and defaults to silent AstrBot delivery', async t => {
+test('notify_user validates channels and dedupe arguments and defaults to both personal channels', async t => {
   const { store } = automation(t, '2026-11-24T02:00:00Z');
   const notices: string[] = [];
   const tool = automationTools(store, principal, signal, text => notices.push(text)).find(tool => tool.name === 'notify_user')!;
-  assert.match(tool.description, /astrbot is the default and primary trusted QQ\/chat archival channel/);
+  assert.match(tool.description, /both astrbot \(QQ\) and the private Android app/);
   assert.match(tool.description, /HomeView presence or Home Assistant context/);
   const input = { urgency: 'normal', text: 'Archived', speakText: 'Say this', dedupeKey: 'codex:fixture' };
   for (const invalid of [
@@ -430,6 +430,8 @@ test('notify_user validates channel and dedupe arguments and defaults to silent 
     { dedupeWindowSeconds: -1 }, { dedupeWindowSeconds: 86_401 }, { dedupeWindowSeconds: 1.5 },
   ]) assert.equal(Check(tool.parameters, { ...input, ...invalid }), false, JSON.stringify(invalid));
   assert.equal(Check(tool.parameters, { ...input, channels: ['surface', 'astrbot'], dedupeWindowSeconds: 86_400 }), true);
+  assert.equal(Check(tool.parameters, { ...input, channels: ['android'] }), true);
+  assert.equal(Check(tool.parameters, { ...input, channels: ['surface', 'android', 'astrbot'] }), true);
 
   const synthesize = t.mock.fn(async (text: string) => ({ mime: 'audio/mpeg', data: Buffer.from(text) }));
   store.setSynthesizer(synthesize);
@@ -437,7 +439,7 @@ test('notify_user validates channel and dedupe arguments and defaults to silent 
   await tool.execute('duplicate', input, signal());
   assert.deepEqual(notices, ['Archived']);
   const archived = store.nextOutboxEvent(principal, 0)!;
-  assert.deepEqual(archived.channels, ['astrbot']);
+  assert.deepEqual(archived.channels, ['astrbot', 'android']);
   assert.equal(archived.speechText, undefined);
   assert.equal(archived.audio, undefined);
   assert.equal(synthesize.mock.callCount(), 0);
@@ -450,9 +452,8 @@ test('notify_user validates channel and dedupe arguments and defaults to silent 
   assert.equal(synthesize.mock.callCount(), 1);
 });
 
-test('outbox dedupe runs before synthesis and budget checks, and expires at the window boundary', async t => {
+test('outbox dedupe runs before synthesis and expires at the window boundary', async t => {
   const { store, advance } = automation(t, '2026-11-24T02:00:00Z');
-  store.setPolicy(principal, { maxNotificationsPerHour: 1 });
   const synthesize = t.mock.fn(async (text: string) => ({ mime: 'audio/mpeg', data: Buffer.from(text) }));
   store.setSynthesizer(synthesize);
   const listener = t.mock.fn();
@@ -474,8 +475,6 @@ test('outbox dedupe runs before synthesis and budget checks, and expires at the 
   assert.notEqual(fresh.id, original.id);
   assert.equal(fresh.deduped, undefined);
   assert.equal(listener.mock.callCount(), 3);
-  await assert.rejects(send(principal, 0), /budget exceeded/);
-  advance(3_600_000);
   const bypassed = await send(principal, 0);
   assert.notEqual(bypassed.id, fresh.id);
   assert.equal(listener.mock.callCount(), 4);
@@ -505,7 +504,6 @@ test('outbox migrates existing rows and dedupes concurrent writes across SQLite 
     ['principal', 'dedupe_key', 'created_at_ms']);
   db.close();
 
-  first.setPolicy(principal, { maxNotificationsPerHour: 1 });
   const gate = Promise.withResolvers<void>();
   const synthesize = t.mock.fn(async () => {
     await gate.promise;
@@ -526,12 +524,36 @@ test('outbox migrates existing rows and dedupes concurrent writes across SQLite 
   assert.equal(listener.mock.callCount(), 1);
   assert.equal(first.nextOutboxEvent(principal, legacy.seq)?.id, original!.id);
   assert.equal(second.nextOutboxEvent(principal, original!.seq), undefined);
-  const budget = new DatabaseSync(filename, { readOnly: true });
-  assert.equal(budget.prepare('SELECT count(*) AS used FROM notification_budget').get()?.used, 1);
-  budget.close();
 });
 
-test('notify enforces quiet hours and hourly budget and tolerates synthesis failure', async t => {
+test('existing limits and usage cannot prevent new notifications, even across a restart', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'homeview-old-budget-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = new AutomationStore(directory);
+  store.setPolicy(principal, { quietEnd: '07:55' });
+  store.close();
+  const db = new DatabaseSync(join(directory, 'automation.sqlite3'));
+  db.exec('CREATE TABLE IF NOT EXISTS notification_budget (principal TEXT, created_at_ms INTEGER)');
+  db.prepare('UPDATE attention_policy SET max_notifications_per_hour=1 WHERE principal=?').run(principal);
+  db.prepare('INSERT INTO notification_budget VALUES (?,?)').run(principal, Date.now());
+  db.close();
+  const upgraded = new AutomationStore(directory);
+  t.after(() => upgraded.close());
+  assert.equal(upgraded.getPolicy(principal).quietEnd, '07:55');
+  assert.equal('maxNotificationsPerHour' in upgraded.getPolicy(principal), false);
+  upgraded.setPolicy(principal, { defaultSpeak: false });
+  const next = await Promise.all(Array.from({ length: 32 }, (_, i) =>
+    upgraded.notify(principal, { urgency: i % 2 ? 'normal' : 'low', text: 'Alert ' + i,
+      channels: i % 2 ? ['astrbot'] : ['surface'] }, signal())));
+  assert.equal(new Set(next.map(n => n.seq)).size, 32);
+  assert.equal(upgraded.nextOutboxEvent(principal, next[30]!.seq)?.text, 'Alert 31');
+  const persisted = new DatabaseSync(join(directory, 'automation.sqlite3'), { readOnly: true });
+  assert.equal(persisted.prepare('SELECT count(*) AS n FROM notification_budget').get()?.n, 1);
+  assert.equal(persisted.prepare('SELECT max_notifications_per_hour AS n FROM attention_policy').get()?.n, 1);
+  persisted.close();
+});
+
+test('notify enforces quiet hours and tolerates synthesis failure', async t => {
   const { store, advance } = automation(t);
   const calls: string[] = [];
   const synth: AudioProxy['synthesize'] = async (text, signal) => {
@@ -541,7 +563,7 @@ test('notify enforces quiet hours and hourly budget and tolerates synthesis fail
     return { mime: 'audio/mpeg', data: Buffer.from('voice:' + text) };
   };
   store.setSynthesizer(synth);
-  store.setPolicy(principal, { maxNotificationsPerHour: 1, defaultSpeak: false });
+  store.setPolicy(principal, { defaultSpeak: false });
   const normal = await store.notify(principal, { urgency: 'normal', title: 'Reminder', text: 'Visual', speakText: 'Read this',
     channels: ['surface', 'astrbot'] }, signal());
   const quiet = store.nextOutboxEvent(principal, 0)!;
@@ -550,8 +572,6 @@ test('notify enforces quiet hours and hourly budget and tolerates synthesis fail
     channels: ['surface', 'astrbot'], quietDowngraded: true, createdAt: '2026-11-24T16:30:00.000Z',
   });
   assert.deepEqual(calls, []);
-  await assert.rejects(store.notify(principal, { urgency: 'low', text: 'Over budget' }, signal()),
-    { message: 'Notification budget exceeded; wait or skip.' });
   const critical = await store.notify(principal, { urgency: 'critical', text: 'Urgent', speakText: 'Read urgently',
     channels: ['surface'] }, signal());
   const urgent = store.nextOutboxEvent(principal, quiet.seq)!;
@@ -580,9 +600,8 @@ test('notify enforces quiet hours and hourly budget and tolerates synthesis fail
   assert.deepEqual(calls, ['Read urgently', 'Voice fixture failure']);
 });
 
-test('concurrent notifications recheck budget and quiet hours before persisting audio', async t => {
+test('concurrent notifications recheck quiet hours before persisting audio', async t => {
   const { store, advance } = automation(t, '2026-11-24T14:59:59Z');
-  store.setPolicy(principal, { maxNotificationsPerHour: 1 });
   const gate = Promise.withResolvers<void>();
   let active = 0;
   store.setSynthesizer(async () => {
@@ -595,15 +614,17 @@ test('concurrent notifications recheck budget and quiet hours before persisting 
   assert.equal(active, 2);
   advance(1000);
   gate.resolve();
-  const [first, second] = await Promise.allSettled(started);
-  assert.equal(first.status, 'fulfilled');
-  assert.equal(second.status, 'rejected');
-  if (second.status === 'rejected') assert.match(second.reason.message, /budget exceeded/);
-  const event = store.nextOutboxEvent(principal, 0)!;
-  assert.equal(event.quietDowngraded, true);
-  assert.equal(event.speechText, undefined);
-  assert.equal(event.audio, undefined);
-  assert.equal(store.nextOutboxEvent(principal, event.seq), undefined);
+  const both = await Promise.all(started);
+  let after = 0;
+  for (const receipt of both) {
+    const event = store.nextOutboxEvent(principal, after)!;
+    assert.equal(event.id, receipt.id);
+    assert.equal(event.quietDowngraded, true);
+    assert.equal(event.speechText, undefined);
+    assert.equal(event.audio, undefined);
+    after = event.seq;
+  }
+  assert.equal(store.nextOutboxEvent(principal, after), undefined);
 });
 
 test('notify cancels unresponsive synthesis with the turn and delivers nothing after cancellation', async t => {
