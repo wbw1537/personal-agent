@@ -276,10 +276,37 @@ Redirects and OAuth negotiation are unavailable. A scan allows six seconds
 for connection and six seconds for listing, 64 pages, 1 MB per message and
 1,024 tools. Reject duplicate cursors or names and incomplete scans. Never
 return raw exceptions, cursors, authorization data or server instructions.
-Management only reports identifiers and structural schema fields. A site
+Ordinary management reports identifiers and structural schema fields. A site
 credential caps visible names. A Console bearer caps them at its configured
 names. Hidden tools contribute only to a count. Treat all remote metadata
 as untrusted, including descriptions, annotations and schema fields.
+
+An owner investigating missing tools may need the actual replacement names
+and schemas. A direct `runtime` call with `action:"mcp_discover"`, a configured
+server and `view:"offered"` creates a [private projection](../src/mcp-offered.ts)
+from the same scan before applying the execution allowlists. It uses the
+existing destination and identity. Ordinary discovery and registration still
+consume only the selected tools. The projection cannot feed publication,
+baseline approval, installation or dispatch. The Email draft policy applies
+to both views.
+
+For an external service, `siteAllowed` reflects the credential's tool list.
+With a Console bearer it uses the configured list. Without a credential
+there is no site filter. `runtimeAllowed` separately reflects membership
+in the published Runtime allowlist. Check `callable` for current dispatch
+and `blockedBy` for the first failed check.
+
+Pages contain up to 32 tools and 32 missing names. Details use a bounded
+schema subset, filter known credentials and sensitive fields, and omit
+defaults, examples and remote references. Contract details have a 16 KiB
+limit per tool and a 2 MiB budget per scan. Each model input includes up
+to 96 KiB of requested results. Older pages can revert to receipts once
+seen. Request fewer details together on `turn_byte_limit`. Item IDs remain valid
+for detail lookup while the same snapshot is current. Check
+`partial` and `omitted` before assuming the response is complete.
+An incomplete wire scan fails without serving a previous private snapshot.
+Use fresh discovery after a new scan, binding or Runtime revision change,
+or a new foreground delivery. A script cannot initiate a private probe.
 
 Existing installations have no historical fingerprints. The first successful
 owner startup for each server establishes the baseline from the existing
@@ -406,6 +433,23 @@ follow-up delegation or worker response keeps the turn private. Suppress
 current worker requests interaction. Permit `decision_required` when the
 main agent cannot resolve a blocker without the user. Disable both tools
 for read-only recovery, including nested calls.
+
+The webhook is a wake-up and a bounded preview. For a truncated terminal
+report, [read the final answer](../src/worker-report.ts) once per delivery
+through the configured Worker, using the locally recorded principal,
+environment and task ID. A question or short result needs no extra read.
+Use `limit=0` and `wait_seconds=0`. Verify task identity, status, workspace,
+thread, turn, byte totals and UTF-8 page offsets. Give all pages six seconds
+in total. Redact before inserting the result as untrusted data into the
+current model input. Keep the saved turn envelope unchanged.
+
+Reserve reply space, account for current token usage, system prompt, tools
+and messages, and conservatively budget one token per additional escaped
+UTF-8 byte. Recheck on later tool steps. The runtime sets `worker_report` in
+turn metadata. `included` means the complete report was verified.
+`context_limit`, `unavailable`, `incomplete`, `mismatch` and `unverified`
+leave the preview in place. Never use partial pages to claim completion.
+The model may read a necessary page for a verified task when space permits.
 
 For example, while investigating a backup failure, the Agent can check a
 worker's diagnosis, compare a second result, then give one answer. If the user
@@ -608,6 +652,7 @@ For staged migrations, name the old read path and when it can be removed.
 | Change | Observable result to verify |
 | --- | --- |
 | Switch from QQ to Console as the same owner | The discussion and published reviewer remain available. AstrBot drops a different sender. Ordinary bearer turns cannot publish even when claiming the same principal. |
+| A site lists eight tools across three pages and three configured names have disappeared | Ordinary discovery shows the two permitted tools. Explicit owner discovery identifies all eight and can inspect the six restricted contracts. Calls to the six fail locally even after refresh and reconnect. |
 | Show a card in Console, then continue on QQ | QQ gets text and Markdown. A forced render fails without emitting a surface. The A2UI protocol guide stays out of the QQ request. |
 | Publish an empty Console format override from QQ, then roll back | The next Console delivery uses text only. Rollback restores Markdown and A2UI. The tool revision stays stable. |
 | Publish a profile in one verified client, then read and roll it back in the other | Both see the same version history. Invalid submissions leave the active version unchanged. |

@@ -7,6 +7,7 @@ import {
 } from '@earendil-works/pi-mcp';
 import { builtinHeaders, guardMcpTool, scopeMcpTool, type McpLimiterMap, type WorkerSubmission } from './mcp.js';
 import { callOnce, DiscoveryFailure, failure, scan } from './mcp-discovery.js';
+import { captureOffered, offeredSnapshot, type CaptureOffered } from './mcp-offered.js';
 import type { ExternalMcp, McpFile } from './runtime-mcp.js';
 
 type Candidate = {
@@ -22,7 +23,7 @@ type Source = {
   direct: boolean;
   enabled: boolean;
   configured?: string[];
-  open(signal?: AbortSignal): Promise<Candidate>;
+  open(signal?: AbortSignal, capture?: CaptureOffered): Promise<Candidate>;
 };
 type Generation = {
   connection: Candidate;
@@ -81,7 +82,7 @@ export class McpContracts {
 }
 
 const identifier = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$/;
-// Management returns structural metadata only. Never copy descriptions, examples,
+// Ordinary management returns structural metadata only. Never copy descriptions, examples,
 // defaults, enum literals, URLs, credentials or arbitrary extension fields.
 function shape(schema: unknown, depth = 0): unknown {
   if (!schema || typeof schema !== 'object' || depth > 3) return undefined;
@@ -229,14 +230,14 @@ class Service {
     return generation;
   }
 
-  async inspect(action: 'startup' | 'discover' | 'refresh' | 'reconnect', signal?: AbortSignal) {
+  async inspect(action: 'startup' | 'discover' | 'refresh' | 'reconnect', signal?: AbortSignal, capture?: CaptureOffered) {
     if (!this.source.enabled || this.closed || this.busy) throw new DiscoveryFailure('catalog', 'unavailable_or_busy');
     this.check();
     this.busy = true;
     this.attemptedAt = new Date().toISOString();
     let candidate: Candidate | undefined;
     try {
-      candidate = await this.source.open(signal);
+      candidate = await this.source.open(signal, capture);
       if (signal?.aborted || this.closed) throw new DiscoveryFailure('list', 'cancelled');
       if (!valid(candidate.current)) throw new DiscoveryFailure('binding', 'binding_changed');
       this.check();
@@ -260,10 +261,26 @@ class Service {
       const problem = failure(candidate ? 'catalog' : 'binding', error);
       if (problem.phase === 'binding') this.inventory = this.bindingValid = undefined;
       this.invalidate(problem.phase, problem.code);
+      if (capture) throw problem;
     } finally {
       if (candidate) await candidate.client.close().catch(() => {});
       this.busy = false;
     }
+  }
+
+  async offered(signal: AbortSignal) {
+    let projection: Parameters<CaptureOffered>[0] | undefined;
+    await this.inspect('discover', signal, result => { projection = result; });
+    const inventory = this.inventory;
+    const current = () => {
+      this.check();
+      return this.signal() === signal && !signal.aborted && this.phase === 'listed' && !this.busy
+        && this.inventory === inventory && !this.closed;
+    };
+    if (!projection || !inventory || !current()) throw new DiscoveryFailure('catalog', 'unavailable');
+    const { loaded, callable, baseline } = this.status();
+    return offeredSnapshot(projection, { ...inventory, current, configured: this.source.configured,
+      loaded, callable, baseline: baseline === 'pinned' });
   }
 
   // Register only at the turn boundary. Pi has no unregister; hidden is its
@@ -317,15 +334,16 @@ export class McpRegistry {
     }
     for (const { name: id, config: spec } of config.servers) {
       if (spec.type !== 'http') continue;
-      add({ id, kind: 'builtin', direct: spec.exposure === 'direct', enabled: true, async open(signal) {
-        const { client, offered, stale } = await scan({ url: spec.url, headers: builtinHeaders(spec.headers) },
-          (spec.timeout ?? 30) * 1000, signal);
-        return { client, selected: offered, stale };
+      add({ id, kind: 'builtin', direct: spec.exposure === 'direct', enabled: true, async open(signal, capture) {
+        const headers = builtinHeaders(spec.headers);
+        const result = await scan({ url: spec.url, headers }, (spec.timeout ?? 30) * 1000, signal);
+        if (capture) await captureOffered(capture, result, id, Object.values(headers).map(v => v.replace(/^Bearer /i, '')));
+        return { client: result.client, selected: result.offered, stale: result.stale };
       } });
     }
     for (const [id, spec] of Object.entries(file?.servers ?? {})) {
       add({ id, kind: 'external', direct: false, enabled: spec.enabled, configured: spec.tools,
-        open: signal => external.connect(id, spec, signal) });
+        open: (signal, capture) => external.connect(id, spec, signal, capture) });
     }
   }
 
@@ -341,13 +359,28 @@ export class McpRegistry {
     await createCodemodeExtension({ mode: 'on', models: false, inlineBudget: 2400 })(pi);
   };
 
-  async manage(action: string, id?: string, tool?: string) {
+  private ownerSignal() {
     const signal = this.signal();
     if (!signal || signal.aborted) throw Error('Owner turn required');
-    if (!id && action === 'mcp_status') return [...this.services.values()].map(s => s.status());
+    return signal;
+  }
+
+  private service(id?: string, statusOnly = false) {
     const service = id && this.services.get(id);
     if (!service) throw new DiscoveryFailure('binding', 'unknown_server');
-    if (!service.source.enabled && action !== 'mcp_status') throw new DiscoveryFailure('binding', 'disabled');
+    if (!service.source.enabled && !statusOnly) throw new DiscoveryFailure('binding', 'disabled');
+    return service;
+  }
+
+  async offered(id: string) {
+    const signal = this.ownerSignal();
+    return this.service(id).offered(signal);
+  }
+
+  async manage(action: string, id?: string, tool?: string) {
+    const signal = this.ownerSignal();
+    if (!id && action === 'mcp_status') return [...this.services.values()].map(s => s.status());
+    const service = this.service(id, action === 'mcp_status');
     if (action === 'mcp_discover') await service.inspect('discover', signal);
     else if (action === 'mcp_refresh') await service.inspect('refresh', signal);
     else if (action === 'mcp_reconnect') await service.inspect('reconnect', signal);

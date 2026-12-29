@@ -11,8 +11,11 @@ For flags, move, archive or trash, specify account and uid or uids. Move also re
 Drafts require account and body. Use new with to and subject, reply with uid, or forward with uid and to.
 Drafts support plain text or HTML and optional attachments.`;
 
-// Scope the live definition before either Pi discovery or the startup snapshot sees it.
-export function scopeEmailTool(tool: ToolDefinition): ToolDefinition | undefined {
+// Apply the same draft-only policy to registration and owner diagnostics.
+type EmailContract = Pick<ToolDefinition, 'name' | 'description' | 'parameters' | 'namespace'>;
+export function scopeEmailTool(tool: ToolDefinition): ToolDefinition | undefined;
+export function scopeEmailTool(tool: EmailContract): EmailContract | undefined;
+export function scopeEmailTool(tool: EmailContract): EmailContract | undefined {
   if (tool.name === 'mcp__email__send') return undefined;
   const namespace = tool.namespace && { ...tool.namespace, instructions: emailSummary };
   if (tool.name !== 'mcp__email__messages') return { ...tool, namespace };

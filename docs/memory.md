@@ -97,6 +97,17 @@ whiteboard. The note remains searchable without a permanent core entry.
   no automatic per-principal partition. Enforce isolation at the tool and
   storage boundaries before sharing these resources across owners. Never use
   a different tool to bypass a scope restriction.
+- [Owner MCP diagnostics](agent-design.md#owner-mcp-discovery) use opaque
+  item IDs and page cursors because Pi records tool arguments. The tool
+  returns a receipt. Only the requesting delivery's cloned model input gets
+  the private projection. Keep restricted names and schemas out of state,
+  notes, graph updates and subsequent tool arguments. An explicit answer
+  or quotation by the model is still part of conversation history.
+- [Worker returns](agent-design.md#resume-the-main-conversation-on-worker-returns)
+  keep the bounded callback in the session. A complete report fetched for
+  the current delivery is temporary, including on read-only recovery. The
+  Worker owns that report. Keep a task reference and a decision when needed.
+  The model's own response can still become searchable history.
 - [Reflection](../src/reflection.ts) runs on substantive episode close and
   proposes a summary and optional document changes. [Compaction](../src/compaction.ts)
   summarizes a long context and can propose working state when available.

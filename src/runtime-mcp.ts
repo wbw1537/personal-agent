@@ -1,4 +1,5 @@
 import { DiscoveryFailure, scan } from './mcp-discovery.js';
+import { captureOffered, type CaptureOffered } from './mcp-offered.js';
 import { ProxyAgent, fetch as proxyFetch } from 'undici';
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
@@ -107,7 +108,7 @@ export class ExternalMcp {
     };
   }
 
-  async connect(id: string, spec: Spec, signal?: AbortSignal) {
+  async connect(id: string, spec: Spec, signal?: AbortSignal, capture?: CaptureOffered) {
     const target = this.resolve(id, spec);
     if (spec.auth && !target.token) throw new DiscoveryFailure('binding', 'missing_credential');
     const current = () => {
@@ -127,6 +128,7 @@ export class ExternalMcp {
       },
     }, spec.timeoutSeconds * 1000, signal);
     const visible = target.tools ?? (spec.auth ? spec.tools : undefined);
+    if (capture) await captureOffered(capture, result, id, target.token ? [target.token] : [], visible);
     const selected = result.offered.filter(t => !visible || visible.includes(t.name));
     return { client: result.client, stale: result.stale, current, selected,
       hidden: result.offered.length - selected.length };

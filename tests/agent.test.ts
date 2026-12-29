@@ -1837,6 +1837,75 @@ test('an early direct MCP callback waits for submission context and lets the mai
   assert.equal(run.automation!.latestOutboxSeq('owner'), 1);
 });
 
+test('a Worker report reaches only the current model input and yields to existing context usage', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'worker-report-'));
+  const requests: ModelRequest[] = [], calls: unknown[] = [];
+  const tail = 'report-tail-only';
+  const text = '测'.repeat(4701) + tail;
+  assert.equal(Buffer.byteLength(text), 14119);
+  const worker = createServer(async (req, res) => {
+    if (req.method !== 'POST') return res.writeHead(405).end();
+    const { id, method, params } = await readJson(req);
+    if (id == null) return res.writeHead(202).end();
+    const result = method === 'initialize'
+      ? { protocolVersion: '2025-11-25', serverInfo: { name: 'worker', version: '1' }, capabilities: { tools: {} } }
+      : method === 'tools/list' ? { tools: [{ name: 'worker_task', inputSchema: { type: 'object' } }] }
+      : mcpText(JSON.stringify({ id: 'large', env: 'dev', workspace: 'local', status: 'completed',
+        result: { finalText: text, finalTextBytes: 14119 } }));
+    if (method === 'tools/call') calls.push({ name: params.name, args: params.arguments });
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  });
+  const model = createServer(async (req, res) => {
+    requests.push(await readJson(req));
+    if (requests.length === 1) return streamReply(res, undefined, [{ name: 'attention_policy_get', args: {} }]);
+    if (requests.length === 2) return streamReply(res, 'internal decision', undefined,
+      { prompt_tokens: 108000, completion_tokens: 10, total_tokens: 108010, prompt_tokens_details: { cached_tokens: 0 } });
+    streamReply(res, 'acknowledged');
+  });
+  const run = await piRunner({ ...modelEnv(await listen(model)), HOMEVIEW_DEFAULT_PRINCIPAL: 'owner',
+    HOMEVIEW_PI_CONTEXT_WINDOW: '131072', HOMEVIEW_PI_SESSION_DIR: dir,
+    HOMEVIEW_MCP_CODEX_URL: 'http://127.0.0.1:' + await listen(worker), HOMEVIEW_MCP_CODEX_TOKEN: 'worker-fixture' });
+  const triggerToken = 'worker-long-report-fixture';
+  const server = agentServer(run, token, undefined, { triggerToken });
+  const port = await listen(server);
+  t.after(async () => {
+    for (const s of [server, model, worker]) { s.closeAllConnections(); s.close(); }
+    await run.close?.();
+    await rm(dir, { recursive: true, force: true });
+  });
+  async function deliver(taskId: string) {
+    run.automation!.workers.remember('owner', 'dev', taskId, { request: 'review', mandate: 'check', episodeId: 'earlier' });
+    const response = await fetch('http://127.0.0.1:' + port + '/internal/v1/worker-events', { method: 'POST',
+      headers: { Authorization: 'Bearer ' + triggerToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'codex', kind: 'ticket.completed', principal: 'owner',
+        payload: { env: 'dev', taskId, finalText: 'short preview', finalTextTruncated: true, finalTextBytes: 14119 } }) });
+    assert.equal((await response.json()).decision, 'queued_main');
+    const timeout = AbortSignal.timeout(8000);
+    while (run.automation!.workers.pending().length) await delay(10, undefined, { signal: timeout });
+  }
+  await deliver('large');
+  assert.equal(requests.length, 2);
+  for (const r of requests) {
+    const input = latestUser(r);
+    assert.match(input, /worker_report: included/);
+    assert.equal(input.split(tail).length, 2);
+    assert.ok(input.includes(text));
+    assert.match(input, /"finalTextTruncated":false/);
+  }
+  await deliver('tight');
+  assert.equal(requests.length, 3);
+  assert.match(latestUser(requests[2]!), /worker_report: context_limit/);
+  assert.match(latestUser(requests[2]!), /short preview/);
+  assert.equal((await postTurn(port, { request: 'chat', text: '继续' })).status, 200);
+  assert.deepEqual(calls, [{ name: 'worker_task', args: { env: 'dev', task_id: 'large', wait_seconds: 0, limit: 0, cursor: 0 } }]);
+  assert.equal(run.automation!.latestOutboxSeq('owner'), 0);
+  assert.doesNotMatch(JSON.stringify(requests.slice(2)), /report-tail-only/);
+  const paths = (await readdir(dir, { recursive: true })).filter(file => file.endsWith('.jsonl'));
+  const saved = (await Promise.all(paths.map(file => readFile(join(dir, file), 'utf8')))).join('\n');
+  assert.match(saved, /short preview/);
+  assert.doesNotMatch(saved, /report-tail-only/);
+});
+
 test('Recall traces retrieval and explicit wait separately within one turn without memory content', async t => {
   const collector = await collectSpans(t);
   let foreground = 0;
@@ -1955,4 +2024,272 @@ test('owner MCP management updates direct and deferred Pi tools on the next turn
   const count = docConnections;
   assert(!(await ask([], false)).names.includes('runtime'));
   assert.equal(docConnections, count);
+});
+
+test('owner offered discovery through HTTP, Pi and a site-bound paged MCP', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const { createServer: secureServer } = await import('node:https');
+  const { ProxyAgent } = await import('undici');
+  const traces = await collectSpans(t);
+  const dir = await mkdtemp(join(tmpdir(), 'offered-mcp-'));
+  const allowed = ['status', 'accounts'];
+  const missing = ['old_list', 'old_get', 'old_report'];
+  const restricted = ['search_v2', 'get_v2', 'report_v2', 'export_v2', 'prepare_v2', 'admin_v2'];
+  const pages = [['status', 'search_v2'], ['get_v2', 'accounts', 'report_v2'], restricted.slice(3)];
+  const configured = [...allowed, ...missing];
+  const contract = (name: string) => ({
+    name, description: 'Inspect fixture ' + name,
+    inputSchema: { type: 'object', properties: { [name + '_key']: { type: 'string' } }, required: [name + '_key'] },
+    outputSchema: { type: 'object', properties: { [name + '_count']: { type: 'integer' } } },
+  });
+  const bearer = 'synthetic-site-binding-only';
+  await writeFile(join(dir, 'runtime-mcp-docs.json'), JSON.stringify({
+    url: 'https://docs.invalid/mcp', token: bearer, tools: configured,
+  }));
+  // In-memory test certificate. Only this fixture's proxy client trusts it.
+  const pem = execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-nodes', '-days', '1', '-subj', '/CN=docs.invalid', '-addext', 'subjectAltName=DNS:docs.invalid',
+    '-keyout', '-', '-out', '-'], { encoding: 'utf8' });
+  const cert = pem.slice(pem.indexOf('-----BEGIN CERTIFICATE-----'));
+  let published = false;
+  const listed: string[][] = [];
+  const received: string[] = [];
+  const upstream = secureServer({ key: pem, cert }, async (req, res) => {
+    if (req.method !== 'POST') return res.writeHead(405).end();
+    assert.equal(req.url, '/mcp');
+    assert.equal(req.headers.authorization, 'Bearer ' + bearer);
+    const { method, id, params } = await readJson(req);
+    if (id === undefined) return res.writeHead(202).end();
+    const reply = (result: unknown) => res.writeHead(200, { 'Content-Type': 'application/json' })
+      .end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    if (method === 'initialize') return reply({ protocolVersion: '2025-11-25',
+      serverInfo: { name: 'docs', version: '1' }, capabilities: { tools: {} } });
+    if (method === 'tools/list') {
+      if (!published) return reply({ tools: configured.map(contract) });
+      const page = [undefined, 'second', 'third'].indexOf(params?.cursor);
+      assert(page >= 0);
+      listed.push(pages[page]!);
+      return reply({ tools: pages[page]!.map(contract), nextCursor: ['second', 'third'][page] });
+    }
+    assert.equal(method, 'tools/call');
+    received.push(params.name);
+    assert.deepEqual(params.arguments, { [params.name + '_key']: 'sample' });
+    return reply({ ...mcpText('upstream-' + params.name), structuredContent: { [params.name + '_count']: 1 } });
+  });
+  // Terminate CONNECT locally. Never resolve a hostname or forward traffic.
+  const proxy = createServer().on('connect', (req, socket, head) => {
+    assert.equal(req.url, 'docs.invalid:443');
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    if (head.length) socket.unshift(head);
+    upstream.emit('connection', socket);
+  });
+  const uri = 'http://127.0.0.1:' + await listen(proxy);
+  type Call = { name: string; args: object };
+  let first: Call[];
+  let follow: ((text: string) => Call[]) | undefined;
+  const requests: ModelRequest[] = [];
+  let turns = 0;
+  const tracesReady = () => traces.waitFor(() => traces.spans.filter(span => span.name === 'turn').length === turns);
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    requests.push(request);
+    if (requests.length === 1) turns++;
+    const calls = requests.length === 1 ? first :
+      requests.length === 2 ? follow?.(plainText(request.messages.at(-1)!.content)) : undefined;
+    return calls?.length ? streamReply(res, undefined, calls) : streamReply(res, 'OK');
+  });
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...traces.env, HOMEVIEW_DEFAULT_PRINCIPAL: 'owner',
+    HOMEVIEW_PI_SESSION_DIR: dir, HOMEVIEW_MCP_EXPOSURE: 'codemode', CREDENTIALS_DIRECTORY: dir,
+    HOMEVIEW_RUNTIME_PROXY: uri, HOMEVIEW_SANDBOX_URL: 'http://127.0.0.1:1',
+    HOMEVIEW_SANDBOX_TOKEN: 'fixture-only-sandbox-token-test' });
+  const origin = 'https://agent.test';
+  const agent = agentServer(run, token, undefined, { defaultPrincipal: 'owner', consoleAuthMode: 'trusted-lan', allowedOrigins: origin });
+  const port = await listen(agent);
+  t.after(async () => {
+    await run.close?.();
+    for (const server of [agent, proxy, model]) { server.closeAllConnections(); server.close(); }
+    upstream.closeAllConnections();
+    await rm(dir, { recursive: true });
+  });
+  // Keep the real binding, ExternalMcp, proxy transport, scan and Pi registry.
+  await run.resources!.mcp.close();
+  Object.assign(run.resources!.mcp, { proxy: new ProxyAgent({ uri, requestTls: { ca: cert } }) });
+  await run.resources!.submit('mcp.json', { 'mcp.json': JSON.stringify({ servers: { docs: {
+    credential: 'docs', tools: configured,
+  } } }) }, AbortSignal.timeout(6000));
+  published = true;
+
+  const ask = async (calls: Call[], next?: typeof follow) => {
+    requests.length = 0;
+    first = calls;
+    follow = next;
+    const response = await fetch('http://127.0.0.1:' + port + '/v1/turn', {
+      method: 'POST', headers: { origin, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({ ...turn, request: 'chat', text: 'Inspect fixture tools', replyModes: ['text'] }),
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).text, 'OK');
+    assert(requests[0]!.tools.some(tool => tool.function.name === 'runtime'));
+    assert(requests.length >= 2);
+    return requests[1]!.messages.slice(-calls.length).map(m => plainText(m.content));
+  };
+  const discover = (args = {}) => ({ name: 'runtime', args: { action: 'mcp_discover', server: 'docs', ...args } });
+  const invoke = (name: string) => ({ name: 'codemode', args: {
+    code: 'return await tools.mcp__docs__' + name + '({' + name + '_key: "sample"});',
+  } });
+  const episodeLog = async () => {
+    const root = join(dir, 'episodes', 'owner');
+    const files = (await readdir(root)).filter(file => file.endsWith('.jsonl'));
+    assert.equal(files.length, 1);
+    return readFile(join(root, files[0]!), 'utf8');
+  };
+  const [ordinary] = await ask([discover()]);
+  const report = JSON.parse(ordinary!);
+  await t.test('legacy view is capped and both authorized calls reach the server', async t => {
+    assert.deepEqual(listed, [...pages, ...pages]); // Startup, then explicit discovery.
+    assert.deepEqual(report.visible, allowed);
+    assert.deepEqual(report.callable, allowed);
+    assert.deepEqual(report.missing, missing);
+    assert.equal(report.hiddenCount, 6);
+    const saved = (await episodeLog()).trim().split('\n').map(line => JSON.parse(line).message);
+    assert(saved.some(message => message?.role === 'assistant' && message.content.some(
+      (part: { type: string; arguments?: { action?: string } }) =>
+        part.type === 'toolCall' && part.arguments?.action === 'mcp_discover')));
+    for (const name of restricted) assert(!ordinary!.includes(name));
+    const before = listed.length;
+    const rejected = await ask([discover({ url: 'https://other.invalid' }), discover({ credential: 'other' })]);
+    assert.match(rejected[0]!, /url: unknown field/);
+    assert.match(rejected[1]!, /credential: unknown field/);
+    assert.equal(listed.length, before);
+    assert.deepEqual(received, []);
+    for (const name of allowed) {
+      const [result] = await ask([invoke(name)]);
+      assert.match(result!, new RegExp('upstream-' + name));
+    }
+    assert.deepEqual(received, allowed);
+    t.diagnostic(JSON.stringify({ pages: listed.slice(-3), visible: report.visible, hidden: report.hiddenCount, missing, received }));
+  });
+  let expiredId: string;
+  await t.test('offered lists eight names and exposes the six individual contracts only this turn', async t => {
+    type Item = { id: string; name: string; siteAllowed: boolean; runtimeAllowed: boolean; callable: boolean };
+    const baseline = run.resources!.contracts.get('docs');
+    const before = listed.length;
+    const [text] = await ask([discover({ view: 'offered' })], raw => {
+      if (!raw.startsWith('{')) return [];
+      const items: Item[] = JSON.parse(raw).items ?? [];
+      // Pi persists assistant arguments. Only pass opaque turn-local IDs back.
+      return items.filter(item => restricted.includes(item.name)).map(item =>
+        discover({ view: 'offered', tool: item.id }));
+    });
+    const rejected = text!.includes('view: unknown field');
+    if (rejected) {
+      assert.equal(listed.length, before);
+      t.diagnostic(text!);
+      // Measure the legacy filter separately. Never treat its output as an offered response.
+      const site = await run.resources!.mcp.connect('docs', {
+        credential: 'docs', tools: configured, enabled: true, timeoutSeconds: 30,
+      });
+      await site.client.close();
+      assert.deepEqual(listed.slice(before), pages);
+      const selected = site.selected.map(tool => tool.name);
+      assert.deepEqual(selected, report.visible);
+      assert.equal(site.hidden, report.hiddenCount);
+      t.diagnostic(JSON.stringify({ legacySelected: selected, hidden: site.hidden }));
+    }
+    const offered = rejected ? undefined : JSON.parse(text!);
+    const items: Item[] = offered?.items ?? [];
+    assert.deepEqual(listed.slice(before), pages);
+    // Compare the names actually discoverable by this owner to the three wire pages.
+    // If Pi rejects the new argument, only the separately tested ordinary view exists.
+    const discoverable = rejected ? report.visible : items.map(item => item.name);
+    assert.deepEqual(discoverable, listed.slice(before).flat());
+    assert(!rejected, 'A complete ordinary view cannot substitute for explicit offered discovery');
+    assert.equal(offered.untrusted, true);
+    assert.equal(offered.partial, false);
+    assert.deepEqual(items.filter(item => item.callable).map(item => item.name), allowed);
+    assert.deepEqual(offered.missing, missing);
+    const blocked = items.filter(item => !item.callable);
+    expiredId = blocked[0]!.id;
+    assert.deepEqual(blocked.map(item => item.name), restricted);
+    assert.equal(new Set(blocked.map(item => item.id)).size, restricted.length);
+    assert.equal(requests.length, 3);
+    const details = requests[2]!.messages.slice(-restricted.length);
+    blocked.forEach((item, i) => {
+      assert.match(item.id, /^[A-Za-z0-9_-]{1,48}$/);
+      assert.equal(item.siteAllowed, false);
+      assert.equal(item.runtimeAllowed, false);
+      const detail = JSON.parse(plainText(details[i]!.content));
+      assert.equal(detail.untrusted, true);
+      assert.equal(detail.partial, false);
+      const { name, description, inputSchema, outputSchema } = detail;
+      assert.deepEqual({ name, description, inputSchema, outputSchema }, contract(item.name));
+    });
+    assert.deepEqual(received, allowed);
+    assert.deepEqual(run.resources!.contracts.get('docs'), baseline);
+    await ask([{ name: 'runtime', args: { action: 'mcp_status', server: 'docs' } }]);
+    const log = await episodeLog();
+    const receipts = log.trim().split('\n').map(line => JSON.parse(line).message)
+      .filter(message => message?.role === 'toolResult' && message.toolName === 'runtime'
+        && plainText(message.content).includes('"ephemeral":true'));
+    assert.equal(receipts.length, 1 + restricted.length);
+    for (const receipt of receipts) {
+      assert.deepEqual(Object.keys(JSON.parse(plainText(receipt.content))).sort(), ['ephemeral', 'receipt', 'server', 'view']);
+    }
+    await tracesReady();
+    const artifacts = await readdir(dir, { recursive: true, withFileTypes: true });
+    const persisted = await Promise.all(artifacts.filter(file => file.isFile() && file.name !== 'runtime-mcp-docs.json')
+      .map(file => readFile(join(file.parentPath, file.name))));
+    for (const name of restricted) {
+      assert(!log.includes(name));
+      assert(!JSON.stringify(requests).includes(name));
+      assert(!JSON.stringify(traces.spans).includes(name));
+      assert(!persisted.some(data => data.includes(name)));
+    }
+    assert(!log.includes(bearer));
+    assert(!log.includes('Inspect fixture search_v2'));
+    assert(!JSON.stringify(requests).includes(bearer));
+    assert(!JSON.stringify(traces.spans).includes(bearer));
+    assert(!persisted.some(data => data.includes(bearer)));
+  });
+  await t.test('receipts expire, offered is explicit and service bearers have no runtime access', async () => {
+    const before = listed.length;
+    const [nested] = await ask([{ name: 'codemode', args: {
+      code: 'return await tools.runtime({action:"mcp_discover",server:"docs",view:"offered"});',
+    } }]);
+    assert.match(nested!, /direct runtime call|does not exist/);
+    assert.equal(listed.length, before);
+    const failed = await ask([discover({ view: 'offered', tool: expiredId }),
+      discover({ action: 'mcp_refresh', view: 'offered' }), discover({ cursor: 'second' }),
+      discover({ view: 'offered', server: 'unknown' }), discover({ view: 'offered', tool: 'guessed' })]);
+    assert.deepEqual(failed.map(x => JSON.parse(x).error),
+      ['unknown_or_expired', 'invalid_view', 'invalid_view', 'unknown_server', 'unknown_or_expired']);
+    requests.length = 0;
+    first = [];
+    follow = undefined;
+    const response = await fetch('http://127.0.0.1:' + port + '/v1/turn', {
+      method: 'POST', headers: { origin, Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...turn, request: 'chat', text: 'Inspect fixture tools', replyModes: ['text'] }),
+    });
+    assert.equal(response.status, 200);
+    await response.json();
+    assert(!requests[0]!.tools.some(tool => tool.function.name === 'runtime'));
+    assert.equal(listed.length, before);
+    for (const name of restricted) assert(!JSON.stringify(requests).includes(name));
+  });
+  // Keep the deliberate name guesses out of the preceding history-leak check.
+  await t.test('all six unapproved calls fail locally with no upstream calls', async t => {
+    const results = await ask(restricted.map(invoke));
+    restricted.forEach((name, i) => assert.match(results[i]!, new RegExp('mcp__docs__' + name + ' does not exist')));
+    assert.deepEqual(received, allowed);
+    for (const action of ['mcp_refresh', 'mcp_reconnect']) {
+      const [text] = await ask([discover({ action })]);
+      assert.deepEqual(JSON.parse(text!).nextOwnerTurn, allowed);
+      const retry = await ask(restricted.map(invoke));
+      restricted.forEach((name, i) => assert.match(retry[i]!, new RegExp('mcp__docs__' + name + ' does not exist')));
+      assert.deepEqual(received, allowed);
+    }
+    t.diagnostic(JSON.stringify(Object.fromEntries(restricted.map(name => [name, received.filter(n => n === name).length]))));
+  });
+  await tracesReady();
+  for (const name of restricted) assert(!JSON.stringify(traces.spans).includes(name));
 });

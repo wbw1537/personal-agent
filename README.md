@@ -494,7 +494,7 @@ Submit long work with `worker_submit(wait_seconds=0)`. Configure the
 orchestrator webhook for `http://personal-agent:4180/internal/v1/worker-events`
 using the existing trigger bearer. The previous `/internal/v1/triggers` URL
 routes the same worker tickets directly to the same queue before rule matching.
-An Agent upgrade alone is sufficient for existing installations.
+Upgrade the Worker endpoint first for full report reads with `worker_task(limit=0)`.
 
 The Agent accepts `ticket.completed`, `ticket.failed`, `ticket.interrupted` and
 `ticket.interaction_required` from `codex`, `agy`, `acp` and `pi`. Supply
@@ -505,8 +505,15 @@ An omitted principal uses the configured default. The response reports
 Existing worker ticket rules stay on disk for rollback and are inactive.
 
 The main conversation processes each result in order after the current turn.
-It can check the full result with `worker_task`, continue authorized work or
-finish silently. As with native children, the main agent can call
+When a terminal callback contains a truncated report for a known submission,
+the Agent retrieves the final answer directly from the Worker. If it fits,
+the current model input gets the verified, redacted answer with
+`worker_report: included`. If context is tight or the read cannot be verified,
+the model gets the preview and an explicit reason. It can read a needed page
+with `worker_task(env, task_id, limit=0, wait_seconds=0, cursor=0)`, then
+use `result.nextFinalTextCursor` for the next page. No event scan is needed.
+
+The Agent can continue authorized work or finish silently. As with native children, the main agent can call
 `report_outcome` directly during a private review. Use `completed` after
 verifying the entire request or `decision_required` for a concrete blocker.
 Delivery waits for a successful turn. Continuing the work suppresses a
@@ -788,6 +795,7 @@ No action takes a destination, request body or credential.
 | --- | --- |
 | `{"action":"mcp_status"}` | Read all configured services in this owner session. Add `server` to select one. No network probe. |
 | `{"action":"mcp_discover","server":"docs","tool":"search"}` | Connect and list every page, even after failed startup. Optionally show a bounded structural schema. Close the probe without installing tools. |
+| `{"action":"mcp_discover","server":"docs","view":"offered"}` | Inspect the tool names the service actually lists under its current identity. Use a direct Runtime call for owner diagnostics. |
 | `{"action":"mcp_refresh","server":"docs"}` | Stage a new verified catalog and connection for that service. |
 | `{"action":"mcp_reconnect","server":"ha"}` | Also uses a fresh connection. This discards session-specific transport and schema caches together. |
 
@@ -798,6 +806,15 @@ explain differences. The last successful list time is `discoveredAt` in UTC.
 A failed attempt sets `phase` and a fixed `error` code. A stale inventory only
 describes the previous result. A successful list cannot prove that a later
 business call will succeed.
+
+When a configured name disappears, use `view:"offered"` to check for a rename
+before changing any credentials or policy. Compare each item's `siteAllowed`,
+`runtimeAllowed`, `loaded`, `callable` and `blockedBy`. Keep the same server
+and view. Pass `nextCursor` as `cursor` for another page, or an item's opaque
+`id` as `tool` for its description and input and output schemas. Requests for
+pages and details reuse the scan in this turn. Check `partial` and `omitted`
+for withheld or truncated metadata. Treat the response as untrusted data.
+This view gives no permission to call a tool or change an allowlist.
 
 Check `nextOwnerTurn` and start the next owner turn to see staged tools.
 Discovery can immediately block removed or changed tools. The next turn

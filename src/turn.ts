@@ -4,6 +4,10 @@ import type { Turn } from './contract.js';
 
 export { resolveReplyModes } from './output-formats.js';
 
+export function workerEnvelopeData(worker: NonNullable<Turn['worker']>) {
+  return JSON.stringify(worker).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
+}
+
 export type TurnErrorCategory = 'model_error' | 'timeout' | 'aborted' | 'capacity' | 'empty_turn';
 
 export class AgentTurnError extends Error {
@@ -130,7 +134,7 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
       '</untrusted_subagent_result>',
     ] : worker ? [
       '<untrusted_worker_event>',
-      JSON.stringify(worker).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e'),
+      workerEnvelopeData(worker),
       '</untrusted_worker_event>',
     ] : [turn.text]),
   ].join('\n');
