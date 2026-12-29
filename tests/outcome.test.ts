@@ -56,6 +56,31 @@ test('a worker question leaves its task open, a genuine choice can reach the use
   assert.equal(store.latestOutboxSeq('another'), 0);
 });
 
+test('exploration deduplicates replay of a review without silencing other reviews', async t => {
+  const now = Date.parse('2026-03-05T12:00:00+08:00');
+  const store = new AutomationStore(undefined, () => now);
+  t.after(() => store.close());
+  const { subagents } = store;
+  for (const id of ['network', 'storage']) {
+    assert.ok(subagents.reviewExploration('owner', id, 'local', id));
+    const { event } = subagents.next('owner')!;
+    subagents.claim(id);
+    const outcome = new Outcome(store, 'owner', { ...base, subagentReturn: event }, requestId);
+    assert.equal(outcome.propose({ reason: 'finding', text: id }), undefined);
+    await outcome.commit(store.signal);
+    await outcome.commit(store.signal);
+    subagents.ack(id, 'interrupted after notification');
+    const retry = subagents.next('owner')!.event;
+    subagents.claim(id);
+    const replay = new Outcome(store, 'owner', { ...base, subagentReturn: retry }, requestId);
+    assert.match(replay.propose({ reason: 'finding', text: 'retry' })!, /private/i);
+    subagents.ack(id);
+  }
+  assert.equal(store.latestOutboxSeq('owner'), 2);
+  assert.equal(store.nextOutboxEvent('owner', 0)?.text, 'network');
+  assert.equal(store.nextOutboxEvent('owner', 1)?.text, 'storage');
+});
+
 test('a newly dispatched worker or child keeps an already proposed completion private', async t => {
   const { store, workers, subagents, review } = fixture(t);
   workers.remember('owner', 'dev', 'one', origin);

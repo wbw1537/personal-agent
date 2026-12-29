@@ -240,7 +240,7 @@ test('only the last private review for a parallel request can announce completio
   assert.equal(run.automation!.nextOutboxEvent('owner', 0)?.text, 'verified whole result');
 });
 
-test('exploration only proposes findings to the main conversation, routine schedules keep direct delivery', async t => {
+test('the main agent can share separate exploration topics on the same day, routine schedules keep direct delivery', async t => {
   let candidate = '[NOOP]';
   let proposed = 0;
   const { run, requests, returns, store } = await fixture(t, body => {
@@ -248,7 +248,8 @@ test('exploration only proposes findings to the main conversation, routine sched
     if (prompt.includes('kind: subagent_return')) {
       if (body.messages.at(-1)?.role === 'tool') return reply('private review');
       if (prompt.includes('incremental')) return reply('keep private');
-      return reply(undefined, [report, { name: 'report_outcome', args: { reason: 'finding', text: 'standalone result' } }]);
+      const text = prompt.includes('second topic') ? 'another useful result' : 'standalone result';
+      return reply(undefined, [report, { name: 'report_outcome', args: { reason: 'finding', text } }]);
     }
     if (body.messages.at(-1)?.role === 'tool') {
       proposed++;
@@ -273,19 +274,20 @@ test('exploration only proposes findings to the main conversation, routine sched
   fire('explore_push_next');
   await until(() => returns().length === 1 && !run.busy?.());
   assert.equal(automation.latestOutboxSeq('owner'), 0);
-  candidate = 'new finding ' + '界'.repeat(650) + ' final evidence';
   for (let i = 2; i <= 3; i++) {
+    candidate = i === 2 ? 'new finding ' + '界'.repeat(650) + ' final evidence' : 'second topic';
     fire('explore_push_next');
     await until(() => returns().length === i && store.list('owner').items.every(r => r.callback.status === 'delivered'));
   }
-  assert.equal(automation.latestOutboxSeq('owner'), 1);
+  assert.equal(automation.latestOutboxSeq('owner'), 2);
   assert.equal(automation.nextOutboxEvent('owner', 0)?.text, 'standalone result');
+  assert.equal(automation.nextOutboxEvent('owner', 1)?.text, 'another useful result');
   assert.match(user(returns()[1]!), /final evidence/);
   assert.ok(requests.filter(r => user(r).includes('kind: trigger')).every(r =>
     !r.tools.some(tool => tool.function.name === 'notify_user')));
   fire('morning_brief_0800');
-  await until(() => automation.latestOutboxSeq('owner') === 2);
-  assert.equal(automation.nextOutboxEvent('owner', 1)?.text, 'notify fixture');
+  await until(() => automation.latestOutboxSeq('owner') === 3);
+  assert.equal(automation.nextOutboxEvent('owner', 2)?.text, 'notify fixture');
   assert.equal(returns().length, 3);
 });
 

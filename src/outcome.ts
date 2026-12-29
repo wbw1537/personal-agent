@@ -40,10 +40,9 @@ export class Outcome {
     if (!this.report || this.blocked(this.report.reason)) return;
     const { reason, title, text } = this.report;
     const { workerDelivery, subagentReturn: child } = this.turn;
-    const date = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(this.store.now());
-    const dedupeKey = reason === 'finding' ? 'explore:' + date
-      : reason === 'completed' ? 'completed:' + this.requestId
-      : 'decision:' + (workerDelivery?.id ?? child?.subagentId ?? this.requestId);
+    const deliveryId = workerDelivery?.id ?? child?.subagentId ?? this.requestId;
+    const dedupeKey = reason === 'completed' ? 'completed:' + this.requestId
+      : (reason === 'finding' ? 'explore:' : 'decision:') + deliveryId;
     await this.store.notify(this.principal, { text, title, urgency: reason === 'finding' ? 'low' : 'normal',
       dedupeKey, dedupeWindowSeconds: 86400 }, signal, child?.subagentId);
   }

@@ -553,8 +553,8 @@ returns delivery metadata only. Use `worker_task` for the actual result.
 - **Autonomous exploration.** The `explore_push_next` schedule can propose
   an independent finding for private main-agent review. Routine checks and
   partial results should return `[NOOP]`. Use `report_outcome` with `finding`
-  only for a new conclusion useful on its own. Deduplicate deliveries by
-  Shanghai calendar date. Morning briefings, other configured schedules and
+  only for a new conclusion useful on its own. Each review can send once.
+  Separate topics have no daily cap. Morning briefings, other schedules and
   external event rules retain their own delivery decisions.
 - **L2 notification delivery.** `notify_user` defaults to `astrbot` and
   `android`. An explicit channel list replaces that default. Add or select

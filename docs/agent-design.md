@@ -505,7 +505,10 @@ The morning briefing and user-configured external alerts can notify directly.
 Free exploration uses the scheduler's stable `explore_push_next` ID. A
 routine step returns `[NOOP]` and costs no review. Route a candidate to
 the same private parent queue as a native return. Only the main agent
-can publish a self-contained `finding`, once per Shanghai calendar day.
+can publish a self-contained `finding`. Two independent topics on the same
+day can both be useful. Deduplicate retries by review ID so one topic
+cannot suppress another. The main agent keeps repeated conclusions private.
+Saved exploration prompts and notes should defer delivery to that review.
 Keep the trigger transcript searchable without duplicating the result in
 the foreground inbox. A worker diagnosis cannot use the finding route.
 
