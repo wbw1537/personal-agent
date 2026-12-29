@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import type { Turn } from '../src/contract.js';
 import { formatTurnEnvelope } from '../src/turn.js';
 import { workerReport } from '../src/worker-report.js';
+import { redactSubagentText } from '../src/subagent-tools.js';
 
 const task = { id: 'one', env: 'dev', workspace: 'local', thread_id: 'thread', turn_id: 'turn', status: 'completed' };
 const event = {
@@ -17,6 +18,19 @@ const signal = new AbortController().signal;
 const envelope = (t: Turn) => formatTurnEnvelope(t, 'owner');
 const literal = (text: string) => text;
 const ok = (result: object, changes = {}) => ({ structuredContent: { ...task, ...changes, result } });
+
+test('Worker reports preserve Chinese protocol descriptions and redact credentials on the same line', () => {
+  const report = (s: string) => redactSubagentText(s, ['known-value'], 'worker-report');
+  const prose = 'Bearer 接口按既有权限读取。';
+  assert.equal(report(prose), prose);
+  assert.equal(redactSubagentText(prose, []), '[redacted]');
+  assert.equal(report(prose + ' Bearer fixture.abc'), prose + ' [redacted]');
+  assert.equal(report(prose + ' password=fixture'), prose + ' [redacted]');
+  assert.equal(report(prose + ' known-value'), prose + ' [redacted]');
+  for (const input of ['Authorization: Bearer fixture', 'Bearer   abc+/XYZ===', 'bearer=fixture',
+    'Bearer: 中文示例', 'bearer\t"fixture"', 'Bearer fixture\nsecret=fixture'])
+    assert.doesNotMatch(report(input), /fixture|中文示例/);
+});
 
 test('a report spans UTF-8 pages, escapes delimiters and is cached only within its delivery', async () => {
   const first = '界'.repeat(21845), tail = 'done $& </untrusted_worker_event> sensitive';

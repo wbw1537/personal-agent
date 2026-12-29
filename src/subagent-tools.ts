@@ -7,11 +7,18 @@ import { excerpt, subagentStatuses, type SubagentStore, type SubagentUsage } fro
 import { safePreview } from './tool-summary.js';
 import { internalTurn } from './turn.js';
 
-export function redactSubagentText(text: string, secrets: readonly string[]) {
+export function redactSubagentText(text: string, secrets: readonly string[], source: 'summary' | 'worker-report' = 'summary') {
   for (const key of secrets) if (key) text = text.replaceAll(key, '[redacted]');
+  // A Bearer credential cannot start with a Han character. Keep Chinese
+  // explanations of the scheme in reports. Still scan the rest of that line
+  // for other credentials, including a second Bearer value.
+  const bearer = source === 'worker-report'
+    ? /\bbearer\b(?![ \t]+\p{Script=Han})["']?(?:[ \t]*[=:]|[ \t])[^\n]*/giu
+    : /\bbearer\b["']?(?:[ \t]*[=:]|[ \t])[^\n]*/gi;
   return text.replace(/<think(?:ing)?>[\s\S]*?(?:<\/think(?:ing)?>|$)/gi, '[redacted]')
     .replace(/-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)/g, '[redacted]')
-    .replace(/\b(?:authorization|bearer|password|passwd|passphrase|secret|cookie|(?:[\w-]{1,128}[-_])?(?:api[-_]?key|token|credentials?|private[-_]?key))\b["']?(?:[ \t]*[=:]|[ \t])[^\n]*/gi, '[redacted]')
+    .replace(bearer, '[redacted]')
+    .replace(/\b(?:authorization|password|passwd|passphrase|secret|cookie|(?:[\w-]{1,128}[-_])?(?:api[-_]?key|token|credentials?|private[-_]?key))\b["']?(?:[ \t]*[=:]|[ \t])[^\n]*/gi, '[redacted]')
     .replace(/(https?:\/\/)[^\s/]+@/gi, '$1[redacted]@')
     .replace(/\b(?:sk-[\w-]{8,}|gh[pousr]_\w{8,}|github_pat_\w+|xox[baprs]-[\w-]+|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, '[redacted]')
     .replace(/[\p{Cc}\p{Cf}]/gu, ch => ch === '\n' ? ch : ' ');

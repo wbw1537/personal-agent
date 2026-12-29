@@ -1841,7 +1841,8 @@ test('a Worker report reaches only the current model input and yields to existin
   const dir = await mkdtemp(join(tmpdir(), 'worker-report-'));
   const requests: ModelRequest[] = [], calls: unknown[] = [];
   const tail = 'report-tail-only';
-  const text = '测'.repeat(4701) + tail;
+  const prose = 'Bearer 接口按既有权限读取。\n';
+  const text = prose + 'x'.repeat(14119 - Buffer.byteLength(prose + tail)) + tail;
   assert.equal(Buffer.byteLength(text), 14119);
   const worker = createServer(async (req, res) => {
     if (req.method !== 'POST') return res.writeHead(405).end();
@@ -1889,8 +1890,9 @@ test('a Worker report reaches only the current model input and yields to existin
     const input = latestUser(r);
     assert.match(input, /worker_report: included/);
     assert.equal(input.split(tail).length, 2);
-    assert.ok(input.includes(text));
-    assert.match(input, /"finalTextTruncated":false/);
+    const body = JSON.parse(input.split('<untrusted_worker_event>\n')[1]!.split('\n</untrusted_worker_event>')[0]!);
+    assert.ok(body.payload.finalText === text);
+    assert.equal(body.payload.finalTextTruncated, false);
   }
   await deliver('tight');
   assert.equal(requests.length, 3);

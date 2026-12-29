@@ -441,7 +441,9 @@ environment and task ID. A question or short result needs no extra read.
 Use `limit=0` and `wait_seconds=0`. Verify task identity, status, workspace,
 thread, turn, byte totals and UTF-8 page offsets. Give all pages six seconds
 in total. Redact before inserting the result as untrusted data into the
-current model input. Keep the saved turn envelope unchanged.
+current model input. Preserve Chinese prose describing the Bearer scheme.
+Check the entire line for credentials even after such a description.
+Keep the saved turn envelope unchanged.
 
 Reserve reply space, account for current token usage, system prompt, tools
 and messages, and conservatively budget one token per additional escaped

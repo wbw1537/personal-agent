@@ -563,7 +563,8 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     const outcome = internalTurn(turn) && !turn.workerDelivery?.reviewOnly
       ? new Outcome(automation, principal, turn, requestId) : undefined;
     return { turn, signal, presentation, requestId, outcome,
-      report: turn.worker && workerReport(turn, principal, mcpInvoker, AbortSignal.any([signal, shutdown.signal]), redact),
+      report: turn.worker && workerReport(turn, principal, mcpInvoker, AbortSignal.any([signal, shutdown.signal]),
+        text => redactSubagentText(text, secrets, 'worker-report')),
       envelope: formatTurnEnvelope(turn, principal, env.HOMEVIEW_TIMEZONE, undefined, routed, presentation, Boolean(env.HOMEVIEW_BROWSER_SOCKET)),
       output: { version: 1, text: '' }, model: routed, telemetry, onEvent };
   }
