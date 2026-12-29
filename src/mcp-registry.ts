@@ -3,9 +3,9 @@ import type { DatabaseSync } from 'node:sqlite';
 import { createCodemodeExtension, type ExtensionFactory, type LoadedMcpConfig, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import {
   createMcpResultSchema, createMcpToolName, isMcpInputSchemaDeclarable, limitMcpContent,
-  normalizeMcpInputSchema, toMcpModelContent, type McpClient, type Tool,
+  McpConnectionClosedError, normalizeMcpInputSchema, toMcpModelContent, type McpClient, type Tool,
 } from '@earendil-works/pi-mcp';
-import { builtinHeaders, guardMcpTool, scopeMcpTool, type McpLimiterMap, type WorkerSubmission } from './mcp.js';
+import { builtinHeaders, guardMcpTool, mcpCallTimeout, scopeMcpTool, type McpLimiterMap, type WorkerSubmission } from './mcp.js';
 import { callOnce, DiscoveryFailure, failure, scan } from './mcp-discovery.js';
 import { captureOffered, offeredSnapshot, type CaptureOffered } from './mcp-offered.js';
 import type { ExternalMcp, McpFile } from './runtime-mcp.js';
@@ -27,10 +27,12 @@ type Source = {
   enabled: boolean;
   configured?: string[];
 } & (Binding | { bind(): Binding });
+type Inspection = 'startup' | 'discover' | 'refresh' | 'reconnect' | 'recover';
 type Generation = {
   connection: Candidate;
   definitions: Map<string, ToolDefinition>;
   draining: boolean;
+  recoverable: boolean;
   calls: number;
 };
 type Inventory = {
@@ -102,7 +104,7 @@ class Service {
   private inventory?: Inventory;
   // Every connection, including a read-only probe, uses this same snapshot.
   private binding?: Binding;
-  private rebind = false;
+  private renewal?: 'refresh' | 'recover';
   private active?: Generation;
   private pending?: Generation;
   private loaded = new Map<string, ToolDefinition>();
@@ -126,26 +128,36 @@ class Service {
     this.closing.add(done);
   }
 
-  private invalidate(phase: string, error: string) {
+  private invalidate(phase: string, error: string, durationMs?: number) {
     this.phase = phase;
     this.error = error;
+    this.renewal = error === 'binding_changed' ? 'refresh' : undefined;
     if (!this.closed) console.warn(JSON.stringify({ event: 'mcp_unavailable', server: this.source.id,
-      at: new Date().toISOString(), phase, error }));
+      at: new Date().toISOString(), phase, error, durationMs }));
     this.retire(this.pending);
     this.retire(this.active);
     this.active = this.pending = undefined;
   }
 
-  private check() {
+  private disconnected(generation: Generation) {
+    // A verified replacement may already be waiting for the next turn.
+    if (this.active === generation) this.active = undefined;
+    if (this.pending === generation) this.pending = undefined;
+    this.retire(generation);
+    if (this.active || this.pending) return;
+    this.invalidate('connect', 'closed');
+    if (generation.recoverable) this.renewal = 'recover';
+  }
+
+  private check(disconnected?: Generation) {
     if (this.binding?.current && !this.binding.current()) {
-      this.rebind = true;
       this.inventory = this.binding = undefined;
       return this.invalidate('binding', 'binding_changed');
     }
     for (const generation of [this.active, this.pending]) {
       if (!generation) continue;
-      if (generation.connection.client.connectionState === 'closed') return this.invalidate('connect', 'closed');
       if (generation.connection.stale?.()) return this.invalidate('list', 'list_changed');
+      if (generation === disconnected || generation.connection.client.connectionState === 'closed') this.disconnected(generation);
     }
   }
 
@@ -164,8 +176,11 @@ class Service {
         if (!this.signal() || signal?.aborted || this.active !== generation || !generation.definitions.has(tool.name))
           throw Error('MCP tool no longer available');
         generation.calls++;
+        const started = performance.now();
         try {
           const result = await callOnce(generation.connection.client, tool.name, args as Record<string, unknown>, signal);
+          // A recovered connection earns another recovery only after a response.
+          generation.recoverable = true;
           if (kind === 'external') {
             const text = JSON.stringify({ content: result.content, structuredContent: result.structuredContent });
             return { content: [{ type: 'text', text: text.slice(0, 64000) }], details: {}, isError: result.isError };
@@ -174,7 +189,15 @@ class Service {
           const { content } = await limitMcpContent(await toMcpModelContent(id, result));
           return { content, details: {}, structuredContent: script as unknown as Awaited<ReturnType<ToolDefinition['execute']>>['structuredContent'], isError: result.isError };
         } catch (error) {
-          if (this.active === generation && !signal?.aborted) this.invalidate('call', failure('call', error).code);
+          const problem = failure('call', error);
+          if (!signal?.aborted && problem.phase === 'call' && problem.code === 'timeout') {
+            if (this.active === generation) this.check();
+            throw mcpCallTimeout(id, started);
+          }
+          if (this.active === generation && !signal?.aborted) {
+            if (error instanceof McpConnectionClosedError) this.check(generation);
+            else this.invalidate('call', problem.code);
+          }
           throw Error('MCP call failed. Do not retry automatically.');
         } finally {
           generation.calls--;
@@ -186,9 +209,10 @@ class Service {
     return scoped && guardMcpTool(scoped, this.signal, this.limits.get(id), this.worker);
   }
 
-  private evaluate(connection: Candidate, startup: boolean) {
+  private evaluate(connection: Candidate, action: Inspection) {
     const { id, configured } = this.source;
-    const generation: Generation = { connection, definitions: new Map(), draining: false, calls: 0 };
+    const generation: Generation = { connection, definitions: new Map(), draining: false, calls: 0,
+      recoverable: action !== 'recover' };
     const hashes = new Map<string, string>();
     const schemas = new Map<string, unknown>();
     const names = new Set<string>();
@@ -204,7 +228,7 @@ class Service {
     }
     const visible = [...hashes.keys()];
     let baseline = this.contracts.get(id);
-    if (!baseline && startup) {
+    if (!baseline && action === 'startup') {
       baseline = hashes;
       this.contracts.seed(id, baseline);
     }
@@ -222,21 +246,26 @@ class Service {
     return generation;
   }
 
-  async inspect(action: 'startup' | 'discover' | 'refresh' | 'reconnect', signal?: AbortSignal, capture?: CaptureOffered) {
+  async inspect(action: Inspection, signal?: AbortSignal, capture?: CaptureOffered) {
     if (!this.source.enabled || this.closed || this.busy) throw new DiscoveryFailure('catalog', 'unavailable_or_busy');
     this.check();
     this.busy = true;
     this.attemptedAt = new Date().toISOString();
+    const started = performance.now();
     let candidate: Candidate | undefined;
     try {
       this.binding ??= 'bind' in this.source ? this.source.bind() : this.source;
       const binding = this.binding;
-      if (action !== 'discover') this.rebind = false;
+      const active = this.active;
       candidate = await binding.open(signal, capture);
-      if (signal?.aborted || this.closed) throw new DiscoveryFailure('list', 'cancelled');
+      if (this.closed || signal && (signal.aborted || this.signal() !== signal)) throw new DiscoveryFailure('list', 'cancelled');
       this.check();
       if (this.binding !== binding) throw new DiscoveryFailure('binding', 'binding_changed');
-      const next = this.evaluate(candidate, action === 'startup');
+      // An older scan cannot restore access revoked by a concurrent call.
+      if (active && this.active !== active && this.error === 'authorization') return;
+      if (candidate.stale?.()) throw new DiscoveryFailure('list', 'changed_during_scan');
+      if (candidate.client.connectionState === 'closed') throw new DiscoveryFailure('connect', 'closed');
+      const next = this.evaluate(candidate, action);
       this.discoveredAt = new Date().toISOString();
       this.phase = 'listed';
       this.error = undefined;
@@ -247,6 +276,7 @@ class Service {
           if (!next.definitions.has(name)) generation.definitions.delete(name);
       }
       if (action !== 'discover') {
+        this.renewal = undefined;
         this.retire(this.pending);
         this.pending = next;
         candidate = undefined;
@@ -254,7 +284,7 @@ class Service {
     } catch (error) {
       const problem = failure(candidate ? 'catalog' : 'binding', error);
       if (problem.phase === 'binding') this.inventory = undefined;
-      this.invalidate(problem.phase, problem.code);
+      this.invalidate(problem.phase, problem.code, Math.round(performance.now() - started));
       if (capture) throw problem;
     } finally {
       if (candidate) await candidate.client.close().catch(() => {});
@@ -264,9 +294,9 @@ class Service {
 
   async renew() {
     this.check();
-    if (!this.rebind) return;
+    if (!this.renewal) return;
     const signal = this.signal();
-    if (signal && !signal.aborted) await this.inspect('refresh', signal);
+    if (signal && !signal.aborted) await this.inspect(this.renewal, signal);
   }
 
   async offered(signal: AbortSignal) {

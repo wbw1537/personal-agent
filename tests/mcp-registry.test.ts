@@ -3,10 +3,12 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
+import { McpConnectionClosedError, McpHttpError, McpTimeoutError } from '@earendil-works/pi-mcp';
+import { ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { McpContracts, McpRegistry } from '../src/mcp-registry.js';
 import { loadMcpConfigFromEnv, McpInvoker } from '../src/mcp.js';
 import { ExternalMcp, mcpFile } from '../src/runtime-mcp.js';
-import { scan } from '../src/mcp-discovery.js';
+import { DiscoveryFailure, scan } from '../src/mcp-discovery.js';
 import { OfferedView } from '../src/mcp-offered.js';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 
@@ -71,6 +73,283 @@ async function bind(t: TestContext, registry: McpRegistry) {
   await turn();
   return { turn, tools };
 }
+
+for (const path of ['owner', 'headless']) {
+  test(path + ' isolates one MCP request timeout from concurrent calls without replay', async t => {
+    const { config } = await loadMcpConfigFromEnv({
+      HOMEVIEW_MCP_HA_URL: 'https://fixture.invalid/mcp', HOMEVIEW_MCP_HA_TOKEN: 'fixture-only',
+    });
+    const slow = Promise.withResolvers<void>();
+    const peer = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const names = ['slow', 'peer', 'fast', ...Array.from({ length: 8 }, (_, i) => 'other' + i)];
+    const warnings: string[] = [];
+    t.mock.method(console, 'warn', (message: string) => { warnings.push(message); });
+    const calls: string[] = [];
+    const cancelled: number[] = [];
+    let slowId: number | undefined;
+    let starts = 0, lists = 0, remoteError = false;
+    t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+      if (init.method !== 'POST') return new Response(null, { status: 405 });
+      const { method, id, params } = JSON.parse(String(init.body));
+      if (method === 'notifications/cancelled') cancelled.push(params.requestId);
+      if (id === undefined) return new Response(null, { status: 202 });
+      const reply = (result: unknown) => Response.json({ jsonrpc: '2.0', id, result });
+      if (method === 'initialize') {
+        starts++;
+        return reply({ protocolVersion: '2025-11-25', serverInfo: { name: 'local', version: '1' }, capabilities: { tools: {} } });
+      }
+      if (method === 'tools/list') {
+        lists++;
+        return reply({ tools: names.map(name => tool(name)) });
+      }
+      assert.equal(method, 'tools/call');
+      calls.push(params.name);
+      if (remoteError) return Response.json({ jsonrpc: '2.0', id,
+        error: { code: ErrorCode.RequestTimeout, message: 'private-response' } });
+      if (calls.length === 3) entered.resolve();
+      if (params.name === 'slow') { slowId = id; await slow.promise; }
+      if (params.name === 'peer') await peer.promise;
+      return reply({ content: [{ type: 'text', text: 'private-response' }] });
+    });
+    const caller = new AbortController();
+    const owner = caller.signal;
+    const db = new DatabaseSync(':memory:');
+    const external = new ExternalMcp('/unused', 'http://127.0.0.1:1');
+    const saved = new McpInvoker(config);
+    t.after(async () => { await saved.close(); await external.close(); db.close(); });
+    const registry = new McpRegistry(config, external, undefined, new McpContracts(db, 'test'), () => owner, new Map());
+    const session = path === 'owner' ? await bind(t, registry) : undefined;
+    const invoke = (tool: string) => {
+      const name = 'mcp__ha__' + tool;
+      const args = { query: 'private-argument' };
+      return session ? session.tools.get(name)!.execute('id', args, owner, undefined, undefined as never)
+        : saved.call(name, args, owner);
+    };
+    const deadlines: AbortController[] = [];
+    if (!session) t.mock.method(AbortSignal, 'timeout', () => {
+      const deadline = new AbortController();
+      deadlines.push(deadline);
+      return deadline.signal;
+    });
+    const timeout = invoke('slow').catch(error => error);
+    const concurrent = invoke('peer').catch(error => error);
+    const fast = invoke('fast');
+    await entered.promise;
+    await fast;
+    if (session) slow.reject(new McpTimeoutError(1000));
+    else deadlines[0]!.abort(new DOMException('private-reason', 'TimeoutError'));
+    const error = await timeout;
+    peer.resolve();
+    slow.resolve();
+    assert.deepEqual((await concurrent).content, [{ type: 'text', text: 'private-response' }]);
+    if (session) {
+      await session.turn();
+      const status = await registry.manage('mcp_status', 'ha');
+      assert(!Array.isArray(status));
+      assert.deepEqual(status.callable, names);
+      assert.deepEqual(status.loaded, names);
+      assert.equal(status.error, undefined);
+    }
+    assert.match(error.message, /timed out.*unknown.*do not retry automatically/i);
+    await invoke('fast');
+    assert.deepEqual(calls, ['slow', 'peer', 'fast', 'fast']);
+    assert.equal(starts, 1);
+    assert.equal(lists, session ? 1 : 0);
+    assert.equal(warnings.length, 1);
+    const { at, durationMs, ...event } = JSON.parse(warnings[0]!);
+    assert.deepEqual(event, { event: 'mcp_timeout', server: 'ha', phase: 'call' });
+    assert(Number.isFinite(Date.parse(at)) && Number.isInteger(durationMs) && durationMs >= 0);
+    assert.doesNotMatch(warnings[0]! + error.message, /fixture|private|Bearer/);
+    if (!session) {
+      // Completed calls must never send a late cancellation on their shared client.
+      for (const deadline of deadlines) deadline.abort(new DOMException('late', 'TimeoutError'));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(cancelled, [slowId]);
+    }
+
+    // A JSON-RPC server can return the SDK's timeout code without a local timeout.
+    remoteError = true;
+    await assert.rejects(invoke('fast'));
+    remoteError = false;
+    if (session) {
+      await session.turn();
+      await assert.rejects(invoke('fast'), /no longer available/);
+      assert.equal(starts, 1);
+    } else {
+      await invoke('fast');
+      assert.equal(starts, 2);
+      caller.abort();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(cancelled, [slowId]);
+    }
+  });
+}
+
+async function externalSession(t: TestContext) {
+  const db = new DatabaseSync(':memory:');
+  const external = new ExternalMcp('/unused', 'http://127.0.0.1:1');
+  t.after(async () => { await external.close(); db.close(); });
+  const file = mcpFile.parse({ servers: { docs: { credential: 'docs', tools: ['first', 'second'] } } });
+  const state = {
+    owner: new AbortController().signal as AbortSignal | undefined, version: 0, attempts: 0, calls: 0,
+    selected: [tool('first'), tool('second')], call: async () => {}, scan: async () => {}, failScan: false,
+  };
+  const clients: { connectionState: string; stale: boolean; closes: number }[] = [];
+  t.mock.method(external, 'bind', () => {
+    const version = state.version;
+    return { current: () => version === state.version, open: async () => {
+      state.attempts++;
+      if (state.failScan) throw new DiscoveryFailure('connect', 'authorization');
+      const client = {
+        connectionState: 'connected', stale: false, closes: 0,
+        async close() { this.closes++; },
+        async callTool() { state.calls++; await state.call(); return { content: [] }; },
+      };
+      clients.push(client);
+      await state.scan();
+      return { client, selected: state.selected, stale: () => client.stale };
+    } };
+  });
+  const registry = new McpRegistry({ servers: [], errors: [] }, external, file, new McpContracts(db, 'test'),
+    () => state.owner, new Map());
+  const { turn, tools } = await bind(t, registry);
+  const report = async (action = 'mcp_status') => {
+    const result = await registry.manage(action, 'docs');
+    assert(!Array.isArray(result));
+    return result;
+  };
+  const invoke = (def = tools.get('mcp__docs__first')!, signal = state.owner) =>
+    def.execute('id', {}, signal, undefined, undefined as never);
+  return { state, clients, turn, invoke, report, tools };
+}
+
+test('external timeouts preserve a staged refresh and cannot evict its replacement after a switch', async t => {
+  const { state, clients, turn, invoke, report, tools } = await externalSession(t);
+  const original = tools.get('mcp__docs__first')!;
+  const timeout = Promise.withResolvers<void>();
+  state.call = () => timeout.promise;
+  const pending = invoke();
+  await report('mcp_refresh');
+  timeout.reject(new DOMException('private-reason', 'TimeoutError'));
+  await assert.rejects(pending, /outcome is unknown/);
+  const status = await report();
+  assert.deepEqual(status.callable, ['first', 'second']);
+  assert.deepEqual(status.nextOwnerTurn, status.callable);
+
+  const late = Promise.withResolvers<void>();
+  state.call = () => late.promise;
+  const old = invoke();
+  clients[0]!.connectionState = 'closed';
+  await turn();
+  assert.equal(clients[0]!.closes, 0);
+  await assert.rejects(invoke(original), /no longer available/);
+  late.reject(new McpTimeoutError(1000));
+  await assert.rejects(old, /outcome is unknown/);
+  assert.equal(clients[0]!.closes, 1);
+  state.call = async () => {};
+  await turn();
+  await invoke();
+  assert.equal(state.attempts, 2);
+  assert.equal(state.calls, 3);
+});
+
+test('a closed MCP client gets one authorized catalog check without replay or contract changes', async t => {
+  const { state, clients, turn, invoke, report } = await externalSession(t);
+  state.call = async () => {
+    clients[0]!.connectionState = 'closed';
+    throw new McpTimeoutError(1000);
+  };
+  await assert.rejects(invoke(), /outcome is unknown/);
+  assert.equal((await report()).error, 'closed');
+  assert.deepEqual((await report()).callable, []);
+  state.owner = undefined;
+  await turn();
+  assert.equal(state.attempts, 1);
+  state.owner = new AbortController().signal;
+  state.selected = [tool('first', 'number'), tool('second')];
+  await turn();
+  assert.deepEqual((await report()).changed, ['first']);
+  assert.deepEqual((await report()).callable, ['second']);
+  await assert.rejects(invoke(), /no longer available/);
+  clients[1]!.connectionState = 'closed';
+  await turn();
+  await turn();
+  assert.deepEqual((await report()).callable, []);
+  assert.equal(state.attempts, 2);
+  assert.equal(state.calls, 1);
+});
+
+test('a failed MCP recovery stops until credentials change and an authorization failure stays blocked', async t => {
+  const { state, turn, invoke, report } = await externalSession(t);
+  state.call = async () => { throw new McpConnectionClosedError(); };
+  await assert.rejects(invoke(), /Do not retry/);
+  state.failScan = true;
+  await turn();
+  assert.equal((await report()).error, 'authorization');
+  state.failScan = false;
+  await turn();
+  assert.equal(state.attempts, 2);
+  state.version++;
+  await turn();
+  assert.deepEqual((await report()).callable, ['first', 'second']);
+  state.call = async () => { throw new McpHttpError(403, 'private'); };
+  await assert.rejects(invoke(), /Do not retry/);
+  await turn();
+  assert.equal((await report()).error, 'authorization');
+  assert.deepEqual((await report()).callable, []);
+  assert.equal(state.attempts, 3);
+  assert.equal(state.calls, 2);
+});
+
+test('authorization failure discards an in-flight MCP refresh but permits a later explicit scan', async t => {
+  const { state, clients, turn, invoke, report } = await externalSession(t);
+  for (const status of [401, 403]) {
+    const listing = Promise.withResolvers<void>();
+    state.scan = () => listing.promise;
+    state.call = async () => { throw new McpHttpError(status, 'private'); };
+    const refreshing = report('mcp_refresh');
+    assert.equal((await report()).checking, true);
+    await assert.rejects(invoke(), /Do not retry/);
+    listing.resolve();
+    const denied = await refreshing;
+    assert.equal(denied.error, 'authorization');
+    assert.equal(denied.nextOwnerTurn, undefined);
+    assert.equal(clients.at(-1)!.closes, 1);
+    await turn();
+    assert.deepEqual((await report()).callable, []);
+    assert.deepEqual((await report('mcp_refresh')).nextOwnerTurn, ['first', 'second']);
+    await turn();
+  }
+  assert.equal(state.calls, 2);
+  assert.equal(state.attempts, 5);
+});
+
+test('cancellation, credential rotation and list changes take precedence over a simultaneous timeout', async t => {
+  const { state, clients, turn, invoke, report } = await externalSession(t);
+  const warnings = t.mock.method(console, 'warn', () => {});
+  const cancel = new AbortController();
+  state.call = async () => { cancel.abort(); throw new McpTimeoutError(1000); };
+  await assert.rejects(invoke(undefined, cancel.signal), /MCP call failed/);
+  assert.equal(warnings.mock.callCount(), 0);
+  assert.deepEqual((await report()).callable, ['first', 'second']);
+
+  state.call = async () => { state.version++; throw new McpTimeoutError(1000); };
+  await assert.rejects(invoke(), /outcome is unknown/);
+  assert.equal((await report()).error, 'binding_changed');
+  await assert.rejects(invoke(), /no longer available/);
+  await turn();
+  await report('mcp_refresh');
+  state.call = async () => { clients[2]!.stale = true; throw new McpTimeoutError(1000); };
+  await assert.rejects(invoke(), /outcome is unknown/);
+  await turn();
+  const status = await report();
+  assert.equal(status.error, 'list_changed');
+  assert.deepEqual(status.callable, []);
+  assert.equal(status.nextOwnerTurn, undefined);
+  assert.equal(state.attempts, 3);
+  assert.equal(state.calls, 3);
+});
 
 test('builtin discovery bounds cursors, reports generic errors and recovers without replay or automatic grants', async t => {
   const { state, url } = await fixture(t);

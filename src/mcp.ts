@@ -2,6 +2,7 @@ import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { createCodemodeExtension, createMcpExtension } from '@earendil-works/pi-coding-agent';
 import type { ExtensionFactory, LoadedMcpConfig, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { codemodeSection } from '@earendil-works/pi-codemode/discovery';
@@ -317,6 +318,12 @@ export function builtinHeaders(raw: Record<string, string> = {}) {
   return Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, String(value).replaceAll('$$', '$')]));
 }
 
+export function mcpCallTimeout(server: string, started: number) {
+  console.warn(JSON.stringify({ event: 'mcp_timeout', server, at: new Date().toISOString(),
+    phase: 'call', durationMs: Math.round(performance.now() - started) }));
+  return Error('MCP request timed out. The outcome is unknown. Do not retry automatically.');
+}
+
 type HeadlessServerSpec = {
   name: string;
   url: string;
@@ -388,18 +395,32 @@ export class McpInvoker {
     const callSignal = AbortSignal.any([signal, AbortSignal.timeout(spec.timeoutMs)]);
     const runOnce = async () => {
       const handle = this.connect(spec);
+      const { client } = await handle;
+      callSignal.throwIfAborted();
+      // The SDK keeps its abort listener after a response. Stop forwarding
+      // the deadline and caller cancellation as soon as this request settles.
+      const request = new AbortController();
+      const abort = addAbortListener(callSignal, () => request.abort(callSignal.reason));
+      const started = performance.now();
       try {
-        const { client } = await handle;
         const raw = await client.callTool(
           { name: remoteTool!, arguments: call.args },
           undefined,
-          { signal: callSignal, timeout: spec.timeoutMs },
+          // The local deadline includes queueing and connection setup. The SDK
+          // requires its own timer, used only if cancellation fails to settle.
+          { signal: request.signal, timeout: 2 * spec.timeoutMs },
         );
         const { _meta: _ignored, ...rest } = raw as Record<string, unknown>;
         return rest;
       } catch (error) {
+        // A server can also return RequestTimeout. Only the local deadline
+        // isolates a request without closing the client on in-flight peers.
+        if (!signal.aborted && callSignal.aborted && error instanceof McpError && error.code === ErrorCode.RequestTimeout)
+          throw mcpCallTimeout(spec.name, started);
         if (!signal.aborted) await this.drop(spec.name, handle);
         throw error;
+      } finally {
+        abort[Symbol.dispose]();
       }
     };
     return spec.limit ? spec.limit(callSignal, runOnce) : runOnce();

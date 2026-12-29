@@ -335,8 +335,8 @@ Each external service retains a private snapshot of the last attempted
 binding, even on failure. Every owner turn checks local bindings before
 mounting tools. Changed credentials retire the old client and trigger one
 new scan for that service. The check before dispatch also blocks old calls
-mid-turn. A failed attempt can recover when the file is corrected. Unchanged
-credentials add no network traffic. Publication rechecks every binding
+mid-turn. A failed attempt can recover when the file is corrected. Checking
+an unchanged binding adds no network traffic. Publication rechecks every binding
 after verification so a concurrent rotation cannot pin stale definitions.
 A changed Runtime publication replaces the registry on the next owner
 turn. Until then management reports `next_owner_turn_required`.
@@ -353,6 +353,22 @@ connection. Received `notifications/tools/list_changed` invalidate the
 generation before another dispatch or status check. External GET streams
 stay disabled and stateless subscriptions are not opened. A server may send
 no notification, so explicit discovery remains available.
+
+A local deadline can expire after the server has acted. The owner registry
+and headless extension client report that the outcome is unknown and never
+replay the call. Closing a shared client would disrupt unrelated requests.
+Keep a live connection and any verified replacement. A server-supplied error
+code alone cannot establish that the local deadline expired. Authorization
+failures, changed bindings and catalog invalidation still block dispatch.
+When a call receives HTTP 401 or 403, discard any refresh that was already
+in flight. A later explicit refresh can verify access again.
+
+If the owner client closes, use the staged replacement when available.
+Otherwise the next authorized foreground turn gets one connection and catalog
+scan under the existing binding, allowlist and pinned contracts. A failed scan
+stays blocked. A recovered connection must return a tool response before it
+can trigger another automatic recovery. Explicit refresh and credential
+rotation remain available. Neither recovery nor status runs a business call.
 
 Regression cases in [registry tests](../tests/mcp-registry.test.ts) and
 [Pi integration tests](../tests/agent.test.ts) exercise paged HTTP discovery,
@@ -670,6 +686,7 @@ For staged migrations, name the old read path and when it can be removed.
 | Switch from QQ to Console as the same owner | The discussion and published reviewer remain available. AstrBot drops a different sender. Ordinary bearer turns cannot publish even when claiming the same principal. |
 | A site lists eight tools across three pages and three configured names have disappeared | Ordinary discovery shows the two permitted tools. Explicit owner discovery identifies all eight and can inspect the six restricted contracts. Calls to the six fail locally even after refresh and reconnect. |
 | Rotate one external bearer in a retained owner session | The next turn uses the new credential with the same tool selection. A malformed replacement disables the service until corrected. No business call is replayed. |
+| One of three concurrent requests times out | The two peers can finish. A live client keeps its tools on the next turn. A closed owner client gets one verified replacement without repeating the request. |
 | Publish more external names under the same credential | Check the published file immediately and the callable set on the next owner turn. Keep the token and destination unchanged. |
 | Show a card in Console, then continue on QQ | QQ gets text and Markdown. A forced render fails without emitting a surface. The A2UI protocol guide stays out of the QQ request. |
 | Publish an empty Console format override from QQ, then roll back | The next Console delivery uses text only. Rollback restores Markdown and A2UI. The tool revision stays stable. |

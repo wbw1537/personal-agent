@@ -827,7 +827,10 @@ This view gives no permission to call a tool or change an allowlist.
 
 Check `nextOwnerTurn` and start the next owner turn to see staged tools.
 Discovery can immediately block removed or changed tools. The next turn
-also removes stale declarations. No operation replays a business request.
+also removes stale declarations. A timed-out business request has an unknown
+outcome. Check for effects before trying again. A live connection keeps its
+tools. After a confirmed close, the next owner turn uses a verified replacement
+or attempts one fresh scan. No operation replays a business request.
 Rotating an external credential invalidates the old connection. On the next
 owner turn the Agent reconnects just the affected server. A new upstream
 catalog on an unchanged connection still needs explicit discovery or refresh.
