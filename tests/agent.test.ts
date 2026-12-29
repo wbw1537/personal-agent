@@ -1623,7 +1623,7 @@ test('owner resources reload in a live Pi episode, scoped external MCP in codemo
   t.after(async()=>{model.close();await run.close?.();await rm(dir,{recursive:true});});
   const resources=run.resources!;
   t.mock.method(resources.mcp as any,'connect',async()=>({
-    selected:[{name:'read',description:'Read example',inputSchema:{type:'object',properties:{}}}],
+    offered:[{name:'read',description:'Read example',inputSchema:{type:'object',properties:{}}}],
     client:{close:async()=>{},callTool:async()=>{calls++;return {content:[{type:'text',text:'sample'}]};}},
   }));
   const ask=(text:string,runtimeAccess:boolean)=>run({...turn,request:'chat',text,runtimeAccess},AbortSignal.timeout(12000));
@@ -1978,10 +1978,10 @@ test('owner MCP management updates direct and deferred Pi tools on the next turn
     for (const server of [ha, model]) { server.closeAllConnections(); server.close(); }
     await rm(dir, { recursive: true });
   });
-  t.mock.method(run.resources!.mcp, 'connect', async () => {
+  t.mock.method(run.resources!.mcp as any, 'connect', async () => {
     docConnections++;
     return {
-      selected: ['read', ...(docAvailable ? ['details'] : []), 'newTool'].map(name =>
+      offered: ['read', ...(docAvailable ? ['details'] : []), 'newTool'].map(name =>
         ({ name, inputSchema: { type: 'object' } })),
       client: { close: async () => {}, callTool: async () => mcpText('deferred-' + ++docCalls) },
     };
@@ -2044,10 +2044,13 @@ test('owner offered discovery through HTTP, Pi and a site-bound paged MCP', asyn
     inputSchema: { type: 'object', properties: { [name + '_key']: { type: 'string' } }, required: [name + '_key'] },
     outputSchema: { type: 'object', properties: { [name + '_count']: { type: 'integer' } } },
   });
-  const bearer = 'synthetic-site-binding-only';
-  await writeFile(join(dir, 'runtime-mcp-docs.json'), JSON.stringify({
-    url: 'https://docs.invalid/mcp', token: bearer, tools: configured,
-  }));
+  let bearer = 'synthetic-site-binding-only';
+  const binding = join(dir, 'runtime-mcp-docs.json');
+  const rotate = async (raw = JSON.stringify({ url: 'https://docs.invalid/mcp', token: bearer })) => {
+    await writeFile(binding + '.new', raw, { mode: 0o400 });
+    await rename(binding + '.new', binding);
+  };
+  await rotate();
   // In-memory test certificate. Only this fixture's proxy client trusts it.
   const pem = execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
     '-nodes', '-days', '1', '-subj', '/CN=docs.invalid', '-addext', 'subjectAltName=DNS:docs.invalid',
@@ -2147,7 +2150,7 @@ test('owner offered discovery through HTTP, Pi and a site-bound paged MCP', asyn
   };
   const [ordinary] = await ask([discover()]);
   const report = JSON.parse(ordinary!);
-  await t.test('legacy view is capped and both authorized calls reach the server', async t => {
+  await t.test('ordinary view follows the Runtime list and both authorized calls reach the server', async t => {
     assert.deepEqual(listed, [...pages, ...pages]); // Startup, then explicit discovery.
     assert.deepEqual(report.visible, allowed);
     assert.deepEqual(report.callable, allowed);
@@ -2173,7 +2176,7 @@ test('owner offered discovery through HTTP, Pi and a site-bound paged MCP', asyn
   });
   let expiredId: string;
   await t.test('offered lists eight names and exposes the six individual contracts only this turn', async t => {
-    type Item = { id: string; name: string; siteAllowed: boolean; runtimeAllowed: boolean; callable: boolean };
+    type Item = { id: string; name: string; blockedBy?: string; runtimeAllowed: boolean; callable: boolean };
     const baseline = run.resources!.contracts.get('docs');
     const before = listed.length;
     const [text] = await ask([discover({ view: 'offered' })], raw => {
@@ -2183,29 +2186,10 @@ test('owner offered discovery through HTTP, Pi and a site-bound paged MCP', asyn
       return items.filter(item => restricted.includes(item.name)).map(item =>
         discover({ view: 'offered', tool: item.id }));
     });
-    const rejected = text!.includes('view: unknown field');
-    if (rejected) {
-      assert.equal(listed.length, before);
-      t.diagnostic(text!);
-      // Measure the legacy filter separately. Never treat its output as an offered response.
-      const site = await run.resources!.mcp.connect('docs', {
-        credential: 'docs', tools: configured, enabled: true, timeoutSeconds: 30,
-      });
-      await site.client.close();
-      assert.deepEqual(listed.slice(before), pages);
-      const selected = site.selected.map(tool => tool.name);
-      assert.deepEqual(selected, report.visible);
-      assert.equal(site.hidden, report.hiddenCount);
-      t.diagnostic(JSON.stringify({ legacySelected: selected, hidden: site.hidden }));
-    }
-    const offered = rejected ? undefined : JSON.parse(text!);
-    const items: Item[] = offered?.items ?? [];
+    const offered = JSON.parse(text!);
+    const items: Item[] = offered.items;
     assert.deepEqual(listed.slice(before), pages);
-    // Compare the names actually discoverable by this owner to the three wire pages.
-    // If Pi rejects the new argument, only the separately tested ordinary view exists.
-    const discoverable = rejected ? report.visible : items.map(item => item.name);
-    assert.deepEqual(discoverable, listed.slice(before).flat());
-    assert(!rejected, 'A complete ordinary view cannot substitute for explicit offered discovery');
+    assert.deepEqual(items.map(item => item.name), listed.slice(before).flat());
     assert.equal(offered.untrusted, true);
     assert.equal(offered.partial, false);
     assert.deepEqual(items.filter(item => item.callable).map(item => item.name), allowed);
@@ -2218,7 +2202,7 @@ test('owner offered discovery through HTTP, Pi and a site-bound paged MCP', asyn
     const details = requests[2]!.messages.slice(-restricted.length);
     blocked.forEach((item, i) => {
       assert.match(item.id, /^[A-Za-z0-9_-]{1,48}$/);
-      assert.equal(item.siteAllowed, false);
+      assert.equal(item.blockedBy, 'runtime');
       assert.equal(item.runtimeAllowed, false);
       const detail = JSON.parse(plainText(details[i]!.content));
       assert.equal(detail.untrusted, true);
@@ -2292,6 +2276,43 @@ test('owner offered discovery through HTTP, Pi and a site-bound paged MCP', asyn
     }
     t.diagnostic(JSON.stringify(Object.fromEntries(restricted.map(name => [name, received.filter(n => n === name).length]))));
   });
+  await t.test('retained owner session picks up replacement files, fails closed and recovers without a probe', async () => {
+    const status = async () => JSON.parse((await ask([discover({ action: 'mcp_status' })]))[0]!);
+    const revision = run.resources!.revision();
+    const before = listed.length;
+    bearer += '-rotated';
+    await rotate();
+    await ask([invoke('status')]);
+    assert.deepEqual(received, [...allowed, 'status']);
+    assert.deepEqual((await status()).callable, allowed);
+    assert.deepEqual(listed.slice(before), pages);
+    await rotate('{');
+    const invalid = await status();
+    assert.equal(invalid.error, 'invalid_binding');
+    assert.deepEqual(invalid.callable, []);
+    assert.deepEqual(invalid.loaded, []);
+    await rotate();
+    assert.deepEqual((await status()).callable, allowed);
+    assert.equal(run.resources!.revision(), revision);
+    assert.deepEqual(listed.slice(before), [...pages, ...pages]);
+    assert(!(await episodeLog()).includes(bearer));
+  });
   await tracesReady();
   for (const name of restricted) assert(!JSON.stringify(traces.spans).includes(name));
+  await t.test('only an explicit Runtime publication adds tools to the same credential', async t => {
+    const original = await readFile(binding);
+    const draft = { 'mcp.json': JSON.stringify({ servers: { docs: { credential: 'docs', tools: pages.flat() } } }) };
+    t.mock.method(run.resources! as any, 'draft', async () => draft);
+    const status = discover({ action: 'mcp_status' });
+    const [published] = await ask([{ name: 'runtime', args: { action: 'submit', path: 'mcp.json' } }], () => [status]);
+    assert.equal(JSON.parse(published!).state, 'active');
+    assert.match(plainText(requests[2]!.messages.at(-1)!.content), /next_owner_turn_required/);
+    const [result] = await ask([status]);
+    assert.deepEqual(JSON.parse(result!).callable, pages.flat());
+    await ask([invoke('search_v2')]);
+    assert.equal(received.at(-1), 'search_v2');
+    assert.deepEqual(await readFile(binding), original);
+    await tracesReady();
+    assert(!JSON.stringify(traces.spans).includes(bearer));
+  });
 });

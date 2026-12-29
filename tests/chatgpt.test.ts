@@ -203,7 +203,7 @@ test('shared model discovery, owner-only resources, Pi Responses stream and heav
   assert.equal((await local(retired, { headers: owner })).status, 404);
   assert.equal((await local(retired, { method: 'POST', headers: owner, body: '{}' })).status, 404);
   const endpoint = base + '/v1/console/mcp-credentials';
-  const credential = { id: 'docs', url: 'https://example.org/mcp', tools: ['read'], token: 'temporary-fixture-only-value' };
+  const credential = { id: 'docs', url: 'https://example.org/mcp', token: 'temporary-fixture-only-value' };
   const body = JSON.stringify(credential);
   // A claimed principal and a hashed session cannot grant Runtime access.
   const forged = await local(base + '/v1/turn', { method: 'POST', headers: ordinary, body: JSON.stringify({
@@ -216,6 +216,7 @@ test('shared model discovery, owner-only resources, Pi Responses stream and heav
   }
   const save = (data: object) => local(endpoint, { method: 'POST', headers: owner, body: JSON.stringify(data) });
   assert.equal((await save({ ...credential, url: 'http://localhost' })).status, 400);
+  assert.equal((await save({ ...credential, tools: ['read'] })).status, 400);
   assert.deepEqual(await (await save(credential)).json(), { saved: true });
   assert.deepEqual(run.resources!.snapshot().map(x => x.kind), ['formats', 'models']);
   const result = await run.resources!.submit('agents/sample.json', { 'agents/sample.json': JSON.stringify({

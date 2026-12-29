@@ -12,16 +12,13 @@ export function McpCredential() {
     if (busy) return;
     const form = event.currentTarget;
     const fields = new FormData(form);
-    const body = jsonPost({
-      id: fields.get('id'), url: fields.get('url'), token: fields.get('token'),
-      tools: String(fields.get('tools')).split(',').map(name => name.trim()),
-    });
+    const body = jsonPost({ id: fields.get('id'), url: fields.get('url'), token: fields.get('token') });
     (form.elements.namedItem('token') as HTMLInputElement).value = '';
     setBusy(true);
     setNotice('');
     try {
       await json('/v1/console/mcp-credentials', body);
-      setNotice('凭据已保存。新服务还需通过 runtime 发布配置。');
+      setNotice('凭据已保存。已启用的服务会在下轮对话重连，新服务还需发布配置。');
     } catch {
       setNotice('未能保存凭据，请检查服务信息和网络连接。');
     } finally {
@@ -37,10 +34,9 @@ export function McpCredential() {
     <dialog ref={dialog} className="credential" aria-label="MCP 凭据" onClose={e => e.currentTarget.querySelector("form")?.reset()}>
       <form onSubmit={save} autoComplete="off">
         <h2>MCP 凭据</h2>
-        <p>请核对服务地址。凭据仅用于以下服务、地址和工具列表。</p>
+        <p>令牌绑定到服务名和地址。可以在对话中调整该服务启用的工具。</p>
         <label>服务名<input name="id" required /></label>
         <label>HTTPS 地址<input name="url" type="url" required /></label>
-        <label>工具名（按配置顺序，用英文逗号分隔）<input name="tools" required /></label>
         <label>Bearer 令牌<input name="token" type="password" autoComplete="new-password" required /></label>
         <p role="status">{notice}</p>
         <footer>

@@ -15,22 +15,22 @@ const schemaKeys = new Set(['type', 'title', 'description', 'properties', 'requi
   'enum', 'const', 'anyOf', 'oneOf', 'allOf', 'not', 'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum',
   'minLength', 'maxLength', 'minItems', 'maxItems', 'uniqueItems', 'multipleOf', 'format', 'pattern', '$defs', '$ref']);
 
-type Contract = { name: string; siteAllowed: boolean; description?: string; inputSchema?: unknown; outputSchema?: unknown; partial: boolean };
+type Contract = { name: string; description?: string; inputSchema?: unknown; outputSchema?: unknown; partial: boolean };
 type Projection = { tools: Contract[]; omitted: number };
 export type CaptureOffered = (projection: Projection) => void;
 
 // Neither the normal connection nor a retained generation owns a diagnostic copy.
 export async function captureOffered(capture: CaptureOffered, result: Awaited<ReturnType<typeof scan>>,
-  server: string, secrets: string[], site?: string[]) {
-  try { capture(projectOffered(server, result.offered, secrets, site)); }
+  server: string, secrets: string[]) {
+  try { capture(projectOffered(server, result.offered, secrets)); }
   catch {
     await result.client.close().catch(() => {});
     throw new DiscoveryFailure('catalog', 'invalid_projection');
   }
 }
 
-// Project before the site filter. Never pass raw tools, auth or upstream cursors to the turn.
-function projectOffered(server: string, offered: readonly Tool[], secrets: string[], site?: string[]): Projection {
+// Project before Runtime selection. Never pass raw tools, auth or upstream cursors to the turn.
+function projectOffered(server: string, offered: readonly Tool[], secrets: string[]): Projection {
   const tools: Contract[] = [];
   const secret = (value: string) => secrets.some(s => s && value.includes(s)) || sensitive.test(value);
   const field = (value: string) => identifier.test(value) && !sensitiveField.test(value) && !secret(value);
@@ -38,7 +38,7 @@ function projectOffered(server: string, offered: readonly Tool[], secrets: strin
   for (const raw of offered) {
     const { name } = raw;
     if (!identifier.test(name) || secret(name)) continue;
-    const item: Contract = { name, siteAllowed: !site || site.includes(name), partial: false };
+    const item: Contract = { name, partial: false };
     const omit = () => { item.partial = true; return undefined; };
     let nodes = 512;
     function project(value: unknown, depth = 0, keyword?: string): unknown {
@@ -92,7 +92,7 @@ function projectOffered(server: string, offered: readonly Tool[], secrets: strin
         continue;
       }
     }
-    tools.push({ name, siteAllowed: item.siteAllowed, partial: true });
+    tools.push({ name, partial: true });
   }
   return { tools, omitted: offered.length - tools.length };
 }
@@ -105,15 +105,15 @@ type Access = {
 export function offeredSnapshot(projection: Projection, access: Access) {
   const details = new Map<string, Contract>();
   const items = projection.tools.map(tool => {
-    const { name, siteAllowed, partial } = tool;
+    const { name, partial } = tool;
     const id = opaque();
     details.set(id, tool);
     const runtimeAllowed = !access.configured || access.configured.includes(name);
     const loaded = access.loaded.includes(name);
-    const blockedBy = !siteAllowed ? 'site' : !runtimeAllowed ? 'runtime' : !access.baseline ? 'no_baseline'
+    const blockedBy = !runtimeAllowed ? 'runtime' : !access.baseline ? 'no_baseline'
       : access.changed.includes(name) ? 'contract_changed' : !access.allowed.includes(name) ? 'unapproved'
       : !loaded ? 'not_loaded' : !access.callable.includes(name) ? 'inactive' : undefined;
-    return { id, name, siteAllowed, runtimeAllowed, loaded, callable: !blockedBy, blockedBy, partial };
+    return { id, name, runtimeAllowed, loaded, callable: !blockedBy, blockedBy, partial };
   });
   const pageSize = 32;
   const pages = [''];

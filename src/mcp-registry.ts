@@ -14,8 +14,11 @@ type Candidate = {
   client: McpClient;
   selected: Tool[];
   hidden?: number;
-  current?: () => boolean;
   stale?: () => boolean;
+};
+type Binding = {
+  current?: () => boolean;
+  open(signal?: AbortSignal, capture?: CaptureOffered): Promise<Candidate>;
 };
 type Source = {
   id: string;
@@ -23,8 +26,7 @@ type Source = {
   direct: boolean;
   enabled: boolean;
   configured?: string[];
-  open(signal?: AbortSignal, capture?: CaptureOffered): Promise<Candidate>;
-};
+} & (Binding | { bind(): Binding });
 type Generation = {
   connection: Candidate;
   definitions: Map<string, ToolDefinition>;
@@ -96,14 +98,11 @@ function shape(schema: unknown, depth = 0): unknown {
   };
 }
 
-function valid(current?: () => boolean) {
-  try { return current?.() ?? true; }
-  catch { return false; }
-}
-
 class Service {
   private inventory?: Inventory;
-  private bindingValid?: () => boolean;
+  // Every connection, including a read-only probe, uses this same snapshot.
+  private binding?: Binding;
+  private rebind = false;
   private active?: Generation;
   private pending?: Generation;
   private loaded = new Map<string, ToolDefinition>();
@@ -138,16 +137,13 @@ class Service {
   }
 
   private check() {
-    if (!valid(this.bindingValid)) {
-      this.inventory = this.bindingValid = undefined;
+    if (this.binding?.current && !this.binding.current()) {
+      this.rebind = true;
+      this.inventory = this.binding = undefined;
       return this.invalidate('binding', 'binding_changed');
     }
     for (const generation of [this.active, this.pending]) {
       if (!generation) continue;
-      if (!valid(generation.connection.current)) {
-        this.inventory = undefined;
-        return this.invalidate('binding', 'binding_changed');
-      }
       if (generation.connection.client.connectionState === 'closed') return this.invalidate('connect', 'closed');
       if (generation.connection.stale?.()) return this.invalidate('list', 'list_changed');
     }
@@ -198,10 +194,6 @@ class Service {
     const names = new Set<string>();
     for (const tool of connection.selected) {
       if (!identifier.test(tool.name)) continue;
-      if (configured && !configured.includes(tool.name)) {
-        hashes.set(tool.name, fingerprint(tool));
-        continue;
-      }
       const definition = this.definition(generation, tool);
       if (!definition) continue;
       if (names.has(definition.name)) throw new DiscoveryFailure('catalog', 'ambiguous_name');
@@ -213,7 +205,7 @@ class Service {
     const visible = [...hashes.keys()];
     let baseline = this.contracts.get(id);
     if (!baseline && startup) {
-      baseline = new Map([...hashes].filter(([name]) => generation.definitions.has(name)));
+      baseline = hashes;
       this.contracts.seed(id, baseline);
     }
     const changed = visible.filter(name => baseline?.has(name) && baseline.get(name) !== hashes.get(name));
@@ -237,12 +229,14 @@ class Service {
     this.attemptedAt = new Date().toISOString();
     let candidate: Candidate | undefined;
     try {
-      candidate = await this.source.open(signal, capture);
+      this.binding ??= 'bind' in this.source ? this.source.bind() : this.source;
+      const binding = this.binding;
+      if (action !== 'discover') this.rebind = false;
+      candidate = await binding.open(signal, capture);
       if (signal?.aborted || this.closed) throw new DiscoveryFailure('list', 'cancelled');
-      if (!valid(candidate.current)) throw new DiscoveryFailure('binding', 'binding_changed');
       this.check();
+      if (this.binding !== binding) throw new DiscoveryFailure('binding', 'binding_changed');
       const next = this.evaluate(candidate, action === 'startup');
-      this.bindingValid = candidate.current;
       this.discoveredAt = new Date().toISOString();
       this.phase = 'listed';
       this.error = undefined;
@@ -259,13 +253,20 @@ class Service {
       }
     } catch (error) {
       const problem = failure(candidate ? 'catalog' : 'binding', error);
-      if (problem.phase === 'binding') this.inventory = this.bindingValid = undefined;
+      if (problem.phase === 'binding') this.inventory = undefined;
       this.invalidate(problem.phase, problem.code);
       if (capture) throw problem;
     } finally {
       if (candidate) await candidate.client.close().catch(() => {});
       this.busy = false;
     }
+  }
+
+  async renew() {
+    this.check();
+    if (!this.rebind) return;
+    const signal = this.signal();
+    if (signal && !signal.aborted) await this.inspect('refresh', signal);
   }
 
   async offered(signal: AbortSignal) {
@@ -343,7 +344,7 @@ export class McpRegistry {
     }
     for (const [id, spec] of Object.entries(file?.servers ?? {})) {
       add({ id, kind: 'external', direct: false, enabled: spec.enabled, configured: spec.tools,
-        open: (signal, capture) => external.connect(id, spec, signal, capture) });
+        bind: () => external.bind(id, spec) });
     }
   }
 
@@ -351,7 +352,8 @@ export class McpRegistry {
     pi.on('session_start', async () => {
       await Promise.all([...this.services.values()].filter(s => s.source.enabled).map(s => s.inspect('startup')));
     });
-    pi.on('before_agent_start', event => {
+    pi.on('before_agent_start', async event => {
+      await Promise.all([...this.services.values()].map(s => s.renew()));
       for (const service of this.services.values()) service.mount(definition => pi.registerTool(definition));
       event.systemPromptOptions.selectedTools = pi.getActiveTools();
     });
@@ -361,7 +363,7 @@ export class McpRegistry {
 
   private ownerSignal() {
     const signal = this.signal();
-    if (!signal || signal.aborted) throw Error('Owner turn required');
+    if (!signal || signal.aborted) throw new DiscoveryFailure('catalog', 'next_owner_turn_required');
     return signal;
   }
 

@@ -35,7 +35,7 @@ const url = z
       return false;
     }
   });
-const binding = z.strictObject({ url, token: z.string().regex(/^[!-~]{16,4096}$/), tools });
+const binding = z.strictObject({ url, token: z.string().regex(/^[!-~]{16,4096}$/) });
 const credentialInput = binding.extend({ id: name });
 export const mcpFile = z
   .strictObject({
@@ -70,53 +70,61 @@ export class ExternalMcp {
     return this.proxy.destroy();
   }
 
-  private secretPath(id: string, spec: Spec) {
+  private secretPath(id: string, endpoint: string) {
     if (!this.privateDir) throw Error('Private storage required');
-    const key = createHash('sha256')
-      .update(JSON.stringify([id, spec.url, spec.tools]))
-      .digest('hex');
+    const key = createHash('sha256').update(JSON.stringify([id, endpoint])).digest('hex');
     return join(this.privateDir, 'mcp-' + key + '.secret');
   }
   needsCredential(file: McpFile) {
     return Object.entries(file.servers).some(([id, s]) => s.enabled && s.auth && !this.resolve(id, s).token);
   }
-  credentialRevision = 0;
   setCredential(input: unknown) {
-    const { id, url, tools, token } = credentialInput.parse(input);
-    const spec = { url, tools, auth: 'bearer' as const, enabled: true, timeoutSeconds: 30 };
-    this.resolve(id, spec); // Site bindings reserve their names.
-    writePrivateDocument(this.secretPath(id, spec), token);
-    this.credentialRevision++;
+    const { id, url, token } = credentialInput.parse(input);
+    this.resolve(id, { url }); // Site bindings reserve their names.
+    writePrivateDocument(this.secretPath(id, url), token);
   }
 
   // A draft may name a binding, never supply both a credential and a destination.
-  resolve(id: string, spec: Spec) {
+  resolve(id: string, spec: Pick<Spec, 'credential' | 'url' | 'auth'>) {
     name.parse(id);
     const path = join(this.directory, 'runtime-mcp-' + id + '.json');
     const raw = readPrivateDocument(path, 8192, true);
     if (spec.credential) {
       if (spec.credential !== id || !raw || spec.url) throw Error('Missing or mismatched credential binding');
-      const bound = binding.parse(JSON.parse(raw));
-      if (spec.tools.some((t) => !bound.tools.includes(t))) throw Error('Tool outside credential binding');
-      return bound;
+      return binding.parse(JSON.parse(raw));
     }
-    if (raw || !spec.url) throw Error('Reserved credential name');
+    if (raw !== undefined || !spec.url) throw Error('Reserved credential name');
     return {
-      tools: undefined,
       url: url.parse(spec.url),
-      token: spec.auth ? readPrivateDocument(this.secretPath(id, spec), 4096) : undefined,
+      token: spec.auth ? readPrivateDocument(this.secretPath(id, spec.url), 4096) : undefined,
     };
   }
 
-  async connect(id: string, spec: Spec, signal?: AbortSignal, capture?: CaptureOffered) {
-    const target = this.resolve(id, spec);
-    if (spec.auth && !target.token) throw new DiscoveryFailure('binding', 'missing_credential');
-    const current = () => {
-      const now = this.resolve(id, spec);
-      return now.url === target.url && now.token === target.token &&
-        JSON.stringify(now.tools) === JSON.stringify(target.tools);
+  // Keep the change detector even if connecting fails. A corrected credential
+  // can recover this server on the next owner turn without polling the network.
+  bind(id: string, spec: Spec) {
+    const read = () => {
+      try { return this.resolve(id, spec); }
+      catch { return undefined; }
     };
-    const result = await scan({
+    const target = read();
+    const current = () => {
+      const now = read();
+      return now?.url === target?.url && now?.token === target?.token;
+    };
+    const open = async (signal?: AbortSignal, capture?: CaptureOffered) => {
+      if (!target) throw new DiscoveryFailure('binding', 'invalid_binding');
+      if (spec.auth && !target.token) throw new DiscoveryFailure('binding', 'missing_credential');
+      const result = await this.connect(target, spec.timeoutSeconds, signal);
+      if (capture) await captureOffered(capture, result, id, target.token ? [target.token] : []);
+      const selected = result.offered.filter(t => spec.tools.includes(t.name));
+      return { client: result.client, stale: result.stale, selected, hidden: result.offered.length - selected.length };
+    };
+    return { current, open };
+  }
+
+  private connect(target: { url: string; token?: string }, timeoutSeconds: number, signal?: AbortSignal) {
+    return scan({
       url: target.url,
       openGetStream: false,
       headers: target.token ? { Authorization: 'Bearer ' + target.token } : {},
@@ -126,22 +134,18 @@ export class ExternalMcp {
           typeof proxyFetch
         >[1])) as unknown as Response;
       },
-    }, spec.timeoutSeconds * 1000, signal);
-    const visible = target.tools ?? (spec.auth ? spec.tools : undefined);
-    if (capture) await captureOffered(capture, result, id, target.token ? [target.token] : [], visible);
-    const selected = result.offered.filter(t => !visible || visible.includes(t.name));
-    return { client: result.client, stale: result.stale, current, selected,
-      hidden: result.offered.length - selected.length };
+    }, timeoutSeconds * 1000, signal);
   }
 
-  async verify(file: McpFile) {
+  async verify(file: McpFile, signal?: AbortSignal) {
     return Promise.all(Object.entries(file.servers).filter(([, s]) => s.enabled).map(async ([id, spec]) => {
-      const { client, selected } = await this.connect(id, spec);
+      const { open, current } = this.bind(id, spec);
+      const { client, selected } = await open(signal);
       await client.close();
       // Publication still requires a fully verified allowlist. Live mounts tolerate partial outages.
       if (spec.tools.some(name => !selected.some(tool => name === tool.name)))
         throw new DiscoveryFailure('list', 'configured_tool_unavailable');
-      return { id, tools: selected.filter(t => spec.tools.includes(t.name)) };
+      return { id, tools: selected, current };
     }));
   }
 }

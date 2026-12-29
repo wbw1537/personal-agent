@@ -170,19 +170,19 @@ test('strict files, isolated endpoint credentials, tool boundaries and HTTPS onl
     await mcp.close();
     await rm(dir, { recursive: true });
   });
-  await writeFile(
-    join(dir, 'runtime-mcp-demo.json'),
-    JSON.stringify({
-      url: 'https://example.com/mcp',
-      tools: ['read'],
-      token: 'fixture-only-placeholder',
-    }),
-    { mode: 0o400 },
-  );
+  const file = join(dir, 'runtime-mcp-demo.json');
+  const binding = { url: 'https://example.com/mcp', token: 'fixture-only-placeholder' };
   const spec = { tools: ['read'], enabled: true, timeoutSeconds: 15 };
+  await writeFile(file, '', { mode: 0o600 });
+  assert.throws(() => mcp.setCredential({ id: 'demo', ...binding }));
+  await writeFile(file, JSON.stringify({ ...binding, tools: ['read'] }));
+  assert.throws(() => mcp.resolve('demo', { credential: 'demo' })); // Migrate old grants explicitly.
+  await writeFile(file, JSON.stringify(binding));
   assert.equal(mcp.resolve('demo', { ...spec, credential: 'demo' }).url, 'https://example.com/mcp');
   assert.throws(() => mcp.resolve('demo', { ...spec, url: 'https://other.test/' }));
-  assert.throws(() => mcp.resolve('demo', { ...spec, credential: 'demo', tools: ['write'] }));
+  assert.throws(() => mcp.setCredential({ id: 'demo', ...binding }));
+  assert.throws(() => mcp.resolve('demo', { credential: 'other' }));
+  assert.deepEqual(mcp.resolve('demo', { credential: 'demo' }), binding);
   for (const url of [
     'http://test.test',
     'https://127.0.0.1',
@@ -196,7 +196,7 @@ test('strict files, isolated endpoint credentials, tool boundaries and HTTPS onl
   assert.throws(() => mcpFile.parse({ servers: { x: { ...spec, url: 'https://example.com/', credential: 'demo' } } }));
 });
 
-test('owner input is separate from snapshots, bound to URL and tool scope, and never stored in history', async (t) => {
+test('Console tokens follow the exact server and URL across tool changes, outside history', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'runtime-secrets-'));
   const mcp = new ExternalMcp(dir, 'http://127.0.0.1:1', dir);
   const store = new ExtensionStore();
@@ -219,15 +219,26 @@ test('owner input is separate from snapshots, bound to URL and tool scope, and n
   assert.deepEqual(r.snapshot().map(x => x.kind), ['formats', 'models']);
   const token = 'temporary-fixture-only-value';
   const revision = r.revision();
-  mcp.setCredential({ id:'demo', url:spec.url, tools:spec.tools, token });
-  assert.notEqual(revision, r.revision());
+  mcp.setCredential({ id:'demo', url:spec.url, token });
+  assert.equal(revision, r.revision());
   assert.deepEqual(r.snapshot().map(x => x.kind), ['formats', 'models']);
   assert.equal(mcp.resolve('demo', spec).token, token);
   assert.equal(mcp.resolve('demo', { ...spec, url: 'https://other.example/api' }).token, undefined);
-  assert.equal(mcp.resolve('demo', { ...spec, tools: ['write'] }).token, undefined);
+  assert.equal(mcp.resolve('other', spec).token, undefined);
+  assert.equal(mcp.resolve('demo', { ...spec, auth: undefined }).token, undefined);
+  const scope = { ...spec, tools: ['write'] };
+  assert.equal(mcp.resolve('demo', scope).token, token);
   await r.submit('mcp.json', files({}), signal);
   assert.equal((await r.submit('mcp.json', files({ timeoutSeconds: 20 }), signal)).state, 'active');
-  await assert.rejects(r.submit('mcp.json', files({ tools: ['write'] }), signal));
+  assert.equal((await r.submit('mcp.json', files(scope), signal)).state, 'active');
+  const saved = r.snapshot();
+  const { current } = mcp.bind('demo', scope);
+  t.mock.method(mcp, 'verify', async () => {
+    mcp.setCredential({ id: 'demo', url: spec.url, token: token + '-rotated' });
+    return [{ id: 'demo', tools: [], current }];
+  });
+  await assert.rejects(r.submit('mcp.json', files({}), signal), /binding_changed/);
+  assert.deepEqual(r.snapshot(), saved);
   assert.equal(JSON.stringify([r.status(), r.snapshot(), store.db.prepare('SELECT * FROM runtime_versions').all()]).includes(token), false);
 });
 

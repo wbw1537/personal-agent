@@ -761,14 +761,23 @@ version directly. Neither action rewrites the draft.
 
 Each submission is limited to 48,000 serialized bytes. Keep secrets and token-bearing
 URLs out of files, tool arguments, prompts and metadata. For a new bearer, use
-the **MCP 凭据** key icon in the trusted Console. Enter the server name, exact public HTTPS URL,
-comma-separated tool names in configuration order and token. Saving a credential
-stores a private binding. It does not publish the draft. Retry `submit` after
-supplying any missing credentials. Existing private bindings continue to work.
-Site-managed bindings use `credential` matching the server name instead of a URL,
-with the URL, token and maximum tool list in `runtime-mcp-NAME.json` under
-`CREDENTIALS_DIRECTORY`. Public HTTPS on port 443 goes through the proxy with
-redirects, shell transports and automatic OAuth fallback disabled.
+the **MCP 凭据** key icon in the trusted Console. Enter the server name,
+exact public HTTPS URL and token. Retry `submit` after supplying missing
+credentials. Changing tools on the same server and URL reuses the token.
+
+For a site-managed connection use a reference such as
+`{"servers":{"docs":{"credential":"docs","tools":["search"]}}}`.
+The matching `runtime-mcp-docs.json` under `CREDENTIALS_DIRECTORY` holds
+only `url` and `token`. The Agent reads it outside the sandbox. The site
+reserves the name and destination. HTTPS on port 443 goes through the proxy
+with redirects, shell transports and automatic OAuth fallback disabled.
+Read the [credential migration notes](docs/runtime-release.md#external-mcp-credentials)
+before upgrading an existing deployment.
+
+The published `mcp.json` selects tools for both connection types. An admitted
+owner conversation can publish any verified name offered to that identity.
+Choose an upstream account with the appropriate permissions. For example,
+use a read-only account when the Agent should only read data.
 
 Runtime publication verifies enabled MCP connections and tests extension code
 in isolation before activation. These checks can reject invalid changes. They
@@ -799,7 +808,7 @@ No action takes a destination, request body or credential.
 | `{"action":"mcp_refresh","server":"docs"}` | Stage a new verified catalog and connection for that service. |
 | `{"action":"mcp_reconnect","server":"ha"}` | Also uses a fresh connection. This discards session-specific transport and schema caches together. |
 
-Compare `visible` (filtered by host metadata policy), `allowed` (configuration
+Compare `visible` (configured external names present upstream), `allowed` (configuration
 and pinned contract), `loaded` (Pi declarations) and `callable` (current dispatch).
 `hiddenCount` counts omitted names. `missing`, `added`, `changed` and `restricted`
 explain differences. The last successful list time is `discoveredAt` in UTC.
@@ -808,8 +817,8 @@ describes the previous result. A successful list cannot prove that a later
 business call will succeed.
 
 When a configured name disappears, use `view:"offered"` to check for a rename
-before changing any credentials or policy. Compare each item's `siteAllowed`,
-`runtimeAllowed`, `loaded`, `callable` and `blockedBy`. Keep the same server
+before changing any credentials or policy. Compare each item's `runtimeAllowed`,
+`loaded`, `callable` and `blockedBy`. Keep the same server
 and view. Pass `nextCursor` as `cursor` for another page, or an item's opaque
 `id` as `tool` for its description and input and output schemas. Requests for
 pages and details reuse the scan in this turn. Check `partial` and `omitted`
@@ -819,7 +828,11 @@ This view gives no permission to call a tool or change an allowlist.
 Check `nextOwnerTurn` and start the next owner turn to see staged tools.
 Discovery can immediately block removed or changed tools. The next turn
 also removes stale declarations. No operation replays a business request.
-A normal message alone does not force discovery in a retained session.
+Rotating an external credential invalidates the old connection. On the next
+owner turn the Agent reconnects just the affected server. A new upstream
+catalog on an unchanged connection still needs explicit discovery or refresh.
+After publishing a changed `mcp.json`, use `read` for the published file.
+If you see `next_owner_turn_required`, check `callable` on the next owner turn.
 `check` validates a draft and local bindings. Byte-identical `submit` returns
 the existing version. Neither is a refresh.
 

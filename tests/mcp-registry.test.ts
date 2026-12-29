@@ -141,20 +141,25 @@ test('builtin discovery bounds cursors, reports generic errors and recovers with
   await assert.rejects(registry.offered('ha'));
 });
 
-test('external binding caps metadata, preserves in-flight work, disables stale and revoked clients', async t => {
+test('external refresh preserves in-flight work and disables stale and revoked clients', async t => {
   const db = new DatabaseSync(':memory:');
   const external = new ExternalMcp('/unused', 'http://127.0.0.1:1');
   t.after(async () => { await external.close(); db.close(); });
   const file = mcpFile.parse({ servers: { docs: { credential: 'docs', tools: ['first', 'second'] },
     disabled: { url: 'https://example.com', tools: ['tool'], enabled: false } } });
   const signal = new AbortController().signal;
-  let allowed = true, stale = false, calls = 0, closed = 0;
+  let version = 0, stale = false, calls = 0, closed = 0;
   let release!: () => void;
   const running = new Promise<void>(resolve => { release = resolve; });
-  t.mock.method(external, 'connect', async () => ({
-    current: () => allowed, stale: () => stale, selected: [tool('first'), tool('notConfigured')], hidden: 1,
-    client: { close: async () => { closed++; }, callTool: async () => { calls++; await running; return { content: [] }; } },
-  }));
+  t.mock.method(external, 'bind', () => {
+    const snapshot = version;
+    return {
+      current: () => version === snapshot, open: async () => ({
+        stale: () => stale, selected: [tool('first')], hidden: 1,
+        client: { close: async () => { closed++; }, callTool: async () => { calls++; await running; return { content: [] }; } },
+      }),
+    };
+  });
   const registry = new McpRegistry({ servers: [], errors: [] }, external, file, new McpContracts(db, 'test'),
     () => signal, new Map());
   const { turn, tools } = await bind(t, registry);
@@ -167,7 +172,7 @@ test('external binding caps metadata, preserves in-flight work, disables stale a
   await assert.rejects(registry.offered('disabled'));
   const invoke = () => tools.get('mcp__docs__first')!.execute('id', {}, signal, undefined, undefined as never);
   const inFlight = invoke();
-  await registry.manage('mcp_refresh', 'docs');
+  version++;
   await turn();
   assert.equal(closed, 0);
   release();
@@ -179,7 +184,7 @@ test('external binding caps metadata, preserves in-flight work, disables stale a
   stale = false;
   await registry.manage('mcp_reconnect', 'docs');
   await turn();
-  allowed = false;
+  version++;
   await assert.rejects(invoke());
   assert.equal((await status()).error, 'binding_changed');
   assert.equal(calls, 1);
@@ -195,7 +200,7 @@ test('MCP scan never follows a redirect', async t => {
   await assert.rejects(scan({ url: 'http://127.0.0.1:' + address.port }, 5000), { phase: 'connect' });
 });
 
-test('site metadata stops at the binding even after failed startup and publication pins cannot drift', async t => {
+test('credentials can recover after failed startup without re-pinning tools or retrying unchanged credentials', async t => {
   const { MockAgent } = await import('undici');
   const proxy = new MockAgent();
   proxy.disableNetConnect();
@@ -213,14 +218,19 @@ test('site metadata stops at the binding even after failed startup and publicati
   let error = true;
   let listed = 0;
   let token = 'fixture-$literal';
-  t.mock.method(external, 'resolve', () => ({ url: 'https://example.com/mcp', token,
-    tools: ['first', 'second'] }));
-  server.intercept({ path: '/mcp', method: 'POST', headers: { authorization: 'Bearer fixture-$literal' } })
+  let rotateDuringScan = false;
+  t.mock.method(external, 'resolve', () => ({ url: 'https://example.com/mcp', token }));
+  let attempts = 0;
+  server.intercept({ path: '/mcp', method: 'POST', headers: { authorization: (header: string) => header === 'Bearer ' + token } })
     .reply(({ body }) => {
       const { method, id, params } = JSON.parse(String(body));
+      if (method === 'initialize') attempts++;
       if (error) return { statusCode: 401, data: 'untrusted-private-text' };
       if (id === undefined) return { statusCode: 202, data: '' };
-      if (method === 'tools/list') listed++;
+      if (method === 'tools/list') {
+        listed++;
+        if (params?.cursor && rotateDuringScan) token += '-new';
+      }
       const result = method === 'initialize'
         ? { protocolVersion: '2025-11-25', serverInfo: { name: 'local', version: '1' }, capabilities: { tools: {} } }
         : params?.cursor ? { tools: [tool('second'), tool('invisible')] } : { tools: [sample], nextCursor: 'next' };
@@ -236,26 +246,45 @@ test('site metadata stops at the binding even after failed startup and publicati
     return result;
   };
   assert.equal((await report('mcp_status')).error, 'authorization');
+  await turn();
+  assert.equal(attempts, 1);
+  token = 'replacement';
+  await turn();
+  assert.equal(attempts, 2);
+  assert.equal((await report('mcp_status')).error, 'authorization');
   error = false;
   const probe = await report('mcp_discover');
   assert.equal(listed, 2);
-  assert.deepEqual(probe.visible, ['first', 'second']);
+  assert.deepEqual(probe.visible, ['first']);
   assert.deepEqual(probe.allowed, ['first']);
-  assert.equal(probe.hiddenCount, 1);
+  assert.equal(probe.hiddenCount, 2);
   assert.deepEqual(probe.loaded, []);
   assert.deepEqual((await report('mcp_reconnect')).nextOwnerTurn, ['first']);
   await turn();
   assert.deepEqual((await report('mcp_status')).callable, ['first']);
   const baseline = contracts.get('docs');
   const snapshot = await registry.offered('docs');
-  assert.deepEqual((snapshot.read() as any).items.map((i: any) => [i.name, i.siteAllowed, i.runtimeAllowed, i.callable, i.blockedBy]),
-    [['first', true, true, true, undefined], ['second', true, false, false, 'runtime'],
-      ['invisible', false, false, false, 'site']]);
+  assert.deepEqual((snapshot.read() as any).items.map((i: any) => [i.name, i.runtimeAllowed, i.callable, i.blockedBy]),
+    [['first', true, true, undefined], ['second', false, false, 'runtime'], ['invisible', false, false, 'runtime']]);
   assert.deepEqual(contracts.get('docs'), baseline);
   token = 'rotated';
   assert.equal(snapshot.current(), false);
   assert.equal(snapshot.read(), undefined);
   assert.deepEqual((await report('mcp_status')).callable, []);
+  await turn();
+  assert.deepEqual((await report('mcp_status')).callable, ['first']);
+  assert.deepEqual(contracts.get('docs'), baseline);
+  const before = attempts;
+  await turn();
+  assert.equal(attempts, before);
+  rotateDuringScan = true;
+  const interrupted = await report('mcp_refresh');
+  assert.equal(interrupted.error, 'binding_changed');
+  assert.deepEqual(interrupted.callable, []);
+  assert.equal(interrupted.nextOwnerTurn, undefined);
+  rotateDuringScan = false;
+  await turn();
+  assert.deepEqual((await report('mcp_status')).callable, ['first']);
 });
 
 for (const exposure of ['direct', 'hybrid']) {

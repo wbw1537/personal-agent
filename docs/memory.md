@@ -101,7 +101,10 @@ whiteboard. The note remains searchable without a permanent core entry.
   item IDs and page cursors because Pi records tool arguments. The tool
   returns a receipt. Only the requesting delivery's cloned model input gets
   the private projection. Keep restricted names and schemas out of state,
-  notes, graph updates and subsequent tool arguments. An explicit answer
+  notes, graph updates and diagnostic tool arguments. When the owner
+  explicitly requests a tool selection change, the selected names become
+  ordinary configuration in the draft and publication history. Keep
+  credentials and raw diagnostic schemas out of both. An explicit answer
   or quotation by the model is still part of conversation history.
 - [Worker returns](agent-design.md#resume-the-main-conversation-on-worker-returns)
   keep the bounded callback in the session. A complete report fetched for

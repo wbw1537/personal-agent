@@ -276,9 +276,9 @@ Redirects and OAuth negotiation are unavailable. A scan allows six seconds
 for connection and six seconds for listing, 64 pages, 1 MB per message and
 1,024 tools. Reject duplicate cursors or names and incomplete scans. Never
 return raw exceptions, cursors, authorization data or server instructions.
-Ordinary management reports identifiers and structural schema fields. A site
-credential caps visible names. A Console bearer caps them at its configured
-names. Hidden tools contribute only to a count. Treat all remote metadata
+Ordinary management reports identifiers and structural schema fields. For
+external services it selects names from the published `mcp.json`. Hidden
+tools contribute only to a count. Treat all remote metadata
 as untrusted, including descriptions, annotations and schema fields.
 
 An owner investigating missing tools may need the actual replacement names
@@ -290,11 +290,15 @@ consume only the selected tools. The projection cannot feed publication,
 baseline approval, installation or dispatch. The Email draft policy applies
 to both views.
 
-For an external service, `siteAllowed` reflects the credential's tool list.
-With a Console bearer it uses the configured list. Without a credential
-there is no site filter. `runtimeAllowed` separately reflects membership
-in the published Runtime allowlist. Check `callable` for current dispatch
-and `blockedBy` for the first failed check.
+An external credential identifies a server, its exact HTTPS destination
+and its bearer. Binding a second list of tool names to the credential made
+an upstream rename require host access or another token entry. The owner
+now manages the selection in one place. A direct user request to enable
+tools can authorize adding their names to the draft. Publication makes
+a fresh, independent connection and verifies the requested names before
+committing. Check `runtimeAllowed` for membership, `callable` for current
+dispatch and `blockedBy` for the first failed check. The upstream identity
+sets the maximum access a trusted owner session can enable.
 
 Pages contain up to 32 tools and 32 missing names. Details use a bounded
 schema subset, filter known credentials and sensitive fields, and omit
@@ -320,19 +324,29 @@ writer snapshot. Restoring an older snapshot also rolls back its baselines.
 Changing a schema, description, execution hint or other tool metadata
 blocks the affected name. Metadata cannot prove unchanged server behavior.
 A new name needs a separate authorized policy change. Publishing an explicit
-new external name pins its verified definition within the credential limit.
+new external name pins its verified definition.
 There is no management action to accept same-name drift or expand a built-in
 baseline. Restore the pinned contract or arrange a separately reviewed
 migration. Never infer permission from a read-only hint. With no baseline
 after failed first startup, use discovery to diagnose the failure and allow
 a new owner session to establish the initial baseline after recovery.
 
+Each external service retains a private snapshot of the last attempted
+binding, even on failure. Every owner turn checks local bindings before
+mounting tools. Changed credentials retire the old client and trigger one
+new scan for that service. The check before dispatch also blocks old calls
+mid-turn. A failed attempt can recover when the file is corrected. Unchanged
+credentials add no network traffic. Publication rechecks every binding
+after verification so a concurrent rotation cannot pin stale definitions.
+A changed Runtime publication replaces the registry on the next owner
+turn. Until then management reports `next_owner_turn_required`.
+
 A fresh connection isolates paging and negotiated header metadata from
 in-flight requests. Both refresh actions therefore rebuild the transport.
 A failed scan closes the candidate, blocks that service and marks historical
 inventory stale. A complete list missing one configured name keeps the other
 unchanged tools available. Successful probes can revoke access immediately.
-Only a refresh or reconnect can stage replacement clients. Dispatch checks
+Refresh, reconnect and automatic rebinding stage replacement clients. Dispatch checks
 the active generation, owner, resource revision and external binding again
 after waiting for a concurrency slot. Existing calls finish on the retiring
 connection. Received `notifications/tools/list_changed` invalidate the
@@ -655,6 +669,8 @@ For staged migrations, name the old read path and when it can be removed.
 | --- | --- |
 | Switch from QQ to Console as the same owner | The discussion and published reviewer remain available. AstrBot drops a different sender. Ordinary bearer turns cannot publish even when claiming the same principal. |
 | A site lists eight tools across three pages and three configured names have disappeared | Ordinary discovery shows the two permitted tools. Explicit owner discovery identifies all eight and can inspect the six restricted contracts. Calls to the six fail locally even after refresh and reconnect. |
+| Rotate one external bearer in a retained owner session | The next turn uses the new credential with the same tool selection. A malformed replacement disables the service until corrected. No business call is replayed. |
+| Publish more external names under the same credential | Check the published file immediately and the callable set on the next owner turn. Keep the token and destination unchanged. |
 | Show a card in Console, then continue on QQ | QQ gets text and Markdown. A forced render fails without emitting a surface. The A2UI protocol guide stays out of the QQ request. |
 | Publish an empty Console format override from QQ, then roll back | The next Console delivery uses text only. Rollback restores Markdown and A2UI. The tool revision stays stable. |
 | Publish a profile in one verified client, then read and roll it back in the other | Both see the same version history. Invalid submissions leave the active version unchanged. |

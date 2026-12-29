@@ -104,6 +104,27 @@ The installed selection in `installed.json` points at copies of the Compose
 file, site settings, image selectors and manifest under `releases/`.
 Keep the site private. Apply again to deploy site setting changes.
 
+### External MCP credentials
+
+The owner now controls the tool list in the published Runtime configuration.
+Before migrating, review the identity's upstream permissions and the
+published names. Anyone with owner Runtime access can enable more tools
+available to this identity. Use scoped credentials if the service requires
+an independent limit.
+
+- Back up site bindings privately. During the upgrade remove `tools` from
+  each `runtime-mcp-NAME.json`, preserving `url`, `token`, ownership and
+  mode. An old three-field binding fails closed with `invalid_binding`.
+  Restore the old format together with the previous image if rolling back.
+- Re-enter old Console bearers once through **MCP 凭据**. The previous
+  private lookup key included tool names. The new key binds the token
+  to the exact server ID and URL. Reload cached Console tabs before saving.
+- For later rotations, atomically replace the individual file inside
+  the mounted credential directory. Use a regular file owned by the Agent
+  UID with mode 0400. The next owner turn reconnects the changed service.
+  Keep the mount itself in place. Check `mcp_status` and `callable` after
+  migration. No business request is needed to verify discovery.
+
 ## Upgrade and rollback
 
 Use the new bundle on the target host. Obtain the expected full Git
