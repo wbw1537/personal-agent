@@ -259,6 +259,66 @@ If interactive consent is introduced later, the harness must intercept the
 actual operation with its resolved arguments and verify the user's choice.
 There is currently no general allow-once or persistent consent prompt.
 
+### Owner MCP discovery
+
+Only the default principal's admitted foreground execution gets
+[the registry](../src/mcp-registry.ts) and the MCP actions of `runtime`.
+An ordinary bearer, a trigger, a worker return or a child retains its existing
+native tool scope. The headless extension client also stays independent.
+Owner refresh cannot alter those connections. Both interactive paths share
+the concurrency limiters, Email restrictions and Worker origin capture.
+Hybrid keeps HA direct and the others in codemode. The managed session
+builds the Pi catalog from mounted definitions at each turn boundary.
+
+[Discovery](../src/mcp-discovery.ts) uses the existing HTTP bindings and Pi
+client. External requests retain the exact HTTPS destination and proxy.
+Redirects and OAuth negotiation are unavailable. A scan allows six seconds
+for connection and six seconds for listing, 64 pages, 1 MB per message and
+1,024 tools. Reject duplicate cursors or names and incomplete scans. Never
+return raw exceptions, cursors, authorization data or server instructions.
+Management only reports identifiers and structural schema fields. A site
+credential caps visible names. A Console bearer caps them at its configured
+names. Hidden tools contribute only to a count. Treat all remote metadata
+as untrusted, including descriptions, annotations and schema fields.
+
+Existing installations have no historical fingerprints. The first successful
+owner startup for each server establishes the baseline from the existing
+deployment policy and external allowlist. It cannot identify a change that
+predates that baseline. Runtime stores only names and canonical definition
+hashes in `runtime_mcp_contracts` in the existing SQLite database. This
+additive table survives session changes, restarts and unrelated publications.
+An old binary ignores it. Include the database and sidecars in the stopped
+writer snapshot. Restoring an older snapshot also rolls back its baselines.
+
+Changing a schema, description, execution hint or other tool metadata
+blocks the affected name. Metadata cannot prove unchanged server behavior.
+A new name needs a separate authorized policy change. Publishing an explicit
+new external name pins its verified definition within the credential limit.
+There is no management action to accept same-name drift or expand a built-in
+baseline. Restore the pinned contract or arrange a separately reviewed
+migration. Never infer permission from a read-only hint. With no baseline
+after failed first startup, use discovery to diagnose the failure and allow
+a new owner session to establish the initial baseline after recovery.
+
+A fresh connection isolates paging and negotiated header metadata from
+in-flight requests. Both refresh actions therefore rebuild the transport.
+A failed scan closes the candidate, blocks that service and marks historical
+inventory stale. A complete list missing one configured name keeps the other
+unchanged tools available. Successful probes can revoke access immediately.
+Only a refresh or reconnect can stage replacement clients. Dispatch checks
+the active generation, owner, resource revision and external binding again
+after waiting for a concurrency slot. Existing calls finish on the retiring
+connection. Received `notifications/tools/list_changed` invalidate the
+generation before another dispatch or status check. External GET streams
+stay disabled and stateless subscriptions are not opened. A server may send
+no notification, so explicit discovery remains available.
+
+Regression cases in [registry tests](../tests/mcp-registry.test.ts) and
+[Pi integration tests](../tests/agent.test.ts) exercise paged HTTP discovery,
+failed authorization and recovery, contract drift, restricted metadata,
+draining connections, revocation, actual direct and codemode declarations,
+Worker correlation and owner-to-bearer isolation.
+
 ### Email drafts
 
 Email MCP combines reading and composing in `messages`. Omitting `draft` on

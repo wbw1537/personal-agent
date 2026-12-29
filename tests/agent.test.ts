@@ -1868,3 +1868,88 @@ test('Recall traces retrieval and explicit wait separately within one turn witho
   assert.equal(attrs(recall)['gen_ai.usage.cache_read_input_tokens'], '24');
   assert.doesNotMatch(JSON.stringify(collector.spans), /private question|private search|private finding/);
 });
+
+test('owner MCP management updates direct and deferred Pi tools on the next turn in one episode', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'owner-mcp-refresh-'));
+  let haAvailable = true, haCalls = 0, docCalls = 0, docConnections = 0, docAvailable = true;
+  const ha = createServer(async (req, res) => {
+    if (req.method !== 'POST') return res.writeHead(405).end();
+    const { method, id } = await readJson(req);
+    if (!id) return res.writeHead(202).end();
+    const result = method === 'initialize'
+      ? { protocolVersion: '2025-11-25', serverInfo: { name: 'local', version: '1' }, capabilities: { tools: {} } }
+      : method === 'tools/list' ? { tools: haAvailable ? [{ name: 'read', inputSchema: { type: 'object' } }] : [] }
+      : mcpText('direct-' + ++haCalls);
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  });
+  const worker = await mcpFixture(t, 'codex', server => {
+    server.registerTool('worker_submit', { inputSchema: { env: z.string(), text: z.string() } },
+      () => mcpText(JSON.stringify({ id: 'owner-job' })));
+  });
+  const requests: ModelRequest[] = [];
+  let calls: { name: string; args: object }[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    requests.push(request);
+    if (request.messages.at(-1)?.role === 'user' && calls.length) return streamReply(res, undefined, calls);
+    streamReply(res, 'OK');
+  });
+  const run = await piRunner({ ...modelEnv(await listen(model)), HOMEVIEW_DEFAULT_PRINCIPAL: 'owner',
+    HOMEVIEW_PI_SESSION_DIR: dir, CREDENTIALS_DIRECTORY: dir, HOMEVIEW_RUNTIME_PROXY: 'http://127.0.0.1:1',
+    HOMEVIEW_MCP_HA_URL: 'http://127.0.0.1:' + await listen(ha), HOMEVIEW_MCP_HA_TOKEN: 'fixture-only',
+    HOMEVIEW_MCP_EXPOSURE: 'hybrid', ...worker.env,
+    HOMEVIEW_SANDBOX_URL: 'http://127.0.0.1:1', HOMEVIEW_SANDBOX_TOKEN: 'fixture-only-sandbox-token-test' });
+  t.after(async () => {
+    await run.close?.();
+    for (const server of [ha, model]) { server.closeAllConnections(); server.close(); }
+    await rm(dir, { recursive: true });
+  });
+  t.mock.method(run.resources!.mcp, 'connect', async () => {
+    docConnections++;
+    return {
+      selected: ['read', ...(docAvailable ? ['details'] : []), 'newTool'].map(name =>
+        ({ name, inputSchema: { type: 'object' } })),
+      client: { close: async () => {}, callTool: async () => mcpText('deferred-' + ++docCalls) },
+    };
+  });
+  await run.resources!.submit('mcp.json', { 'mcp.json': JSON.stringify({ servers: { docs: {
+    url: 'https://example.com/mcp', tools: ['read', 'details'],
+  } } }) }, AbortSignal.timeout(2000));
+  const ask = async (input: typeof calls, runtimeAccess = true) => {
+    calls = input;
+    requests.length = 0;
+    await run({ ...turn, request: 'chat', text: 'inspect catalog', runtimeAccess }, AbortSignal.timeout(10000));
+    return { names: requests[0]!.tools.map(t => t.function.name),
+      text: plainText(requests.at(-1)!.messages.at(-1)!.content) };
+  };
+  const catalog = [{ name: 'codemode', args: { code: 'return await api("mcp__docs");' } }];
+  const refresh = (server: string) => [{ name: 'runtime', args: { action: 'mcp_refresh', server } }];
+  const initial = await ask(catalog);
+  assert(initial.names.includes('mcp__ha__read'));
+  assert.match(initial.text, /details/);
+  assert.doesNotMatch(initial.text, /newTool/);
+  const old = docConnections;
+  haAvailable = false;
+  assert.match((await ask(refresh('ha'))).text, /"missing":\["read"\]/);
+  assert.equal(docConnections, old);
+  docAvailable = false;
+  const partial = await ask(refresh('docs'));
+  assert(!partial.names.includes('mcp__ha__read'));
+  assert.match(partial.text, /"missing":\["details"\]/);
+  const after = await ask(catalog);
+  assert.match(after.text, /read/);
+  assert.doesNotMatch(after.text, /details|newTool/);
+  await ask([{ name: 'codemode', args: { code: 'return await tools.mcp__docs__read({});' } }]);
+  assert.equal(docCalls, 1);
+  haAvailable = true;
+  await ask(refresh('ha'));
+  const recovered = await ask([{ name: 'mcp__ha__read', args: {} }]);
+  assert(recovered.names.includes('mcp__ha__read'));
+  assert.equal(haCalls, 1);
+  await ask([{ name: 'codemode', args: { code: 'return await tools.mcp__codex__worker_submit({env:"dev",text:"fixture"});' } }]);
+  assert.equal(run.automation!.workers.origin({ principal: 'owner', payload: { env: 'dev', taskId: 'owner-job' },
+    source: 'codex', kind: 'ticket.completed' })?.mandate, 'fixture');
+  const count = docConnections;
+  assert(!(await ask([], false)).names.includes('runtime'));
+  assert.equal(docConnections, count);
+});

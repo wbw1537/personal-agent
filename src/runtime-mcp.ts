@@ -1,5 +1,4 @@
-import { McpClient, StreamableHttpTransport, normalizeMcpInputSchema } from '@earendil-works/pi-mcp';
-import type { ExtensionFactory, ToolDefinition } from '@earendil-works/pi-coding-agent';
+import { DiscoveryFailure, scan } from './mcp-discovery.js';
 import { ProxyAgent, fetch as proxyFetch } from 'undici';
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
@@ -102,104 +101,45 @@ export class ExternalMcp {
     }
     if (raw || !spec.url) throw Error('Reserved credential name');
     return {
+      tools: undefined,
       url: url.parse(spec.url),
       token: spec.auth ? readPrivateDocument(this.secretPath(id, spec), 4096) : undefined,
     };
   }
 
-  private async connect(id: string, spec: Spec) {
+  async connect(id: string, spec: Spec, signal?: AbortSignal) {
     const target = this.resolve(id, spec);
-    if (spec.auth && !target.token) throw Error('Missing MCP credential');
-    const client = new McpClient({
-      name: 'personal-agent',
-      version: '1',
-      connectTimeoutMs: 6000,
-      requestTimeoutMs: spec.timeoutSeconds * 1000,
-    });
-    try {
-      await client.connect(
-        new StreamableHttpTransport({
-          url: target.url,
-          openGetStream: false,
-          maxMessageBytes: 1_000_000,
-          headers: target.token ? { Authorization: 'Bearer ' + target.token } : {},
-          fetch: async (input, init) => {
-            if (new URL(input).href !== new URL(target.url).href) throw Error('Destination changed');
-            return (await proxyFetch(input, { ...init, dispatcher: this.proxy, redirect: 'error' } as Parameters<
-              typeof proxyFetch
-            >[1])) as unknown as Response;
-          },
-        }),
-      );
-      const offered = await client.listTools({ timeoutMs: 6000 });
-      const selected = spec.tools.map((key) => offered.find((t) => t.name === key));
-      if (selected.some((t) => !t)) throw Error('Configured tool unavailable');
-      return { client, selected: selected.map((t) => t!) };
-    } catch (error) {
-      await client.close().catch(() => {});
-      throw error;
-    }
+    if (spec.auth && !target.token) throw new DiscoveryFailure('binding', 'missing_credential');
+    const current = () => {
+      const now = this.resolve(id, spec);
+      return now.url === target.url && now.token === target.token &&
+        JSON.stringify(now.tools) === JSON.stringify(target.tools);
+    };
+    const result = await scan({
+      url: target.url,
+      openGetStream: false,
+      headers: target.token ? { Authorization: 'Bearer ' + target.token } : {},
+      fetch: async (input, init) => {
+        if (new URL(input).href !== new URL(target.url).href) throw Error('Destination changed');
+        return (await proxyFetch(input, { ...init, dispatcher: this.proxy, redirect: 'error' } as Parameters<
+          typeof proxyFetch
+        >[1])) as unknown as Response;
+      },
+    }, spec.timeoutSeconds * 1000, signal);
+    const visible = target.tools ?? (spec.auth ? spec.tools : undefined);
+    const selected = result.offered.filter(t => !visible || visible.includes(t.name));
+    return { client: result.client, stale: result.stale, current, selected,
+      hidden: result.offered.length - selected.length };
   }
 
   async verify(file: McpFile) {
-    return Promise.all(
-      Object.entries(file.servers)
-        .filter(([, s]) => s.enabled)
-        .map(async ([id, spec]) => {
-          const { client, selected } = await this.connect(id, spec);
-          await client.close();
-          return { id, tools: selected.map((t) => t.name) };
-        }),
-    );
-  }
-
-  // Only verified owner turns get this registry. Never fall back to provider OAuth.
-  extension(file: McpFile, signal: () => AbortSignal | undefined): ExtensionFactory {
-    return (pi) => {
-      const clients: McpClient[] = [];
-      pi.on('session_start', async () => {
-        await Promise.allSettled(
-          Object.entries(file.servers).map(async ([id, spec]) => {
-            if (!spec.enabled) return;
-            const { client, selected } = await this.connect(id, spec);
-            clients.push(client);
-            for (const tool of selected) {
-              const label = 'mcp__' + id + '__' + tool.name;
-              pi.registerTool({
-                name: label,
-                label,
-                description: (tool.description ?? tool.name).slice(0, 1500),
-                namespace: { name: 'mcp__' + id, aliases: [id] },
-                exposure: 'deferred',
-                parameters: normalizeMcpInputSchema(tool.inputSchema) as ToolDefinition['parameters'],
-                async execute(_call, args, cancel) {
-                  const active = signal();
-                  if (!active || active.aborted) throw Error('Owner turn required');
-                  try {
-                    const result = await client.callTool(tool.name, args as Record<string, unknown>, {
-                      signal: cancel ? AbortSignal.any([active, cancel]) : active,
-                    });
-                    const text = JSON.stringify({
-                      content: result.content,
-                      structuredContent: result.structuredContent,
-                    });
-                    return {
-                      content: [{ type: 'text', text: text.slice(0, 64000) }],
-                      details: {},
-                      isError: result.isError,
-                    };
-                  } catch {
-                    throw Error('External MCP call failed');
-                  }
-                },
-              });
-            }
-          }),
-        );
-      });
-      pi.on('session_shutdown', async () => {
-        await Promise.allSettled(clients.map((c) => c.close()));
-      });
-    };
+    return Promise.all(Object.entries(file.servers).filter(([, s]) => s.enabled).map(async ([id, spec]) => {
+      const { client, selected } = await this.connect(id, spec);
+      await client.close();
+      // Publication still requires a fully verified allowlist. Live mounts tolerate partial outages.
+      if (spec.tools.some(name => !selected.some(tool => name === tool.name)))
+        throw new DiscoveryFailure('list', 'configured_tool_unavailable');
+      return { id, tools: selected.filter(t => spec.tools.includes(t.name)) };
+    }));
   }
 }

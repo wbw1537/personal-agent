@@ -112,9 +112,11 @@ with its parent even when the parent chose a different model for one turn.
 
 The Pi SDK owns the model and tool loop, streaming, and persistent JSONL
 sessions. The Agent owns principal resolution, admission, tool exposure and
-the application protocol. Direct MCP declarations freeze after discovery.
+the application protocol. Native MCP declarations freeze after discovery.
+The [owner foreground registry](src/mcp-registry.ts) switches verified
+per-service connections and declarations at the next owner turn.
 Hybrid exposure keeps Home Assistant direct and exposes configured Windmill,
-worker, Colab, Knowledge and Email tools through a fixed codemode declaration.
+worker, Colab, Knowledge and Email tools through codemode.
 The tool guard applies to direct and nested calls. Tool results and provider
 data enter as untrusted inputs.
 

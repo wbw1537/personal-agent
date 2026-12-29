@@ -208,10 +208,11 @@ server has a default tool timeout (`ha`, `knowledge`, `email`: 30s;
 `windmill`, `codex`: 60s; `colab`: 120s) overridable via
 `HOMEVIEW_MCP_<SERVER>_TIMEOUT_SECONDS` (5–300s). Use
 `direct` for `mcp__<server>__<tool>` declarations or `codemode` for a fixed
-declaration that discovers tools during script execution. The Agent snapshots direct declarations and
-codemode signatures during initial discovery. Later connections can supply
-callable tools without changing the prompt prefix. Restart the Agent to refresh them. Known tools use
-the current session's connection when available.
+declaration that discovers tools during script execution. Outside owner Runtime,
+Pi snapshots direct declarations and codemode signatures during initial
+discovery. Later connections can supply callable tools without changing the
+prompt prefix. Owner foreground sessions use the [managed MCP catalog](#inspect-and-refresh-mcp)
+and can refresh a single service without restarting the Agent.
 
 The built-in Email MCP saves new messages, replies and forwards as drafts.
 For example, `mcp__email__messages` with `action: "reply"` saves a reply in
@@ -759,6 +760,41 @@ delegated review grants stay inert in the old journal. New publications keep up 
 a consistent pre-upgrade database backup if reverting the software. The old
 `/v1/console/runtime` endpoint is retired. Only the credential form posts to
 `/v1/console/mcp-credentials`.
+
+### Inspect and refresh MCP
+
+In an owner Console or QQ foreground turn, use the existing `runtime` tool.
+The service ID comes from the deployment or the published `mcp.json`.
+No action takes a destination, request body or credential.
+
+| Example arguments | Effect |
+| --- | --- |
+| `{"action":"mcp_status"}` | Read all configured services in this owner session. Add `server` to select one. No network probe. |
+| `{"action":"mcp_discover","server":"docs","tool":"search"}` | Connect and list every page, even after failed startup. Optionally show a bounded structural schema. Close the probe without installing tools. |
+| `{"action":"mcp_refresh","server":"docs"}` | Stage a new verified catalog and connection for that service. |
+| `{"action":"mcp_reconnect","server":"ha"}` | Also uses a fresh connection. This discards session-specific transport and schema caches together. |
+
+Compare `visible` (filtered by host metadata policy), `allowed` (configuration
+and pinned contract), `loaded` (Pi declarations) and `callable` (current dispatch).
+`hiddenCount` counts omitted names. `missing`, `added`, `changed` and `restricted`
+explain differences. The last successful list time is `discoveredAt` in UTC.
+A failed attempt sets `phase` and a fixed `error` code. A stale inventory only
+describes the previous result. A successful list cannot prove that a later
+business call will succeed.
+
+Check `nextOwnerTurn` and start the next owner turn to see staged tools.
+Discovery can immediately block removed or changed tools. The next turn
+also removes stale declarations. No operation replays a business request.
+A normal message alone does not force discovery in a retained session.
+`check` validates a draft and local bindings. Byte-identical `submit` returns
+the existing version. Neither is a refresh.
+
+The first successful owner session startup records contract fingerprints
+for deployment tools and explicitly allowed external names. New publications
+pin newly authorized external names after verification. Discovery and refresh
+cannot accept a new or changed contract. If a service has never had a successful
+baseline, manual discovery can diagnose it but cannot establish trust. See
+[design and recovery limits](docs/agent-design.md#owner-mcp-discovery).
 
 ### Runtime output formats
 

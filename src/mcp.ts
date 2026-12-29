@@ -83,12 +83,13 @@ function createSemaphore(limit: number): McpLimiter {
 }
 
 export async function loadMcpConfigFromEnv(env: NodeJS.ProcessEnv): Promise<{
-  config: LoadedMcpConfig; exposure: Exposure; concurrency: McpConcurrencyLimits;
+  config: LoadedMcpConfig; exposure: Exposure; concurrency: McpConcurrencyLimits; unbound: string[];
 }> {
   const exposure = env.HOMEVIEW_MCP_EXPOSURE || 'hybrid';
   if (exposure !== 'hybrid' && exposure !== 'direct' && exposure !== 'codemode') throw new Error('Invalid HOMEVIEW_MCP_EXPOSURE');
   const config: LoadedMcpConfig = { servers: [], errors: [] };
   const concurrency: Record<string, number> = {};
+  const unbound: string[] = [];
   for (const server of servers) {
     const value = env[server.url];
     if (!value) continue;
@@ -110,7 +111,7 @@ export async function loadMcpConfigFromEnv(env: NodeJS.ProcessEnv): Promise<{
       concurrency[server.name] = parsed;
     }
     const token = await credential(env, server.token, server.file);
-    if (!token) continue;
+    if (!token) { unbound.push(server.name); continue; }
     // Pi expands dollar references in configured headers. Double them to pass a literal bearer value.
     const serverExposure = exposure === 'hybrid' ? (server.name === 'ha' ? 'direct' : 'codemode') : exposure;
     config.servers.push({ name: server.name, scope: 'extension', source: server.url,
@@ -118,7 +119,7 @@ export async function loadMcpConfigFromEnv(env: NodeJS.ProcessEnv): Promise<{
         ...(server.name === 'email' ? { description: emailSummary } : {}),
         headers: { Authorization: 'Bearer ' + token.replaceAll('$', () => '$$') } } });
   }
-  return { config, exposure, concurrency };
+  return { config, exposure, concurrency, unbound };
 }
 
 type ToolMetadata = Omit<ToolDefinition, 'execute'>;
@@ -161,6 +162,43 @@ function describeCodemodeTools(catalog: readonly ToolMetadata[]) {
   }, 2400);
 }
 
+export function scopeMcpTool(server: string, definition: ToolDefinition) {
+  return server === 'email' ? scopeEmailTool(definition) : definition;
+}
+
+export type WorkerSubmission = () => ((env: string, id: string, mandate: string) => void) | undefined;
+
+export function guardMcpTool(definition: ToolDefinition, activeSignal: () => AbortSignal | undefined,
+  limit?: McpLimiter, workerSubmission?: WorkerSubmission): ToolDefinition {
+  return { ...definition, execute: async (...args) => {
+    const turn = activeSignal();
+    if (!turn || turn.aborted) throw new Error('Tool unavailable for this turn');
+    const call = prepareMcpCall(definition.name, args[1]);
+    if (call.result) return { ...call.result, structuredContent: call.result, details: {} };
+    args[1] = call.args;
+    const combined = args[2] ? AbortSignal.any([args[2], turn]) : turn;
+    args[2] = combined;
+    // Capture the delegating turn before a user can steer it. Both
+    // direct and nested codemode calls pass through this registry.
+    const remember = definition.name === 'mcp__codex__worker_submit' && workerSubmission?.();
+    const result = await (limit ? limit(combined, () => definition.execute(...args)) : definition.execute(...args));
+    if (remember) {
+      try {
+        const block = result.content.find(item => item.type === 'text');
+        const task = JSON.parse(block?.text ?? '{}');
+        const { env, text } = args[1] as { env?: string; text?: string };
+        const id = task.id ?? task.taskId;
+        if (env && text && typeof id === 'string') remember(env, id, text);
+      } catch {
+        // A task is already running. A missing context hint must never
+        // turn a successful submission into a second submission.
+        console.warn(JSON.stringify({ event: 'worker_origin_unavailable' }));
+      }
+    }
+    return result;
+  } };
+}
+
 export function homeviewMcpExtension(
   config: LoadedMcpConfig,
   codemode: boolean,
@@ -181,7 +219,7 @@ export function homeviewMcpExtension(
   let declarations: string | undefined;
   let codemodeServerSection: string | null | undefined;
   return (activeSignal: () => AbortSignal | undefined,
-    workerSubmission?: () => ((env: string, id: string, mandate: string) => void) | undefined): ExtensionFactory => async pi => {
+    workerSubmission?: WorkerSubmission): ExtensionFactory => async pi => {
     if (codemode) {
       await createCodemodeExtension({ mode: 'on', models: false, inlineBudget: 0 })({
         ...pi,
@@ -234,39 +272,13 @@ export function homeviewMcpExtension(
         const server = allowed.find(server => tool.name.startsWith(server.prefix));
         if (!server) return;
         // Erase SDK generics at the registry boundary. Pi validates against the declared schema.
-        const definition = server.name === 'email' ? scopeEmailTool(tool as ToolDefinition) : tool as ToolDefinition;
+        const definition = scopeMcpTool(server.name, tool as ToolDefinition);
         if (!definition) return;
         const { execute, ...metadata } = definition;
         if (tool.exposure === 'hidden') startupTools?.delete(tool.name);
         // Use the site's exposure when building the snapshot, independent of Pi's discovery state.
         else startupTools?.set(tool.name, { ...metadata, exposure: server.exposure });
-        const guarded: ToolDefinition = { ...metadata, execute: async (...args) => {
-          const turn = activeSignal();
-          if (!turn || turn.aborted) throw new Error('Tool unavailable for this turn');
-          const call = prepareMcpCall(tool.name, args[1]);
-          if (call.result) return { ...call.result, structuredContent: call.result, details: {} };
-          args[1] = call.args;
-          const combined = args[2] ? AbortSignal.any([args[2], turn]) : turn;
-          args[2] = combined;
-          // Capture the delegating turn before a user can steer it. Both
-          // direct and nested codemode calls pass through this registry.
-          const remember = tool.name === 'mcp__codex__worker_submit' && workerSubmission?.();
-          const result = await (server.limit ? server.limit(combined, () => execute(...args)) : execute(...args));
-          if (remember) {
-            try {
-              const block = result.content.find(item => item.type === 'text');
-              const task = JSON.parse(block?.text ?? '{}');
-              const { env, text } = args[1] as { env?: string; text?: string };
-              const id = task.id ?? task.taskId;
-              if (env && text && typeof id === 'string') remember(env, id, text);
-            } catch {
-              // A task is already running. A missing context hint must never
-              // turn a successful submission into a second submission.
-              console.warn(JSON.stringify({ event: 'worker_origin_unavailable' }));
-            }
-          }
-          return result;
-        } };
+        const guarded = guardMcpTool(definition, activeSignal, server.limit, workerSubmission);
         if (server.exposure === 'codemode') pi.registerTool(guarded);
         else if (tool.exposure === 'direct') direct.set(tool.name, guarded);
         else direct.delete(tool.name);
@@ -294,6 +306,11 @@ export function homeviewMcpExtension(
   };
 }
 
+// Only Pi's native extension interpolates $ references.
+export function builtinHeaders(raw: Record<string, string> = {}) {
+  return Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, String(value).replaceAll('$$', '$')]));
+}
+
 type HeadlessServerSpec = {
   name: string;
   url: string;
@@ -312,16 +329,10 @@ export class McpInvoker {
   constructor(config: LoadedMcpConfig, limiters: McpLimiterMap = new Map()) {
     for (const server of config.servers) {
       if (server.config.type !== 'http' || !server.config.url) continue;
-      const rawHeaders = server.config.headers ?? {};
-      const headers: Record<string, string> = {};
-      for (const [k, v] of Object.entries(rawHeaders)) {
-        // Undo the $$ escaping added for Pi's native header interpolation.
-        headers[k] = typeof v === 'string' ? v.replaceAll('$$', '$') : String(v);
-      }
       this.specs.set(server.name, {
         name: server.name,
         url: server.config.url,
-        headers,
+        headers: builtinHeaders(server.config.headers),
         timeoutMs: (server.config.timeout ?? 30) * 1000,
         limit: limiters.get(server.name),
       });
