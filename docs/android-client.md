@@ -29,6 +29,21 @@ The script verifies the signature and alignment of
 `dist/android/PersonalAgent.apk`. Publish the signed file on the private
 origin. Verify its digest against the downloaded bytes.
 
+## Attachments
+
+Install version 1.0.1 or later over the existing app to enable the Console
+attachment button. Reloading the page alone cannot add the native
+[file chooser callback](https://developer.android.com/reference/android/webkit/WebChromeClient).
+The Console uses one multiple-file input for both photos and documents.
+The activity offers the system photo picker on Android 13 and later, with
+an image-filtered document picker on older devices or if unavailable.
+The file option opens the document picker for all types.
+
+Return only selected content URIs with a read grant to the trusted page.
+Keep direct file and content URL access disabled. The Web Console owns
+format and size checks, previews and sending. No storage permission or
+persistent URI grant is needed.
+
 ## Device checks
 
 * Restrict in-app navigation to the configured origin. Send user-initiated
@@ -40,6 +55,12 @@ origin. Verify its digest against the downloaded bytes.
 * Support Back, the soft keyboard, system insets and rotation. Test text
   composition and interrupted streams. A WebView alone does not keep a
   server turn alive after Android kills its process.
+* Tap **＋ → 从相册选择** and select a JPEG and a PNG. Confirm both appear
+  above the draft, remove one, send, then reopen the conversation and check
+  the remaining image above the message. Try **＋ → 选择文件** with a PDF.
+  Cancel at each step and reopen the picker. Reloading the page while
+  picking must discard any late result. Check that the draft stays intact
+  on cancellation and that no broad storage permission is requested.
 * Handle the native microphone permission and
   [WebChromeClient permission request](https://developer.android.com/reference/android/webkit/WebChromeClient#onPermissionRequest(android.webkit.PermissionRequest))
   only for the allowed origin and requested audio capture. Test playback,
