@@ -213,6 +213,12 @@ codemode signatures during initial discovery. Later connections can supply
 callable tools without changing the prompt prefix. Restart the Agent to refresh them. Known tools use
 the current session's connection when available.
 
+The built-in Email MCP saves new messages, replies and forwards as drafts.
+For example, `mcp__email__messages` with `action: "reply"` saves a reply in
+the account's Drafts folder. The Agent sets `draft: true` for all three
+actions, including calls from saved extensions. Review and send the draft
+in your mail client. Search, reading and mailbox management remain available.
+
 To find a previous worker conversation, the Agent can call
 `mcp__codex__worker_sessions` with an environment, a short query such as
 `浏览器`, and an optional workspace alias. The Worker Orchestrator searches

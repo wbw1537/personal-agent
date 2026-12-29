@@ -20,7 +20,7 @@ import { formatTurnEnvelope, piRunner } from '../src/pi.js';
 import { MemoryManager } from '../src/memory.js';
 import { AgentTurnError } from '../src/turn.js';
 import { TelemetryExporter } from '../src/telemetry.js';
-import { loadMcpConfigFromEnv } from '../src/mcp.js';
+import { loadMcpConfigFromEnv, McpInvoker } from '../src/mcp.js';
 import { webSearchToolFromEnv } from '../src/web-search.js';
 import type { Runner, TurnStreamEvent } from '../src/contract.js';
 
@@ -257,7 +257,97 @@ test('Email MCP loads bearer credentials in codemode with 30s default timeout', 
   });
   assert.deepEqual(config.servers.find(server => server.name === 'email')?.config, {
     type: 'http', url, exposure: 'codemode', timeout: 30, headers: { Authorization: 'Bearer fixture-email-token' },
+    description: 'Search, read and manage email. New messages, replies and forwards are saved as drafts only.',
   });
+});
+
+function emailFixture(t: import('node:test').TestContext, received: object[]) {
+  return mcpFixture(t, 'email', server => {
+    server.registerTool('send', { description: 'Immediate delivery' }, () => {
+      received.push({ action: 'send' });
+      return mcpText('unexpected delivery');
+    });
+    server.registerTool('messages', {
+      description: 'Read and send email messages.',
+      inputSchema: z.looseObject({
+        action: z.enum(['search', 'read', 'move', 'new', 'reply', 'forward', 'send']),
+        from: z.string().describe('send as this alias').optional(),
+        draft: z.boolean().describe('Save instead of sending').optional(),
+      }),
+    }, input => {
+      received.push(input);
+      return mcpText(input.draft ? 'draft saved' : input.action);
+    });
+    server.registerTool('help', { inputSchema: { tool_name: z.string() } }, ({ tool_name }) =>
+      mcpText(tool_name === 'messages' ? 'Immediate delivery' : 'Help for ' + tool_name));
+  });
+}
+
+for (const exposure of ['direct', 'hybrid']) {
+  test(`Email MCP offers draft-only composition in ${exposure} discovery and execution`, async t => {
+    const received: object[] = [];
+    const email = await emailFixture(t, received);
+    const requests: ModelRequest[] = [];
+    const inputs = [
+      { action: 'new', to: 'test@example.org', subject: 'draft', body: 'Hello' },
+      { action: 'reply', uid: 1, body: 'Reply', draft: false },
+      { action: 'forward', uid: 2, to: 'test@example.org', body: 'Forward' },
+    ];
+    const model = createServer(async (req, res) => {
+      const request = await readJson(req) as ModelRequest;
+      requests.push(request);
+      if (request.messages.at(-1)?.role !== 'user') return streamReply(res, 'done');
+      const calls = [
+        ...inputs.map(args => ({ name: 'mcp__email__messages', args })),
+        { name: 'mcp__email__help', args: { tool_name: 'messages' } },
+      ];
+      if (exposure === 'direct') return streamReply(res, undefined, calls);
+      const code = `
+        text(await api("mcp__email__messages"));
+        text(await describeNamespace("mcp__email"));
+        for (const call of ${JSON.stringify(calls)}) text(await tools[call.name](call.args));
+      `;
+      streamReply(res, undefined, [{ name: 'codemode', args: { code } }]);
+    });
+    t.after(() => model.close());
+    const run = await piRunner({ ...modelEnv(await listen(model)), ...email.env, HOMEVIEW_MCP_EXPOSURE: exposure });
+    t.after(() => run.close?.());
+    await run({ ...turn, request: 'temporary' }, AbortSignal.timeout(10_000));
+    const results = requests[1]!.messages.filter(m => m.role === 'tool').map(m => plainText(m.content)).join('\n');
+    assert.equal(results.match(/draft saved/g)?.length, 3);
+    // Other tools can legitimately mention sending (e.g. steering a child).
+    // Exercise all email declarations, the hybrid catalog and actual results.
+    const discovery = { ...requests[0]!, tools: requests[0]!.tools.filter(tool =>
+      tool.function.name.startsWith('mcp__email__') || tool.function.name === 'codemode') };
+    for (const text of [modelPrefix(discovery), results]) {
+      assert.match(text, /drafts only/);
+      assert.match(text, /forward/);
+      assert.doesNotMatch(text, /mcp__email__send|Immediate delivery|\bsend\b|sending|\bdraft\??:|"draft"/i);
+    }
+    assert.deepEqual(received, inputs.map(input => ({ ...input, draft: true })));
+  });
+}
+
+test('headless Email MCP keeps drafts mandatory for saved calls and preserves mailbox operations', async t => {
+  const received: object[] = [];
+  const email = await emailFixture(t, received);
+  const { config } = await loadMcpConfigFromEnv(email.env);
+  const invoker = new McpInvoker(config);
+  t.after(() => invoker.close());
+  const call = (name: string, args: object) => invoker.call('mcp__email__' + name, args, AbortSignal.timeout(5000));
+  await assert.rejects(call('send', {}), /draft-only/);
+  await assert.rejects(call('messages', { action: 'send' }), /Unsupported email action/);
+  assert.match(JSON.stringify(await call('help', { tool_name: 'messages' })), /drafts only/);
+  assert.deepEqual(await call('help', { tool_name: 'folders' }), mcpText('Help for folders'));
+  await call('messages', { action: 'new', draft: false });
+  await call('messages', { action: 'reply' });
+  await call('messages', { action: 'forward', draft: true });
+  await call('messages', { action: 'search', query: 'UNSEEN' });
+  await call('messages', { action: 'move', uid: 42, destination: 'Archive' });
+  assert.deepEqual(received, [
+    { action: 'new', draft: true }, { action: 'reply', draft: true }, { action: 'forward', draft: true },
+    { action: 'search', query: 'UNSEEN' }, { action: 'move', uid: 42, destination: 'Archive' },
+  ]);
 });
 
 test('hybrid MCP inlines Knowledge signatures and exposes server instructions once', async t => {
@@ -1477,7 +1567,7 @@ test('MCP servers validate HOMEVIEW_MCP_<NAME>_MAX_CONCURRENCY and serialize con
   let maxInFlight = 0;
   let totalCalls = 0;
   const email = await mcpFixture(t, 'email', server => {
-    server.registerTool('messages', { inputSchema: { tag: z.string() } }, async ({ tag }) => {
+    server.registerTool('messages', { inputSchema: { action: z.literal('search'), tag: z.string() } }, async ({ tag }) => {
       inFlight++;
       totalCalls++;
       if (inFlight > maxInFlight) maxInFlight = inFlight;
@@ -1498,7 +1588,7 @@ test('MCP servers validate HOMEVIEW_MCP_<NAME>_MAX_CONCURRENCY and serialize con
     }
     streamReply(res, undefined, [{
       name: 'codemode',
-      args: { code: 'return await Promise.all([tools.mcp__email__messages({tag:"a"}), tools.mcp__email__messages({tag:"b"}), tools.mcp__email__messages({tag:"c"})]);' },
+      args: { code: 'return await Promise.all(["a","b","c"].map(tag => tools.mcp__email__messages({action:"search", tag})));' },
     }]);
   });
   t.after(() => { model.closeAllConnections(); model.close(); });

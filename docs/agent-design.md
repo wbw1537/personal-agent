@@ -259,6 +259,17 @@ If interactive consent is introduced later, the harness must intercept the
 actual operation with its resolved arguments and verify the user's choice.
 There is currently no general allow-once or persistent consent prompt.
 
+### Email drafts
+
+Email MCP combines reading and composing in `messages`. Omitting `draft` on
+`new`, `reply` or `forward` would attempt immediate delivery. Keep these actions
+available for drafts and leave delivery to the user's mail client. Apply the
+[email policy](../src/email-mcp.ts) before freezing tool descriptions so the
+initial catalog, live discovery and message help all describe the same behavior.
+Enforce it again on each call, including saved extensions that skip Pi discovery.
+For example, an old reply call with `draft: false` must reach the server once
+with `draft: true`. A read call should reach it unchanged.
+
 ## One model decision per execution
 
 The conversation itself can be the work. The user can talk directly to a

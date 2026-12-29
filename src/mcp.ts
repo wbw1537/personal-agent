@@ -6,6 +6,7 @@ import { createCodemodeExtension, createMcpExtension } from '@earendil-works/pi-
 import type { ExtensionFactory, LoadedMcpConfig, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { codemodeSection } from '@earendil-works/pi-codemode/discovery';
 import { credential } from './credentials.js';
+import { emailSummary, prepareEmailCall, scopeEmailTool } from './email-mcp.js';
 
 const servers: readonly {
   name: string; url: string; token: string; file: string; timeoutEnv: string; defaultTimeout: number;
@@ -114,12 +115,18 @@ export async function loadMcpConfigFromEnv(env: NodeJS.ProcessEnv): Promise<{
     const serverExposure = exposure === 'hybrid' ? (server.name === 'ha' ? 'direct' : 'codemode') : exposure;
     config.servers.push({ name: server.name, scope: 'extension', source: server.url,
       config: { type: 'http', url: url.href, exposure: serverExposure, timeout,
+        ...(server.name === 'email' ? { description: emailSummary } : {}),
         headers: { Authorization: 'Bearer ' + token.replaceAll('$', () => '$$') } } });
   }
   return { config, exposure, concurrency };
 }
 
 type ToolMetadata = Omit<ToolDefinition, 'execute'>;
+
+function prepareMcpCall(name: string, input: unknown) {
+  const args = (input && typeof input === 'object' && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
+  return name.startsWith('mcp__email__') ? prepareEmailCall(name, args) : { args };
+}
 
 function formatServerInstructions(tools: readonly ToolMetadata[]): string | undefined {
   const byServer = new Map<string, string>();
@@ -227,13 +234,18 @@ export function homeviewMcpExtension(
         const server = allowed.find(server => tool.name.startsWith(server.prefix));
         if (!server) return;
         // Erase SDK generics at the registry boundary. Pi validates against the declared schema.
-        const { execute, ...metadata } = tool as ToolDefinition;
+        const definition = server.name === 'email' ? scopeEmailTool(tool as ToolDefinition) : tool as ToolDefinition;
+        if (!definition) return;
+        const { execute, ...metadata } = definition;
         if (tool.exposure === 'hidden') startupTools?.delete(tool.name);
         // Use the site's exposure when building the snapshot, independent of Pi's discovery state.
         else startupTools?.set(tool.name, { ...metadata, exposure: server.exposure });
         const guarded: ToolDefinition = { ...metadata, execute: async (...args) => {
           const turn = activeSignal();
           if (!turn || turn.aborted) throw new Error('Tool unavailable for this turn');
+          const call = prepareMcpCall(tool.name, args[1]);
+          if (call.result) return { ...call.result, structuredContent: call.result, details: {} };
+          args[1] = call.args;
           const combined = args[2] ? AbortSignal.any([args[2], turn]) : turn;
           args[2] = combined;
           // Capture the delegating turn before a user can steer it. Both
@@ -354,13 +366,15 @@ export class McpInvoker {
     const [, serverName, remoteTool] = match;
     const spec = this.specs.get(serverName!);
     if (!spec) throw new Error(`MCP server "${serverName}" is not configured`);
+    const call = prepareMcpCall(toolName, args);
+    if (call.result) return call.result;
     const callSignal = AbortSignal.any([signal, AbortSignal.timeout(spec.timeoutMs)]);
     const runOnce = async () => {
       const handle = this.connect(spec);
       try {
         const { client } = await handle;
         const raw = await client.callTool(
-          { name: remoteTool!, arguments: (args && typeof args === 'object' && !Array.isArray(args) ? args : {}) as Record<string, unknown> },
+          { name: remoteTool!, arguments: call.args },
           undefined,
           { signal: callSignal, timeout: spec.timeoutMs },
         );
