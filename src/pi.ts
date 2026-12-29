@@ -975,10 +975,11 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         const current = permitted();
         current?.recall?.inject(messages);
         if (!entry?.active?.pending) current?.offered?.inject(messages);
+        const user = messages.slice().reverse().find(message => message.role === 'user');
+        if (!user) return;
         if (current?.report && entry) {
-          const user = messages.findLast(msg => msg.role === 'user');
-          const matches = user && (typeof user.content === 'string' ? user.content === current.envelope
-            : user.content.some(part => part.type === 'text' && part.text === current.envelope));
+          const matches = typeof user.content === 'string' ? user.content === current.envelope
+            : user.content.some(part => part.type === 'text' && part.text === current.envelope);
           if (matches) {
             const session = entry.session;
             const target = current.reportTokens === undefined ? current.model : workingModel(session, current.model);
@@ -1005,8 +1006,6 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
           diagrams && 'diagram_guidance: ' + diagrams,
         ].filter(Boolean).join('\n');
         if (!guidance) return;
-        const user = messages.slice().reverse().find(message => message.role === 'user');
-        if (!user) return;
         const guide = (text: string) => text.replace('\n</turn_meta>', () =>
           '\n' + guidance + '\n</turn_meta>');
         user.content = typeof user.content === 'string' ? guide(user.content)
