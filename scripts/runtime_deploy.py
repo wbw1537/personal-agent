@@ -19,6 +19,15 @@ MOUNTS = {
     "knowledge": ("knowledge-service", "/var/lib/knowledge-service"),
 }
 WRITERS = [service for service, _ in MOUNTS.values()]
+SQLITE_CHECK = """
+import sqlite3, sys
+with sqlite3.connect('file:/check/data.sqlite3?mode=rw', uri=True) as db:
+    db.execute('PRAGMA trusted_schema = OFF')
+    if db.execute('PRAGMA trusted_schema').fetchone() != (0,):
+        sys.exit(1)
+    if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+        sys.exit(1)
+"""
 PROBE = """
 import {readFileSync} from 'node:fs';
 const token = name => 'Bearer ' + readFileSync('/run/agent-secrets/homeview-' + name + '-token','utf8').trim();
@@ -205,6 +214,20 @@ class Stack:
     def probe(self, script):
         docker(*self.command, "exec", "-T", "personal-agent", "node", "--input-type=module", "-e", script)
 
+    def check_json_database(self, copy):
+        # Use the verified Python image offline. Only the disposable SQLite
+        # copy and its journal are writable, never a service data root.
+        entry = self.images["knowledge-service"]
+        image = docker("image", "inspect", "-f", "{{.Id}}", entry["image"])
+        if image not in (entry["image_id"], entry.get("manifest_id")):
+            raise ValueError("Unexpected SQLite verifier image")
+        if not copy.is_absolute() or ":" in str(copy) or copy.name != "data.sqlite3":
+            raise ValueError("Invalid SQLite check path")
+        docker("run", "--rm", "--pull", "never", "--network", "none", "--read-only",
+               "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+               "--user", f"{os.geteuid()}:{os.getegid()}", "--volume", f"{copy.parent}:/check:rw",
+               "--entrypoint", "python3", image, "-I", "-B", "-c", SQLITE_CHECK)
+
     def pause(self):
         try:
             self.probe(PAUSE)
@@ -249,10 +272,10 @@ def switch(site, current, target, action, snapshot=None, only=None):
         if current:
             current.stop()
         check_offline(target.roots)
-        runtime_snapshot.backup(target.roots, safety)
+        runtime_snapshot.backup(target.roots, safety, retry_json=(current or target).check_json_database)
         if snapshot is not None:
             roots = {only: target.roots[only]} if only else target.roots
-            runtime_snapshot.restore(roots, snapshot)
+            runtime_snapshot.restore(roots, snapshot, retry_json=target.check_json_database)
         starting = True
         target.up()
         if action in ("apply", "rollback"):

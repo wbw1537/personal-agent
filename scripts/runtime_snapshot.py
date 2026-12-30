@@ -1,6 +1,6 @@
 """Private offline snapshots. The caller stops all writers and owns the parent paths."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -46,7 +46,8 @@ def _digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _check_database(path, work):
+@contextmanager
+def _database_copy(path, work):
     # SQLite can create sidecars, rebuild SHM and recover a journal even on
     # first open. Validate an isolated copy without touching the offline tree.
     with tempfile.TemporaryDirectory(dir=work) as directory:
@@ -56,15 +57,26 @@ def _check_database(path, work):
             sidecar = path.with_name(path.name + suffix)
             if os.path.lexists(sidecar):
                 shutil.copyfile(_regular(sidecar), copy.with_name(copy.name + suffix))
-        try:
-            if not copy.stat().st_size:
-                raise ValueError("Empty SQLite database")
+        if not copy.stat().st_size:
+            raise ValueError("Empty SQLite database")
+        yield copy
+
+
+def _check_database(path, work, retry_json=None):
+    try:
+        with _database_copy(path, work) as copy:
             with closing(sqlite3.connect(copy)) as db:
                 db.execute("PRAGMA trusted_schema = OFF")
-                if db.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                     raise ValueError("SQLite integrity check failed")
-        except sqlite3.DatabaseError as exc:
+    except sqlite3.DatabaseError as exc:
+        # Older SQLite builds reject JSON constraints and expression indexes
+        # under trusted_schema=OFF. Never relax that setting or ignore damage.
+        if retry_json is None or not str(exc).endswith((
+                "unsafe use of json_valid()", "unsafe use of json_extract()")):
             raise ValueError("Invalid SQLite database") from exc
+        with _database_copy(path, work) as fresh:
+            retry_json(fresh)
 
 
 def _check_links(links):
@@ -98,7 +110,7 @@ def _database(name, path):
     return name != "workspace" and path.suffix.lower() in {".sqlite3", ".sqlite", ".db"}
 
 
-def _pack(name, root, archive, exclude=None):
+def _pack(name, root, archive, exclude=None, *, retry_json=None):
     links = {}
     hardlinks = {}
     with tarfile.open(archive, "x:", dereference=False) as tar:
@@ -124,7 +136,7 @@ def _pack(name, root, archive, exclude=None):
                     inode = (info.st_dev, info.st_ino)
                     hardlinks[inode] = hardlinks.get(inode, info.st_nlink) - 1
                 if _database(name, path):
-                    _check_database(path, archive.parent)
+                    _check_database(path, archive.parent, retry_json)
             if member.isreg():
                 with path.open("rb") as data:
                     tar.addfile(member, data)
@@ -141,7 +153,7 @@ def _pack(name, root, archive, exclude=None):
         _check_links(links)
 
 
-def backup(roots: dict[str, Path], destination: Path, *, legacy=False) -> None:
+def backup(roots: dict[str, Path], destination: Path, *, legacy=False, retry_json=None) -> None:
     """Publish a new private three-root snapshot only after all checks pass."""
     _paths(roots, destination, True, legacy)
     stage = Path(tempfile.mkdtemp(prefix=".snapshot-", dir=destination.parent))
@@ -149,7 +161,8 @@ def backup(roots: dict[str, Path], destination: Path, *, legacy=False) -> None:
         hashes = {}
         for name, root in roots.items():
             archive = stage / f"{name}.tar"
-            _pack(name, root, archive, roots["workspace"] if legacy and name == "agent" else None)
+            _pack(name, root, archive, roots["workspace"] if legacy and name == "agent" else None,
+                  retry_json=retry_json)
             archive.chmod(0o600)
             hashes[name] = _digest(archive)
         manifest = stage / "manifest.json"
@@ -179,7 +192,7 @@ def _parts(member_name, name):
     return tuple(rest)
 
 
-def _unpack(name, archive, stage):
+def _unpack(name, archive, stage, *, retry_json=None):
     # No extractall. Every parent must be an earlier directory entry.
     # Publish symlinks last, so a descendant cannot be written through one.
     directories = {}
@@ -224,12 +237,12 @@ def _unpack(name, archive, stage):
         path.symlink_to(entry.linkname)
         _metadata(path, entry)
     for path in databases:
-        _check_database(path, stage)
+        _check_database(path, stage, retry_json)
     for parts, entry in reversed(directories.items()):
         _metadata(stage.joinpath("new", *parts), entry)
 
 
-def restore(roots: dict[str, Path], source: Path) -> None:
+def restore(roots: dict[str, Path], source: Path, *, retry_json=None) -> None:
     """Verify and stage a selected set of roots before replacing any live data."""
     _paths(roots, source, False)
     manifest = json.loads(_regular(source / "manifest.json").read_text())
@@ -245,7 +258,7 @@ def restore(roots: dict[str, Path], source: Path) -> None:
             if _digest(archive) != manifest["sha256"][name]:
                 raise ValueError(f"Snapshot SHA-256 mismatch for {name}")
             stages[root] = Path(tempfile.mkdtemp(prefix=".restore-", dir=root.parent))
-            _unpack(name, archive, stages[root])
+            _unpack(name, archive, stages[root], retry_json=retry_json)
 
         for root, stage in stages.items():
             if root.exists():

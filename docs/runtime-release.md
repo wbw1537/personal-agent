@@ -175,6 +175,14 @@ python3 scripts/release.py backup --site "$site"
 python3 scripts/release.py restore --site "$site" --snapshot "$snapshot"
 ```
 
+Run backup, restore and rollback from the current bundle. Older host
+SQLite builds, including Debian 12's SQLite 3.40, can reject the JSON
+constraints in Pi Durable or the Worker receipt index during an integrity
+check. For these two errors the installer checks a fresh copy with the
+verified Knowledge image, offline and without service mounts. Both checks
+keep `trusted_schema` off. If verification fails, the installer stops before
+publishing the snapshot or replacing any data root.
+
 Backup briefly stops writers and prints a snapshot directory. It contains
 three private archives and their SHA-256 manifest. Store an encrypted copy
 off-host. Protect it like the Agent account because OAuth and transcripts

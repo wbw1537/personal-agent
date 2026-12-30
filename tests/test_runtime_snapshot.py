@@ -88,10 +88,55 @@ class RuntimeSnapshotTests(unittest.TestCase):
         for name, root in self.roots.items():
             self.assertEqual((root / "data").read_text(), "workspace" if name == "workspace" else "changed")
 
+    def test_older_sqlite_retries_on_a_fresh_copy_for_backup_and_restore(self):
+        sqlite_connect = sqlite3.connect
+        seen = []
+
+        def incompatible(path):
+            # Simulate the first open recovering a journal before parsing the schema.
+            path.write_bytes(b"discard this recovery attempt")
+            function = "json_valid" if not seen else "json_extract"
+            raise sqlite3.DatabaseError(f"malformed database schema (t) - unsafe use of {function}()")
+
+        def verify(copy):
+            self.assertNotEqual(copy, self.db)
+            self.assertEqual(copy.read_bytes(), self.db.read_bytes())
+            with closing(sqlite_connect(copy)) as db:
+                db.execute("PRAGMA trusted_schema = OFF")
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            seen.append(copy)
+
+        with patch.object(snapshot.sqlite3, "connect", side_effect=incompatible):
+            snapshot.backup(self.roots, self.snapshot, retry_json=verify)
+            snapshot.restore(self.roots, self.snapshot, retry_json=verify)
+        self.assertEqual(len(seen), 2)
+        self.assertFalse(any(copy.exists() for copy in seen))
+        self.verify_originals()
+
+    def test_json_retry_failure_blocks_publication_and_replacement(self):
+        error = sqlite3.DatabaseError("unsafe use of json_valid()")
+        with patch.object(snapshot.sqlite3, "connect", side_effect=error):
+            with self.assertRaisesRegex(ValueError, "Invalid SQLite"):
+                snapshot.backup(self.roots, self.snapshot)
+            with self.assertRaisesRegex(RuntimeError, "verifier failed"):
+                snapshot.backup(self.roots, self.snapshot, retry_json=self.failed_verifier)
+        self.assertFalse(self.snapshot.exists())
+        snapshot.backup(self.roots, self.snapshot)
+        note = self.roots["agent"] / "data"
+        note.write_text("newer data")
+        with patch.object(snapshot.sqlite3, "connect", side_effect=error):
+            with self.assertRaisesRegex(RuntimeError, "verifier failed"):
+                snapshot.restore(self.roots, self.snapshot, retry_json=self.failed_verifier)
+        self.assertEqual(note.read_text(), "newer data")
+
+    @staticmethod
+    def failed_verifier(copy):
+        raise RuntimeError("verifier failed")
+
     def test_malformed_state_database_aborts_before_publication(self):
         (self.roots["agent"] / "memory.sqlite3").write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "SQLite"):
-            snapshot.backup(self.roots, self.snapshot)
+            snapshot.backup(self.roots, self.snapshot, retry_json=self.failed_verifier)
         self.assertFalse(self.snapshot.exists())
         self.assertFalse(list(self.base.glob(".snapshot-*")))
         self.verify_originals()

@@ -135,6 +135,27 @@ class RuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "writable access"):
                     deploy.check_offline(stack.roots)
 
+    def test_sqlite_retry_uses_only_the_pinned_image_and_disposable_copy(self):
+        stack = self.render()
+        copy = self.bundle / "temporary-copy" / "data.sqlite3"
+        image = stack.images["knowledge-service"]["image_id"]
+        with patch.object(deploy, "docker", side_effect=[image, ""]) as run:
+            stack.check_json_database(copy)
+        cmd = run.call_args.args
+        self.assertEqual(cmd[0], "run")
+        self.assertEqual(cmd[cmd.index("--network") + 1], "none")
+        self.assertEqual(cmd[cmd.index("--pull") + 1], "never")
+        self.assertIn("--read-only", cmd)
+        self.assertIn(image, cmd)
+        self.assertEqual(cmd.count("--volume"), 1)
+        self.assertEqual(cmd[cmd.index("--volume") + 1], f"{copy.parent}:/check:rw")
+        self.assertIn("trusted_schema = OFF", cmd[-1])
+        self.assertIn("integrity_check", cmd[-1])
+        with patch.object(deploy, "docker", return_value="other-image") as run:
+            with self.assertRaisesRegex(ValueError, "verifier image"):
+                stack.check_json_database(copy)
+            run.assert_called_once()
+
     def test_refused_pause_leaves_services_running(self):
         stack = self.render()
         with patch.object(stack, "probe", side_effect=RuntimeError()), patch.object(stack, "stop") as stop:
