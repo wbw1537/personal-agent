@@ -9,7 +9,7 @@ component ownership, trust boundaries and cross-repository contracts.
 
 - **Multi-channel turns & streaming:** `POST /v1/turn` (JSON & SSE) with per-principal `PrincipalMailbox` serialization, `interrupt: true` steering, activity watchdogs, and 5s/10s/30s transient model-error retries.
 - **Bundled Web Console & A2UI v1.0:** Pure-white React SPA (`web/`) with `token` or opt-in `trusted-lan` same-origin auth, plus the shared `@homeview/a2ui-kit` Light DOM renderer (`packages/a2ui-kit`) used by both the Web Console and HomeView.
-- **Multi-model routing & parallel subagents:** Physical model catalog (`catalog`), Runtime default with optional voice, trigger and subagent overrides, automatic fallback, manual/auto compaction (`POST /v1/compact` & `compact_context`), and isolated `spawn_subagent` (async or in-turn parallel `wait: true`).
+- **Multi-model routing & parallel subagents:** Physical model catalog (`catalog`), Runtime default with optional voice, trigger and subagent overrides, automatic fallback, manual/auto compaction (`POST /v1/compact` & `compact_context`), and isolated parallel execution with immediate `spawn_subagent` receipts and private callbacks.
 - **[Personal memory](docs/memory.md)** combines core and working state, searchable episode history, sandbox Markdown Notes and the Knowledge Graph. Idle reflection runs after substantive episodes and yields to interactive work.
 - **Hybrid MCP, sandbox & speech:** Direct Home Assistant Assist MCP + frozen `codemode` for Windmill, [Worker Orchestrator](https://github.com/wbw1537/worker-orchestrator-mcp) (`codex`/`agy`/`pi`), Colab, Knowledge and Email; built-in DeepSeek `web_search`; hardened `agent-sandbox` + SSRF-blocking `egress-proxy` (with optional CDP browser attachment); stateless audio proxy to [Voice Gateway](https://github.com/wbw1537/voice-gateway).
 - **Proactive automation:** Self-managed `automation.sqlite3` schedules (`once`/`interval`/`cron`), L1 trigger ingress (`POST /internal/v1/triggers`), attention/quiet-hours policy, and L3 channel-filtered SSE outbox (`GET /v1/events/stream`, `GET /v1/events/:id/audio`).
@@ -104,14 +104,10 @@ and pass the same secret to the Surface Runtime. The Agent serves
 - [Worker returns](#worker-returns) resume the main conversation.
 - Other background triggers (`POST /internal/v1/triggers`, accepting any validated
   source matching `^[a-z][a-z0-9_-]{0,31}$` except reserved `schedule`) and
-  `spawn_subagent` run in isolated in-memory subagents. By default
-  `spawn_subagent` runs asynchronously without blocking the foreground lane;
-  passing `wait: true` (with optional `waitTimeoutSeconds`, default 120s,
-  range 10–300s) runs one or more subagents in parallel within the current turn
-  and returns their summaries directly for synthesis (falling back to
-  background execution on wait expiry without cancelling the child). A
-  delegated task can carry an explicit `contextBrief` of up to 4,096 UTF-8
-  bytes. [Native background completions](#native-subagent-returns) resume
+  `spawn_subagent` run in isolated in-memory subagents. Each accepted
+  delegation immediately returns a receipt. The main Agent can keep talking
+  to the user while independent tasks run. A delegated task can carry a
+  `contextBrief` of up to 4,096 UTF-8 bytes. [Native background completions](#native-subagent-returns) resume
   the parent privately. Trigger notifications still enter the foreground
   inbox. Silent trigger maintenance stays in audit and transcript history,
   with `[NOOP]` outcomes omitted.
@@ -298,7 +294,11 @@ The original caller receives its accumulated output, or
 `Turn superseded by a newer request.` if it had none. A replaced QQ follow-up settles at its next handoff. When Pi accepts an interrupt, it cancels pending
 speech for the original SSE stream and sends its `done` with `superseded: true`
 when the steering message takes effect. Interrupts that arrive before Pi can
-steer use the queue. Outside QQ only one interrupt can steer a run.
+steer use the queue. QQ and same-session Console text can steer again
+after each applied correction. Files and images take a full turn. Other
+clients can steer once per run. A new reply destination leaves accepted
+delegations running. A foreground message takes priority over private reviews
+even when the client omits `interrupt`.
 
 ## Protocol
 
@@ -441,14 +441,50 @@ The tests run the real Pi SDK against local model, Streamable HTTP MCP,
 sandbox and search fixtures. Proxy tests use deterministic DNS and local HTTP
 and TLS fixtures.
 
+## Following work across messages
+
+The main Agent interprets each part of a follow-up. For example, “hold the
+ledger update, continue the file investigation and let's talk about the UI”
+can change two existing goals and start a discussion in one turn.
+
+Each delegation has an execution ID and a local `workId`. Siblings share the
+originating request ID by default. Pass the same `workId` to `spawn_subagent`
+or `worker_submit` to continue a goal in another turn. The direct foreground
+tool `work_context` is scoped to the authenticated principal. To continue
+work from an older release, use the request ID on a known receipt. The
+first explicit continuation imports its original goal.
+
+| Action | Use |
+| --- | --- |
+| `inspect` | Read current and recent observations. Supply a `workId` for one goal and follow `nextCursor` with `cursor` for more. |
+| `open` | Give a separate goal in `text` for independent work in the same message. Use the returned `workId` when delegating. |
+| `plan` | Save the next check or completion condition in `next` and end the turn. The private returns will wake the main Agent. |
+| `revise` | Replace the constraints with the full direction in `text`. Send the clarification to the affected executors. |
+| `pause` | Withdraw local authority and request native cancellation. For remote jobs, call `worker_cancel` and verify their status and prior effects. |
+| `resume` | Record fresh user authority and delegate as needed. Old executions stay on their original revision. |
+
+Before each inference, the main Agent gets a bounded, temporary
+`<untrusted_work>` view of current executions and the last 30 minutes of
+activity. It includes IDs, observations with timestamps and the latest
+direction. A `more` flag indicates a partial view. A private review sees
+only its own goal here. Children and scheduled triggers receive no snapshot.
+Read execution records for evidence. A heartbeat alone cannot confirm progress.
+
+A foreground message can interrupt an active private review. Once the runner
+unwinds, its receipt returns to the queue without using a retry. Compatible
+first deliveries for the same goal, revision and source queue can share a
+review in groups of up to four. Questions, long Worker reports, recovery
+and exploration keep separate reviews. Each delivery retains its own receipt.
+
 ## Native subagent returns
 
 For slow work call `spawn_subagent({task:"Review the draft"})` and retain
-`subagentId`. The assistant gets a private `subagent_return` on success,
-failure, cancellation or interruption without waiting for another user
-message. Use `wait:true` for parallel synthesis. A synchronous summary or
-error ends the handoff. Expiry of `waitTimeoutSeconds` detaches the child
-and returns `timedOutWaiting:true`. The child inactivity timeout still applies.
+the returned `subagentId`, `workId` and `revision`. The assistant gets a private
+`subagent_return` on success, failure, cancellation or interruption. Dispatch
+independent children together and end the turn when only their results
+remain. The tool ignores legacy `wait` and `waitTimeoutSeconds` arguments.
+A full queue rejects the dispatch. Disconnecting the caller leaves accepted
+work running under its own inactivity watchdog.
 
 | Spawn options | Background behavior |
 | --- | --- |
@@ -470,9 +506,13 @@ The main conversation can inspect and control its own tasks across clients
 and episodes. No polling is required. Times are Unix milliseconds.
 Identity follows the server-resolved principal. Adapter session IDs are
 context, never credentials. The five tools are unavailable to children
-and saved extensions. A private return can read its own task and events,
-search conversation history, inspect attention policy and request a
-notification. It cannot spawn, steer, cancel, publish or change state.
+and saved extensions. A native review can read the referenced tasks and
+events, search history, inspect attention policy and propose an outcome.
+On the first review of an eligible success, `subagent_verify(id,question)`
+can request one asynchronous read-only check. Its tools are limited to
+history and Knowledge queries already allowed for the original task. A
+verification cannot trigger another verification. Ordinary dispatch,
+steering, cancellation, publication and state changes remain unavailable.
 Where permitted, native children and extensions can use `history_search`
 for user requests only. Pass approved excerpts in `contextBrief` if a
 review needs material from a prior answer. The main conversation retains
@@ -488,14 +528,17 @@ the full searchable history.
 
 Use the existing single writer and private `HOMEVIEW_MEMORY_DIR` or
 `HOMEVIEW_PI_SESSION_DIR` for restart durability. Without either, storage is
-in memory. The automation database adds `subagents` and `subagent_events`.
+in memory. The automation database holds `work_context`, `subagents` and
+`subagent_events`.
 The main mailbox prioritizes queued user turns. The private return includes
 the original request and task as excerpts of up to 2,048 and 1,024 UTF-8
 bytes. Check `origin.requestTruncated` and `origin.taskTruncated`, then
-recover missing context through `history_search`. Callback summaries are
-bounded to 1,024 UTF-8 bytes with a truncation flag. Results use the
-64,000-character model output cap and pages of up to 4,096 UTF-8 bytes.
-Synchronous summaries use the same page size and `nextOffset`.
+recover missing context through `history_search`. Saved callback previews
+use at most 1,024 UTF-8 bytes. The reviewing model sees the complete stored
+answer when space permits. A `context_limit` or `unavailable` marker keeps
+the preview visible. A `source_limit` marker means the original output
+exceeded the 64,000-character cap. Use `subagent_get` for pages of up to
+4,096 UTF-8 bytes.
 Each task retains 128 events with at most 768 bytes of JSON per event.
 Pruning on startup and admission keeps 200 recent settled, indexed jobs per
 principal for up to 30 days. Pending deliveries are protected. Admission
@@ -509,8 +552,7 @@ three attempts with 1s and 2s backoffs. Inspect `callback.status` and
 children without running their tools again. A crash after the parent acts
 but before acknowledgement can replay that private turn. The notification
 outbox guards repeat sends for that task. External effects have no
-exactly-once guarantee. A synchronous receipt can survive a crash before
-the parent sees its tool reply. Retrieve the saved result by ID.
+exactly-once guarantee. Retrieve the saved result by ID.
 Persistent storage failure can prevent a terminal commit. After two
 short retries the writer logs `subagent_terminal_write_failed` and leaves
 the last durable record for restart reconciliation. A task still marked
@@ -523,8 +565,16 @@ the added tables. Re-upgrading resumes outstanding receipts.
 
 ## Worker returns
 
-Submit long work with `worker_submit(wait_seconds=0)`. Configure the
-orchestrator webhook for `http://personal-agent:4180/internal/v1/worker-events`
+The Agent enforces `wait_seconds=0` on `worker_submit` and `worker_task` for
+direct calls, codemode and saved extensions. It consumes `workId` locally.
+Before an interactive submission leaves the process, the Agent records a
+`request_key` in `worker_submissions`. Confirmation replaces it with the
+task ID in `worker_origins`. Treat an unconfirmed key as an uncertain
+submission. Inspect `worker_sessions` before any retry and reuse a key
+only for the identical, still-authorized request.
+
+Configure the orchestrator webhook for
+`http://personal-agent:4180/internal/v1/worker-events`
 using the existing trigger bearer. The previous `/internal/v1/triggers` URL
 routes the same worker tickets directly to the same queue before rule matching.
 Upgrade the Worker endpoint first for full report reads with `worker_task(limit=0)`.
@@ -537,7 +587,7 @@ An omitted principal uses the configured default. The response reports
 `queued_main` or `deduped` and a receipt ID. There is no worker cooldown.
 Existing worker ticket rules stay on disk for rollback and are inactive.
 
-The main conversation processes each result in order after the current turn.
+The main conversation reviews pending results after foreground work.
 When a terminal callback contains a truncated report for a known submission,
 the Agent retrieves the final answer directly from the Worker. If it fits,
 the current model input gets the verified, redacted answer with
@@ -551,8 +601,9 @@ The Agent can continue authorized work or finish silently. As with native childr
 verifying the entire request or `decision_required` for a concrete blocker.
 Delivery waits for a successful turn. Continuing the work suppresses a
 staged report. Related pending returns prevent a completion announcement.
-The runtime links new submissions through their originating request ID.
-For older or unrelated submissions the main agent must check the context.
+The runtime checks linked work and commits completion once per goal
+revision in the notification transaction. A later correction invalidates
+earlier results for completion. Check older, unlinked submissions manually.
 The internal exchange stays out of Console chat history. The main Agent can
 search its decision later with `history_search`.
 
@@ -563,8 +614,9 @@ interrupted execution limits recovery to a private read-only review. A
 failed receipt can be explicitly redelivered for one such review under
 its original ID. Pending and completed duplicates are acknowledged without
 another turn. Failed payloads are retained until success or receipt eviction.
-The Agent keeps the latest 500 settled receipts and 500 submission contexts
-per principal. In foreground chat, `history_search({worker_task_id: "…"})`
+The Agent keeps the latest 500 settled receipts and 500 terminal or
+legacy submission contexts per principal. Active contexts stay available.
+In foreground chat, `history_search({worker_task_id: "…"})`
 returns delivery metadata only. Use `worker_task` for the actual result.
 
 ## Automation and notifications

@@ -5,7 +5,7 @@ import {
   createMcpResultSchema, createMcpToolName, isMcpInputSchemaDeclarable, limitMcpContent,
   McpConnectionClosedError, normalizeMcpInputSchema, toMcpModelContent, type McpClient, type Tool,
 } from '@earendil-works/pi-mcp';
-import { builtinHeaders, guardMcpTool, mcpCallTimeout, scopeMcpTool, type McpLimiterMap, type WorkerSubmission } from './mcp.js';
+import { builtinHeaders, guardMcpTool, mcpCallTimeout, scopeMcpTool, type McpLimiterMap, type WorkerCall } from './mcp.js';
 import { callOnce, DiscoveryFailure, failure, scan } from './mcp-discovery.js';
 import { captureOffered, offeredSnapshot, type CaptureOffered } from './mcp-offered.js';
 import type { ExternalMcp, McpFile } from './runtime-mcp.js';
@@ -120,7 +120,7 @@ class Service {
 
   constructor(readonly source: Source, private contracts: McpContracts,
     private signal: () => AbortSignal | undefined, private limits: McpLimiterMap,
-    private worker?: WorkerSubmission, private importAttachment?: ImportAttachment | null) {}
+    private worker?: WorkerCall, private importAttachment?: ImportAttachment | null) {}
 
   private retire(generation?: Generation) {
     if (!generation) return;
@@ -360,7 +360,7 @@ class Service {
 export class McpRegistry {
   private services = new Map<string, Service>();
   constructor(config: LoadedMcpConfig, external: ExternalMcp, file: McpFile | undefined, contracts: McpContracts,
-    private signal: () => AbortSignal | undefined, limits: McpLimiterMap, worker?: WorkerSubmission, unbound: string[] = [],
+    private signal: () => AbortSignal | undefined, limits: McpLimiterMap, worker?: WorkerCall, unbound: string[] = [],
     importAttachment?: ImportAttachment | null) {
     const add = (source: Source) => this.services.set(source.id, new Service(source, contracts, signal, limits, worker, importAttachment));
     for (const id of unbound) {

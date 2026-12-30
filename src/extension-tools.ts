@@ -1,6 +1,7 @@
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import Type from 'typebox';
 import type { TProperties } from 'typebox';
+import type { WorkerCall } from './mcp.js';
 import type { AutomationStore } from './automation.js';
 import { extensionError, ExtensionInputError, extensionKinds, type ExtensionRuntime } from './extensions.js';
 
@@ -18,6 +19,7 @@ const mutatingActions = new Set<string>(['save', 'activate', 'rollback', 'disabl
 
 export function extensionTools(options: {
   runtime: ExtensionRuntime;
+  workerCall?: WorkerCall;
   managed?: boolean;
   outerAllowedTools?: readonly string[];
   denyNotify?: boolean | (() => boolean);
@@ -146,7 +148,7 @@ export function extensionTools(options: {
                 principal,
                 extensionId: args.id,
                 caller: 'test',
-                outerAllowedTools: options.outerAllowedTools, denyNotify: denyNotify(),
+                outerAllowedTools: options.outerAllowedTools, workerCall: options.workerCall, denyNotify: denyNotify(),
                 input: testInput,
                 signal,
                 version: latest,
@@ -173,7 +175,7 @@ export function extensionTools(options: {
       async execute(_id, { id, input }) {
         return perform(async signal => {
           const report = await runtime.execute({
-            principal, extensionId: id, caller: 'tool', input, signal, timezone, outerAllowedTools: options.outerAllowedTools,
+            principal, extensionId: id, caller: 'tool', input, signal, timezone, outerAllowedTools: options.outerAllowedTools, workerCall: options.workerCall,
             denyNotify: denyNotify(),
           });
           if (!report.ok) {

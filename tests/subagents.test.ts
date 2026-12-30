@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AutomationStore } from '../src/automation.js';
-import { turnInput } from '../src/contract.js';
+import { turnInput, type TurnEventListener } from '../src/contract.js';
 import { PrincipalMailbox } from '../src/mailbox.js';
 import { piRunner } from '../src/pi.js';
 import { startSubagentReturns, type SubagentStore } from '../src/subagents.js';
@@ -83,17 +83,18 @@ async function fixture(t: TestContext, respond: (body: RequestBody, signal: Abor
   t.after(() => run.close!());
   const mailbox = new PrincipalMailbox(run);
   run.bindMailbox!(mailbox);
-  const ask = (text: string, principalId = 'owner', interrupt = false, signal = AbortSignal.timeout(8000)) => mailbox.submit({
+  const ask = (text: string, principalId = 'owner', interrupt = false, signal = AbortSignal.timeout(8000),
+    onEvent?: TurnEventListener) => mailbox.submit({
     version: 1, sessionId: 'web-console', principalId, request: 'chat', text, state: {}, interrupt,
     runtimeAccess: true,
-  }, signal);
+  }, signal, 'interactive', onEvent);
   const store = run.automation!.subagents;
   return { run, env, requests, ask, store, returns: () => requests.filter(r => r.messages.at(-1)?.role === 'user'
     && user(r).includes('kind: subagent_return')) };
 }
 
 test('real Pi async return reviews the right conversation in private and blocks direct child sends and recursive dispatch', async t => {
-  const { ask, run, requests, store, returns } = await fixture(t, body => {
+  const { ask, run, env, requests, store, returns } = await fixture(t, body => {
     const prompt = user(body);
     const continuation = body.messages.at(-1)?.role === 'tool';
     if (prompt.includes('kind: subagent_return')) {
@@ -116,8 +117,15 @@ test('real Pi async return reviews the right conversation in private and blocks 
   assert.equal(event.subagentId, id);
   assert.equal(event.origin.request, 'original request');
   assert.equal(event.origin.task, 'independent task');
-  assert.equal(event.truncated, true);
-  assert.ok(Buffer.byteLength(event.summary) <= 1024);
+  assert.equal(event.truncated, false);
+  assert.equal(event.report, 'included');
+  assert.match(event.summary, /END \[redacted\]/);
+  assert.doesNotMatch(event.summary, /fake-model-key|hidden/);
+  const files = await readdir(env.HOMEVIEW_PI_SESSION_DIR, { recursive: true });
+  const saved = await Promise.all(files.filter(name => name.endsWith('.jsonl'))
+    .map(name => readFile(join(env.HOMEVIEW_PI_SESSION_DIR, name), 'utf8')));
+  assert.match(saved.join(''), /untrusted_subagent_result/);
+  assert.doesNotMatch(saved.join(''), /界{1450}/);
   assert.match(user(incoming), /\\u003c\/untrusted_subagent_result/);
   assert.ok(incoming.messages.some(m => plain(m).includes('kind: user_turn')));
   assert.ok(!incoming.tools.some(t => ['spawn_subagent', 'runtime', 'update_state'].includes(t.function.name)));
@@ -141,7 +149,7 @@ test('real Pi async return reviews the right conversation in private and blocks 
   assert.doesNotMatch(JSON.stringify(rest), /notify fixture|fake-model-key|RESULT|hidden/);
 });
 
-test('sync success, silence and legacy flags never let the child notify directly', async t => {
+test('legacy waits, silence and notification flags never let the child notify directly', async t => {
   const { ask, store, returns, run } = await fixture(t, body => {
     const prompt = user(body);
     const continuation = body.messages.at(-1)?.role === 'tool';
@@ -161,17 +169,15 @@ test('sync success, silence and legacy flags never let the child notify directly
   });
   for (const name of ['sync', 'failure', 'silent', 'quiet', 'legacy', 'conflict']) {
     const output = JSON.parse((await ask(name)).text);
-    if (name === 'sync') assert.equal(output.summary, 'child answer');
-    if (name === 'failure') assert.equal(output.status, 'failed');
-    await until(() => Boolean(job(store, output.subagentId).endedAt));
-    const callback = ['sync', 'failure'].includes(name) ? 'synchronous'
-      : ['legacy', 'conflict'].includes(name) ? 'delivered' : 'disabled';
-    await until(() => job(store, output.subagentId).callback.status === callback);
+    assert.equal(output.status, 'started');
+    assert.equal(output.summary, undefined);
+    const callback = ['silent', 'quiet'].includes(name) ? 'disabled' : 'delivered';
+    await until(() => job(store, output.subagentId).endedAt !== null && job(store, output.subagentId).callback.status === callback);
     const record = job(store, output.subagentId);
     assert.equal(record.notified, false);
     assert.equal(record.status, name === 'failure' ? 'failed' : 'completed');
   }
-  assert.equal(returns().length, 2);
+  assert.equal(returns().length, 4);
   assert.equal(run.automation!.latestOutboxSeq('owner'), 0);
   const page = store.list('owner', 'completed', 2);
   const last = store.list('owner', 'completed', 2, page.nextCursor);
@@ -291,7 +297,7 @@ test('the main agent can share separate exploration topics on the same day, rout
   assert.equal(returns().length, 3);
 });
 
-test('wait expiry races completion without cancelling or consuming twice', async t => {
+test('even a legacy wait returns before a gated child and leaves the next foreground turn free', async t => {
   const release = Promise.withResolvers<void>();
   const started = Promise.withResolvers<void>();
   const { ask, store, returns } = await fixture(t, async body => {
@@ -302,33 +308,43 @@ test('wait expiry races completion without cancelling or consuming twice', async
       await release.promise;
       return reply('late result');
     }
+    if (prompt.endsWith('different question')) return reply('independent');
+    const schema = body.tools.find(t => t.function.name === 'spawn_subagent')!;
+    assert.doesNotMatch(JSON.stringify(schema), /"wait"|waitTimeoutSeconds/);
     return body.messages.at(-1)?.role === 'tool' ? reply(tool(body))
       : reply(undefined, [spawn('slow', { wait: true, waitTimeoutSeconds: 10 })]);
   });
-  t.mock.timers.enable({ apis: ['setTimeout'] });
   const pending = ask('short wait');
   await started.promise;
-  release.resolve();
-  t.mock.timers.tick(10_000);
   const receipt = JSON.parse((await pending).text);
-  assert.equal(receipt.timedOutWaiting, true);
+  assert.equal(receipt.status, 'started');
   assert.equal(receipt.summary, undefined);
+  assert.equal((await ask('different question')).text, 'independent');
+  assert.equal(job(store, receipt.subagentId).status, 'running');
+  release.resolve();
   await until(() => job(store, receipt.subagentId).callback.status === 'delivered');
   assert.equal(returns().length, 1);
   assert.equal(callback(user(returns()[0]!)).summary, 'late result');
   const events = eventPage(store, receipt.subagentId).events;
   assert.deepEqual(events.filter(e => e.type === 'wait_expired' || e.type === 'terminal').map(e => e.type),
-    ['wait_expired', 'terminal']);
+    ['terminal']);
 });
 
-test('a lost synchronous waiter cancels the live child and leaves one private cancellation receipt', async t => {
+test('aborting the parent after durable admission leaves the child and its private result intact', async t => {
   const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
   const parent = new AbortController();
-  const { ask, store, returns } = await fixture(t, (body, signal) => {
+  const { ask, store, returns } = await fixture(t, async (body, signal) => {
     const prompt = user(body);
     if (prompt.includes('kind: subagent_return')) return reply('private');
     if (prompt.includes('kind: subagent\n')) {
       started.resolve();
+      await release.promise;
+      assert.equal(signal.aborted, false);
+      return reply('finished independently');
+    }
+    if (body.messages.at(-1)?.role === 'tool') {
+      signal.throwIfAborted();
       return new Promise<Response>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
     }
     return reply(undefined, [spawn('attached', { wait: true })]);
@@ -338,9 +354,11 @@ test('a lost synchronous waiter cancels the live child and leaves one private ca
   const id = store.list('owner').items[0]!.subagentId;
   parent.abort();
   await assert.rejects(pending);
+  assert.equal(job(store, id).status, 'running');
+  release.resolve();
   await until(() => job(store, id).callback.status === 'delivered');
   assert.equal(returns().length, 1);
-  assert.equal(callback(user(returns()[0]!)).status, 'cancelled');
+  assert.equal(callback(user(returns()[0]!)).status, 'completed');
   assert.equal(eventPage(store, id).events.filter(e => e.type === 'terminal').length, 1);
 });
 
@@ -374,13 +392,13 @@ test('busy parent prioritizes corrections, other principals continue and failure
   assert.doesNotMatch(JSON.stringify(returns()[0]), /alice finding/);
   hold.resolve();
   await Promise.all([first, correction]);
-  await until(() => returns().length === 3);
-  const mine = returns().slice(1);
-  for (const body of mine) {
-    assert.match(user(body), /principal: alice/);
-    assert.ok(body.messages.some(m => plain(m).endsWith('correction')));
-  }
-  assert.equal(new Set(mine.map(b => callback(user(b)).subagentId)).size, 2);
+  await until(() => store.list('alice').items.every(item => item.callback.status === 'delivered'));
+  assert.equal(returns().length, 2);
+  const mine = returns()[1]!;
+  assert.match(user(mine), /principal: alice/);
+  assert.ok(mine.messages.some(m => plain(m).endsWith('correction')));
+  const ids = user(mine).split('<untrusted_subagent_result>\n').slice(1).map(text => JSON.parse(text.split('\n')[0]!).subagentId);
+  assert.deepEqual(ids.sort(), store.list('alice').items.map(item => item.subagentId).sort());
 });
 
 test('live steer is consumed at the next Pi boundary, cancel aborts child and discards queued steering', async t => {
@@ -443,13 +461,13 @@ test('orphan recovery, committed receipts, duplicate terminals and bounded retri
   let clock = 100_000;
   const initial = new AutomationStore(dir, () => clock);
   const jobs = initial.subagents;
-  for (const id of ['orphan', 'failed-ack', 'replay', 'acked', 'sync', 'silent']) {
+  for (const id of ['orphan', 'failed-ack', 'replay', 'acked', 'silent']) {
     jobs.start('owner', id, origin, 'fixture', id === 'silent' ? 'silent' : 'parent');
     if (id === 'orphan') {
       jobs.queueSteer('owner', id, 'lost-steer');
       continue;
     }
-    jobs.finish('owner', id, 'completed', 'first', null, id === 'sync');
+    jobs.finish('owner', id, 'completed', 'first', null);
     assert.equal(jobs.finish('owner', id, 'failed', 'duplicate', 'error', false), undefined);
     if (id === 'replay' || id === 'acked') jobs.claim(id);
     if (id === 'acked') jobs.ack(id);
@@ -548,15 +566,17 @@ test('principal history and codemode honor parent-only access and child allowlis
     if (action === 'list') return reply(undefined, [{ name: 'subagent_list', args: { status: 'completed' } }]);
     if (action === 'extension') return reply(undefined, [{ name: 'extension_manage', args: { action: 'save', id: 'probe',
       code: 'return await tools.subagent_list({});', manifest: { kind: 'tool', description: 'probe', allowedTools: ['subagent_list'] } } }]);
-    return reply(undefined, [spawn(action, { wait: true, allowedTools: ['codemode', 'history_search', 'notify_user', 'subagent_get'] })]);
+    return reply(undefined, [spawn(action, { returnToParent: false, allowedTools: ['codemode', 'history_search', 'notify_user', 'subagent_get'] })]);
   }, true);
   id = JSON.parse((await ask('seed')).text).subagentId;
+  await until(() => job(store, id).status === 'completed');
   assert.match((await ask('query')).text, /NATIVE_MARKER/);
   assert.match((await ask('nested')).text, /NATIVE_MARKER/);
   assert.doesNotMatch((await ask('nested', 'foreign')).text, /NATIVE_MARKER/);
   assert.equal(JSON.parse((await ask('list')).text).items[0].subagentId, id);
   assert.match((await ask('extension')).text, /forbidden inside extensions/);
   const probe = JSON.parse((await ask('probe')).text);
+  await until(() => job(store, probe.subagentId).status === 'completed');
   const child = requests.find(r => user(r).includes('Task: probe') && r.messages.at(-1)?.role === 'tool')!;
   const results = child.messages.filter(m => m.role === 'tool').map(plain);
   assert.equal(results.length, 5);
@@ -582,15 +602,17 @@ test('temporary terminal and acknowledgement write failures do not rerun child o
   assert.equal(job(store, id).summary, 'finished once');
 });
 
-test('private returns suppress unclassified notifications and cannot be steered by a foreground interrupt', async t => {
-  const hold = Promise.withResolvers<void>();
+test('a foreground interrupt preempts a private review and resumes it without spending attempts or merging permissions', async t => {
+  let reviews = 0;
   const reviewing = Promise.withResolvers<void>();
-  const { ask, run, store, returns, requests } = await fixture(t, async body => {
+  const { ask, run, store, returns, requests } = await fixture(t, async (body, signal) => {
     const prompt = user(body);
     if (prompt.includes('kind: subagent_return')) {
       if (body.messages.at(-1)?.role === 'tool') return reply('private');
-      reviewing.resolve();
-      await hold.promise;
+      if (++reviews === 1) {
+        reviewing.resolve();
+        return new Promise<Response>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      }
       return reply(undefined, [notify, { name: 'codemode',
         args: { code: 'return await tools.spawn_subagent({task:"untrusted"})' } }]);
     }
@@ -604,17 +626,33 @@ test('private returns suppress unclassified notifications and cannot be steered 
   const id = JSON.parse((await ask('investigate')).text).subagentId;
   await reviewing.promise;
   const followup = ask('interrupt', 'owner', true);
-  await delay(20);
-  assert.ok(requests.every(r => !user(r).endsWith('interrupt')));
-  hold.resolve();
   assert.equal((await followup).text, 'user answer');
   await until(() => job(store, id).callback.status === 'delivered');
-  assert.equal(returns().length, 1);
+  assert.equal(returns().length, 2);
+  assert.equal(job(store, id).callback.attempts, 1);
+  const index = requests.findIndex(r => user(r).endsWith('interrupt'));
+  assert.ok(index > requests.indexOf(returns()[0]!) && index < requests.indexOf(returns()[1]!));
+  assert.ok(!requests[index]!.tools.some(t => t.function.name === 'report_outcome'));
+  assert.ok(returns().every(r => callback(user(r)).subagentId === id));
   assert.equal(store.list('owner').items.length, 1);
   assert.equal(automation.latestOutboxSeq('owner'), 1);
   assert.equal(job(store, id).notified, false);
   assert.equal(returns()[0]!.tools.some(t => t.function.name === 'notify_user'), false);
   assert.ok(returns()[0]!.tools.some(t => t.function.name === 'report_outcome'));
+});
+
+test('one private inference claims simultaneous same-work results and reports one outcome', async t => {
+  const { run, store, returns } = await fixture(t, body => body.messages.at(-1)?.role === 'tool'
+    ? reply('verified') : reply(undefined, [report]));
+  for (const id of ['left', 'right']) {
+    store.start('owner', id, { ...origin, requestId: 'fanout' }, 'fixture', 'parent');
+    store.finish('owner', id, 'completed', 'proof-' + id, null);
+  }
+  await until(() => store.list('owner').items.every(item => item.callback.status === 'delivered'));
+  assert.equal(returns().length, 1);
+  assert.match(user(returns()[0]!), /proof-left[\s\S]*proof-right/);
+  assert.equal(run.automation!.latestOutboxSeq('owner'), 1);
+  for (const id of ['left', 'right']) assert.equal(job(store, id).callback.attempts, 1);
 });
 
 test('a full mailbox spends no attempts and eventually delivers after admission opens', async t => {
@@ -689,4 +727,172 @@ test('binding the reopened Pi runner recovers orphaned work without a user turn 
   assert.equal(event.origin.episodeId, 'original-episode');
   assert.equal(event.subagentId, 'restart-fixture');
   assert.equal(reopened.automation!.latestOutboxSeq('owner'), 0);
+});
+
+test('a private reviewer can request one scoped verification, never inherit more tools or start a chain', async t => {
+  const { ask, store, run, returns, requests } = await fixture(t, body => {
+    const prompt = user(body);
+    const step = body.messages.at(-1)?.role === 'tool';
+    if (prompt.includes('kind: subagent_return')) {
+      if (step) return reply('private');
+      const event = callback(prompt);
+      const verify = { name: 'subagent_verify', args: { id: event.subagentId, question: 'verify arithmetic' } };
+      return reply(undefined, event.origin.verificationOf ? [verify, report] : [verify, verify, report]);
+    }
+    if (prompt.includes('kind: subagent\n')) {
+      if (!prompt.includes('verify arithmetic')) return reply('one plus one');
+      return step ? reply('verified') : reply(undefined, [
+        { name: 'history_search', args: { query: 'secret' } },
+        { name: 'schedule_list', args: {} },
+      ]);
+    }
+    return step ? reply(tool(body)) : reply(undefined, [spawn('calculate', { allowedTools: [] })]);
+  });
+  const first = JSON.parse((await ask('arithmetic')).text);
+  await until(() => store.list('owner').items.filter(item => item.callback.status === 'delivered').length === 2);
+  assert.equal(returns().length, 2);
+  assert.equal(store.list('owner').items.length, 2);
+  const review = callback(user(returns()[1]!));
+  assert.equal(review.origin.verificationOf, first.subagentId);
+  assert.equal(review.origin.workId, first.workId);
+  assert.ok(returns()[0]!.tools.some(t => t.function.name === 'subagent_verify'));
+  assert.ok(!returns()[1]!.tools.some(t => t.function.name === 'subagent_verify'));
+  const check = requests.find(r => user(r).includes('Task: Check the following question') && r.messages.at(-1)?.role === 'tool')!;
+  assert.match(user(check), /one plus one/);
+  assert.equal(check.messages.filter(m => m.role === 'tool' && plain(m).includes('not permitted')).length, 2);
+  assert.equal(run.automation!.latestOutboxSeq('owner'), 1);
+  assert.equal(job(store, first.subagentId).notified, false);
+  assert.equal(job(store, review.subagentId).notified, true);
+});
+
+test('one message pauses only the selected goal, revises another and keeps the conversation free', async t => {
+  let ledger = '', files = '';
+  const ledgerStarted = Promise.withResolvers<void>();
+  const filesStarted = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let effects = 0;
+  const { ask, run, env, store, requests } = await fixture(t, async (body, signal) => {
+    const prompt = user(body);
+    const step = body.messages.at(-1)?.role === 'tool';
+    if (prompt.includes('kind: subagent_return')) return step ? reply('private') : reply(undefined, [report]);
+    if (prompt.includes('kind: subagent\n')) {
+      assert.doesNotMatch(JSON.stringify(body.messages), /<untrusted_work>/);
+      if (prompt.includes('Task: audit files')) {
+        filesStarted.resolve();
+        await release.promise;
+        return step ? reply('old file result') : reply(undefined, [{ name: 'bash', args: { command: 'stale effect' } }]);
+      }
+      ledgerStarted.resolve();
+      return new Promise<Response>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    }
+    if (prompt.endsWith('prepare separately')) {
+      if (!step) return reply(undefined, [
+        { name: 'work_context', args: { action: 'open', text: 'restore ledger' } },
+        { name: 'work_context', args: { action: 'open', text: 'investigate files' } },
+      ]);
+      const tools = body.messages.slice(body.messages.findLastIndex(m => m.role === 'user') + 1).filter(m => m.role === 'tool');
+      if (tools.length === 2) {
+        ledger = JSON.parse(plain(tools[0])).workId;
+        files = JSON.parse(plain(tools[1])).workId;
+        return reply(undefined, [spawn('ledger', { workId: ledger }), spawn('audit files', { workId: files })]);
+      }
+      return reply('both accepted');
+    }
+    if (prompt.endsWith('hold ledger, update files and discuss design')) {
+      if (step) return reply('design answer');
+      return reply(undefined, [
+        { name: 'work_context', args: { action: 'pause', workId: ledger, text: 'no posting' } },
+        { name: 'work_context', args: { action: 'revise', workId: files, text: 'read only', next: 'check attachments' } },
+      ]);
+    }
+    return step ? reply(tool(body)) : reply(undefined, [spawn('unauthorized continuation', { workId: ledger })]);
+  }, false, async () => { effects++; return Response.json({ output: 'unexpected', exitCode: 0 }); });
+  assert.equal((await ask('prepare separately')).text, 'both accepted');
+  await Promise.all([ledgerStarted.promise, filesStarted.promise]);
+  assert.ok(ledger && files && ledger !== files);
+  assert.equal((await ask('hold ledger, update files and discuss design')).text, 'design answer');
+  const current = requests.findLast(r => user(r).endsWith('discuss design'))!;
+  assert.match(JSON.stringify(current.messages), /<untrusted_work>/);
+  assert.match(JSON.stringify(current.messages), /check attachments/);
+  assert.doesNotMatch(user(current), /restore ledger|untrusted_work/);
+  const filesOnDisk = await readdir(env.HOMEVIEW_PI_SESSION_DIR, { recursive: true });
+  const sessions = filesOnDisk.filter(name => name.endsWith('.jsonl'));
+  assert.ok(sessions.length);
+  for (const name of sessions) {
+    const saved = await readFile(join(env.HOMEVIEW_PI_SESSION_DIR, name), 'utf8');
+    assert.doesNotMatch(saved, /<untrusted_work>|"customType":"work"/);
+  }
+  assert.equal(store.list('owner', 'running').items[0]!.workId, files);
+  release.resolve();
+  await until(() => store.list('owner').items.every(r => r.callback.status === 'delivered'));
+  assert.equal(store.list('owner', 'cancelled').items[0]!.workId, ledger);
+  assert.equal(effects, 0);
+  assert.match((await ask('old request')).text, /paused/);
+  assert.match((await ask('foreign', 'other')).text, /Unknown/);
+  assert.equal(store.list('owner').items.length, 2);
+  assert.equal(store.list('other').items.length, 0);
+  assert.equal(run.automation!.latestOutboxSeq('owner'), 0);
+  assert.ok(requests.filter(r => user(r).includes('kind: subagent_return')).every(r =>
+    !r.tools.some(tool => ['report_outcome', 'subagent_verify', 'work_context'].includes(tool.function.name))));
+});
+
+test('successive Console corrections adopt the reply without losing work and refresh status before the next inference', async t => {
+  const started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const child = Promise.withResolvers<void>();
+  t.after(() => { child.resolve(); release.forEach(r => r.resolve()); });
+  const { ask, store, run, requests } = await fixture(t, async body => {
+    const prompt = user(body);
+    if (prompt.includes('kind: subagent_return')) return reply('private review');
+    if (prompt.includes('kind: subagent\n')) {
+      await child.promise;
+      return new Response('failed', { status: 400 });
+    }
+    if (prompt.endsWith('first')) {
+      started[0]!.resolve();
+      await release[0]!.promise;
+      return reply(undefined, [spawn('independent investigation')]);
+    }
+    if (prompt.endsWith('second')) {
+      started[1]!.resolve();
+      await release[1]!.promise;
+      return reply(undefined, [{ name: 'get_surface_state', args: {} }]);
+    }
+    return reply('answer third');
+  });
+  const steer = run.steer!;
+  let accepted = 0;
+  run.steer = (...args) => {
+    const applied = steer(...args);
+    if (applied) accepted++;
+    return applied;
+  };
+  const superseded: string[] = [];
+  const send = (text: string, interrupt = true) => ask(text, 'owner', interrupt, undefined, e => {
+    if (e.type === 'superseded') superseded.push(text);
+  });
+  const first = send('first', false);
+  await started[0]!.promise;
+  const second = send('second');
+  await until(() => accepted === 1);
+  release[0]!.resolve();
+  await started[1]!.promise;
+  const third = send('third');
+  await until(() => accepted === 2);
+  assert.equal(store.list('owner', 'running').items.length, 1);
+  child.resolve();
+  await until(() => store.list('owner', 'failed').items.length === 1);
+  release[1]!.resolve();
+  const results = await Promise.all([first, second, third]);
+  assert.deepEqual(superseded, ['first', 'second']);
+  assert.equal(results[0].superseded, true);
+  assert.equal(results[1].superseded, true);
+  assert.equal(results[2].text, 'answer third');
+  const current = requests.find(r => user(r).endsWith('third'))!;
+  const snapshots = current.messages.map(plain).filter(text => text.startsWith('<untrusted_work>'));
+  assert.equal(snapshots.length, 1);
+  assert.match(snapshots[0]!, /"status":"failed"/);
+  assert.doesNotMatch(snapshots[0]!, /"status":"running"/);
+  assert.equal(store.list('owner').items.length, 1);
+  await until(() => store.list('owner').items[0]?.callback.status === 'delivered');
 });

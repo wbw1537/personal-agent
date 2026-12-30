@@ -80,7 +80,7 @@ to the isolated Chrome CDP relay (`agent-browser`). The optional
 [`computer_use` tool](docs/computer-use.md) uses the private relay socket
 for desktop capture and input. Built-in
 `web_search` uses DeepSeek Search (or configured AnySearch/JSON providers).
-Foreground turns, `spawn_subagent` (async or synchronous parallel `wait: true`),
+Foreground turns, asynchronous `spawn_subagent` executions,
 and trigger subagents use activity watchdogs with 5s/10s/30s transient
 model-error retries and no tool-call count ceiling.
 
@@ -144,7 +144,10 @@ tickets to this queue. Only the main conversation decides whether to notify.
 connection and principal mailbox. Each job commits its result and private
 return decision together. Pi owns live abort and steering capabilities.
 The [parent tools](src/subagent-tools.ts) check the active delivery and
-principal before reading or controlling work. See the
+principal before reading or controlling work. The [private return queue](src/private-returns.ts)
+lets interactive turns preempt reviews. [Work contexts](src/work-context.ts)
+link existing receipts across messages and project observations into the
+current model input. The original stores own execution and recovery. See the
 [delivery rules and recovery limits](README.md#native-subagent-returns).
 
 The automation store holds schedules, trigger admission rules, attention

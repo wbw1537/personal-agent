@@ -30,7 +30,7 @@ const staticTools = ['attention_policy_get', 'attention_policy_set', 'compact_co
   'history_search', 'notify_user', 'read_attachment', 'recall', 'recall_wait',
   'render_a2ui', 'schedule_delete', 'schedule_list', 'schedule_upsert', 'spawn_subagent', 'speak',
   'subagent_cancel', 'subagent_events', 'subagent_get', 'subagent_list', 'subagent_steer',
-  'trigger_history_list', 'trigger_rule_delete', 'trigger_rule_list', 'trigger_rule_upsert', 'update_state'];
+  'trigger_history_list', 'trigger_rule_delete', 'trigger_rule_list', 'trigger_rule_upsert', 'update_state', 'work_context'];
 const token = 'fixture-internal-token-test-only';
 const turn = { version: 1, sessionId: 'desk-main', originSurfaceId: 'desk-main', text: '客厅空气怎么样？', request: 'preview', state: {} } as const;
 function visual(surfaceId: string): A2uiAgentMessage[] {
@@ -1688,15 +1688,19 @@ test('owner resources reload in a live Pi episode, scoped external MCP in codemo
 
 test('a worker callback resumes the main Pi conversation silently, including a nested MCP submission', async t => {
   const codex = await mcpFixture(t, 'codex', server => {
-    server.registerTool('worker_submit', { inputSchema: { env: z.string(), text: z.string() } },
-      () => mcpText(JSON.stringify({ id: 'job-1', status: 'queued' })));
+    server.registerTool('worker_submit', { inputSchema: { env: z.string(), text: z.string(), wait_seconds: z.number().optional(),
+      request_key: z.string().optional() } }, args => {
+      assert.equal(args.wait_seconds, 0);
+      assert.ok(args.request_key);
+      return mcpText(JSON.stringify({ id: 'job-1', status: 'queued' }));
+    });
   });
   const requests: ModelRequest[] = [];
   const model = createServer(async (req, res) => {
     const input = await readJson(req) as ModelRequest;
     requests.push(input);
     if (requests.length === 1) {
-      const code = 'await tools.mcp__codex__worker_submit({env:"dev",text:"check the backup"}); return "submitted";';
+      const code = 'await tools.mcp__codex__worker_submit({env:"dev",text:"check the backup",wait_seconds:300}); return "submitted";';
       return streamReply(res, undefined, [{ name: 'codemode', args: { code } }]);
     }
     streamReply(res, requests.length === 2 ? '已委派。' : requests.length === 3 ? 'internal decision' : '继续。');
@@ -1723,6 +1727,11 @@ test('a worker callback resumes the main Pi conversation silently, including a n
   assert.match(latestUser(resumed), /"mandate":"check the backup"/);
   assert.match(latestUser(resumed), /"request":"调查备份，不用通知我"/);
   assert.match(latestUser(resumed), /backup verified/);
+  const started = run.automation!.workers.lookup('owner', 'dev', 'job-1')!;
+  assert.ok(started.workId);
+  assert.equal(started.status, 'completed');
+  assert.match(JSON.stringify(requests[1]!.messages), /<untrusted_work>/);
+  assert.doesNotMatch(latestUser(requests[1]!), /untrusted_work/);
   assert.ok(resumed.messages.some(m => m.role === 'assistant' && plainText(m.content) === '已委派。'));
   assert.equal(run.automation!.latestOutboxSeq('owner'), 0);
   assert.equal((await (await postTurn(port, { text: '现在怎样？' })).json()).text, '继续。');
@@ -1839,7 +1848,8 @@ test('an early direct MCP callback waits for submission context and lets the mai
   const requests: ModelRequest[] = [];
   let port: number;
   const codex = await mcpFixture(t, 'codex', server => {
-    server.registerTool('worker_submit', { inputSchema: { env: z.string(), text: z.string() } }, async args => {
+    server.registerTool('worker_submit', { inputSchema: { env: z.string(), text: z.string(), wait_seconds: z.number() } }, async args => {
+      assert.equal(args.wait_seconds, 0);
       const response = await fetch('http://127.0.0.1:' + port + '/internal/v1/triggers', {
         method: 'POST', headers: { Authorization: 'Bearer ' + triggerToken, 'Content-Type': 'application/json' },
         body: JSON.stringify({ source: 'pi', kind: 'ticket.interaction_required', principal: 'owner',
@@ -1847,14 +1857,14 @@ test('an early direct MCP callback waits for submission context and lets the mai
       });
       assert.equal((await response.json()).decision, 'queued_main');
       assert.equal(requests.length, 1);
-      return mcpText(JSON.stringify({ id: 'fast' }));
+      return mcpText(JSON.stringify({ id: 'fast', status: 'queued', interactions: [] }));
     });
   });
   const model = createServer(async (req, res) => {
     const input = await readJson(req) as ModelRequest;
     requests.push(input);
     if (requests.length === 1) return streamReply(res, undefined, [
-      { name: 'mcp__codex__worker_submit', args: { env: 'dev', text: 'inspect only' } },
+      { name: 'mcp__codex__worker_submit', args: { env: 'dev', text: 'inspect only', wait_seconds: 300 } },
     ]);
     if (requests.length === 2) return streamReply(res, '检查中。');
     if (requests.length === 3) return streamReply(res, undefined, [
@@ -1876,6 +1886,8 @@ test('an early direct MCP callback waits for submission context and lets the mai
   assert.equal(requests[0]!.tools.some(t => t.function.name === 'report_outcome'), false);
   assert.ok(requests[2]!.tools.some(t => t.function.name === 'report_outcome'));
   assert.equal(requests[2]!.tools.some(t => t.function.name === 'notify_user'), false);
+  assert.equal(run.automation!.workers.lookup('owner', 'dev', 'fast')?.status, 'interaction_required');
+  assert.equal(run.automation!.workers.lookup('owner', 'dev', 'fast')?.interactionId, 'question');
   assert.match(latestUser(requests[2]!), /"mandate":"inspect only"/);
   assert.match(latestUser(requests[2]!), /"request":"检查目录"/);
   assert.equal(run.automation!.nextOutboxEvent('owner', 0)?.text, '需要你选择目录。');
@@ -2360,4 +2372,79 @@ test('owner offered discovery through HTTP, Pi and a site-bound paged MCP', asyn
     await tracesReady();
     assert(!JSON.stringify(traces.spans).includes(bearer));
   });
+});
+
+test('foreground Worker revisions gate stale approvals, link new work and allow inspection and asynchronous cancellation', async t => {
+  const calls: string[] = [];
+  const task = { env: z.string(), task_id: z.string() };
+  const codex = await mcpFixture(t, 'codex', server => {
+    server.registerTool('worker_submit', { inputSchema: { env: z.string(), text: z.string(),
+      wait_seconds: z.number().optional(), request_key: z.string().optional() } }, args => {
+      assert.equal(args.wait_seconds, 0);
+      assert.ok(args.request_key);
+      calls.push('submit:' + args.text);
+      return mcpText(JSON.stringify({ id: args.text, env: args.env, status: 'running' }));
+    });
+    server.registerTool('worker_task', { inputSchema: { ...task, wait_seconds: z.number() } }, args => {
+      calls.push('inspect:' + args.wait_seconds);
+      return mcpText(JSON.stringify({ id: args.task_id, status: 'running', thread_id: 'live-thread' }));
+    });
+    for (const action of ['steer', 'respond', 'cancel']) {
+      server.registerTool('worker_' + action, { inputSchema: { ...task, text: z.string().optional() } }, args => {
+        calls.push(action);
+        return mcpText(JSON.stringify({ id: args.task_id, status: 'running' }));
+      });
+    }
+  });
+  const requests: ModelRequest[] = [];
+  const selected = { env: 'dev', task_id: 'first' };
+  let workId = '';
+  const model = createServer(async (req, res) => {
+    const input = await readJson(req) as ModelRequest;
+    requests.push(input);
+    const prompt = latestUser(input);
+    const tool = input.messages.at(-1)?.role === 'tool';
+    const invoke = (name: string, args: object) => streamReply(res, undefined, [{ name, args }]);
+    if (tool) return streamReply(res, plainText(input.messages.at(-1)!.content));
+    if (prompt.endsWith('first')) return invoke('mcp__codex__worker_submit', { env: 'dev', text: 'first', wait_seconds: 300 });
+    if (prompt.endsWith('change')) return invoke('work_context', { action: 'revise', workId, text: 'read only' });
+    if (prompt.endsWith('respond')) return invoke('mcp__codex__worker_respond', selected);
+    if (prompt.endsWith('steer')) return invoke('mcp__codex__worker_steer', { ...selected, text: 'read only' });
+    if (prompt.endsWith('continue')) return invoke('mcp__codex__worker_submit',
+      { env: 'dev', workId, text: 'second', wait_seconds: 300 });
+    if (prompt.endsWith('pause')) return invoke('work_context', { action: 'pause', workId, text: 'stop' });
+    if (prompt.endsWith('cancel')) return invoke('mcp__codex__worker_cancel', selected);
+    return invoke('mcp__codex__worker_task', { ...selected, wait_seconds: 60 });
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...codex.env,
+    HOMEVIEW_DEFAULT_PRINCIPAL: 'owner', HOMEVIEW_MCP_EXPOSURE: 'direct' });
+  const server = agentServer(run, token);
+  const port = await listen(server);
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const ask = async (text: string) => (await (await postTurn(port, { request: 'chat', text })).json()).text;
+  const record = (id = 'first') => run.automation!.workers.lookup('owner', 'dev', id)!;
+  assert.match(await ask('first'), /running/);
+  workId = record().workId!;
+  assert.ok(workId);
+  await ask('change');
+  assert.match(await ask('respond'), /mandate changed/);
+  await ask('steer');
+  assert.equal(record().revision, 1);
+  assert.equal(record().steer?.text, 'read only');
+  await ask('continue');
+  assert.equal(record('second').workId, workId);
+  assert.equal(record('second').revision, 1);
+  assert.notEqual(record('second').requestId, record().requestId);
+  await ask('pause');
+  assert.match(await ask('steer'), /mandate changed/);
+  assert.match(await ask('continue'), /paused/);
+  await ask('cancel');
+  assert.equal(record().action, 'cancel');
+  assert.equal(record().status, 'running');
+  await ask('inspect');
+  assert.equal(record().threadId, 'live-thread');
+  assert.ok(requests.at(-1)!.messages.some(m => plainText(m.content).includes('"paused":true')));
+  assert.deepEqual(calls, ['submit:first', 'steer', 'submit:second', 'cancel', 'inspect:0']);
+  assert.equal(run.automation!.latestOutboxSeq('owner'), 0);
 });

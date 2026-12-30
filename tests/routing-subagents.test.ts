@@ -968,7 +968,7 @@ test('auto-compaction uses the currently working model rather than a separate co
   assert.deepEqual(compactionModels, ['flash-fixture']);
 });
 
-test('wait: true spawns parallel subagents in one turn, synthesizes directly, and skips duplicate inbox entries', { timeout: 8000 }, async t => {
+test('parallel dispatch returns two receipts before either result and skips duplicate inbox entries', { timeout: 8000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'homeview-parallel-subagent-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const workerAStarted = Promise.withResolvers<void>();
@@ -987,7 +987,7 @@ test('wait: true spawns parallel subagents in one turn, synthesizes directly, an
     const text = plain(last.content);
 
     if (last.role === 'user' && text.includes('<subagent_task>')) {
-      assert.match(text, /awaited by the parent turn[\s\S]*without calling notify_user/);
+      assert.match(text, /running asynchronously[\s\S]*without calling notify_user/);
       activeWorkers++;
       peakWorkers = Math.max(peakWorkers, activeWorkers);
       if (text.includes('TASK_ALPHA')) workerAStarted.resolve();
@@ -996,6 +996,7 @@ test('wait: true spawns parallel subagents in one turn, synthesizes directly, an
       activeWorkers--;
       return sseReply(res, body.model, text.includes('TASK_ALPHA') ? 'FINDING_ALPHA' : 'FINDING_BETA');
     }
+    if (last.role === 'user' && text.includes('kind: subagent_return')) return sseReply(res, body.model, 'private');
     if (last.role === 'user' && text.includes('fan out both')) {
       return sseReply(res, body.model, undefined, [
         { name: 'spawn_subagent', args: { task: 'Inspect TASK_ALPHA', wait: true } },
@@ -1006,10 +1007,10 @@ test('wait: true spawns parallel subagents in one turn, synthesizes directly, an
       const toolTexts = messages.filter(m => m.role === 'tool').map(m => plain(m.content));
       const parsed = toolTexts.map(item => JSON.parse(item));
       assert.equal(parsed.length, 2);
-      assert.deepEqual(parsed.map(item => item.status), ['completed', 'completed']);
-      const summaries = parsed.map(item => item.summary).sort();
-      assert.deepEqual(summaries, ['FINDING_ALPHA', 'FINDING_BETA']);
-      return sseReply(res, body.model, 'Synthesized: ' + summaries.join(' + '));
+      assert.deepEqual(parsed.map(item => item.status), ['started', 'started']);
+      assert.equal(new Set(parsed.map(item => item.subagentId)).size, 2);
+      assert.ok(parsed.every(item => !item.summary));
+      return sseReply(res, body.model, 'both accepted');
     }
     if (last.role === 'user' && text.includes('follow-up turn')) {
       const all = messages.map(m => plain(m.content)).join('\n');
@@ -1036,21 +1037,20 @@ test('wait: true spawns parallel subagents in one turn, synthesizes directly, an
   // Both subagents must start concurrently before either is released.
   await Promise.all([workerAStarted.promise, workerBStarted.promise]);
   assert.equal(peakWorkers, 2);
-  releaseWorkers.resolve();
-
-  const output = await turnPromise;
-  assert.equal(output.text, 'Synthesized: FINDING_ALPHA + FINDING_BETA');
-
-  // Synchronous subagent results were already returned directly and should not re-enter unseen_inbox.
+  assert.equal((await turnPromise).text, 'both accepted');
+  assert.equal(activeWorkers, 2);
   const followup = await run({
     version: 1, sessionId: 'test-fanout', request: 'chat', inputMode: 'text', replyModes: ['text'],
     text: 'follow-up turn', state: {},
   }, AbortSignal.timeout(5000));
   assert.equal(followup.text, 'follow-up ok');
   assert.equal(sawInboxOnFollowup, false);
+  assert.equal(activeWorkers, 2);
+  releaseWorkers.resolve();
+  await waitFor(() => run.automation!.subagents.list('test-fanout').items.filter(row => row.callback.status === 'delivered').length === 2);
 });
 
-test('wait: true falls back on waitTimeoutSeconds expiry and privately resumes the parent once', { timeout: 8000 }, async t => {
+test('legacy wait parameters cannot delay acceptance and completion privately resumes the parent once', { timeout: 8000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'homeview-wait-fallback-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const childStarted = Promise.withResolvers<void>();
@@ -1086,8 +1086,8 @@ test('wait: true falls back on waitTimeoutSeconds expiry and privately resumes t
     }
     if (last.role === 'tool') {
       const payload = JSON.parse(text);
-      assert.equal(payload.status, 'running');
-      assert.equal(payload.timedOutWaiting, true);
+      assert.equal(payload.status, 'started');
+      assert.equal(payload.timedOutWaiting, undefined);
       return sseReply(res, body.model, 'Continuing in background: ' + payload.subagentId);
     }
     if (last.role === 'user' && text.includes('check inbox later')) {
@@ -1107,8 +1107,6 @@ test('wait: true falls back on waitTimeoutSeconds expiry and privately resumes t
     HOMEVIEW_DEFAULT_PRINCIPAL: 'wbw1537',
   });
   t.after(() => run.close?.());
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-
   const mailbox = new PrincipalMailbox(run);
   run.bindMailbox!(mailbox);
   const firstPromise = mailbox.submit({
@@ -1117,7 +1115,6 @@ test('wait: true falls back on waitTimeoutSeconds expiry and privately resumes t
   }, AbortSignal.timeout(5000));
 
   await childStarted.promise;
-  t.mock.timers.tick(10_000);
   const first = await firstPromise;
   assert.match(first.text, /Continuing in background:/);
   assert.equal(childAborted, false);
@@ -1125,7 +1122,7 @@ test('wait: true falls back on waitTimeoutSeconds expiry and privately resumes t
 
   // The parent must run before any follow-up, without a second inbox delivery.
   releaseChild.resolve();
-  await waitFor(() => privateTurns === 1);
+  await waitFor(() => privateTurns === 1 && run.automation!.subagents.list('test-fallback').items[0]?.callback.status === 'delivered');
   assert.equal(childFinished, true);
 
   const second = await mailbox.submit({
@@ -1137,7 +1134,7 @@ test('wait: true falls back on waitTimeoutSeconds expiry and privately resumes t
   assert.equal(privateTurns, 1);
 });
 
-test('synchronous subagent heartbeats keep parent SSE watchdog alive and parent abort cancels child', { timeout: 8000 }, async t => {
+test('foreground SSE ends before slow child tool steps and explicit cancellation stops only the selected child', { timeout: 8000 }, async t => {
   const childTurn1 = Promise.withResolvers<{ model: string; res: ServerResponse }>();
   const childTurn2 = Promise.withResolvers<{ model: string; res: ServerResponse }>();
   const cancelChildStarted = Promise.withResolvers<void>();
@@ -1161,6 +1158,12 @@ test('synchronous subagent heartbeats keep parent SSE watchdog alive and parent 
       childTurn2.resolve({ model: body.model, res });
       return;
     }
+    if (last.role === 'user' && text.includes('kind: subagent_return')) return sseReply(res, body.model, 'private');
+    if (last.role === 'user' && text.includes('stop child ')) {
+      return sseReply(res, body.model, undefined, [
+        { name: 'subagent_cancel', args: { id: text.split('stop child ').at(-1) } },
+      ]);
+    }
     if (last.role === 'user' && text.includes('long sync subagent')) {
       return sseReply(res, body.model, undefined, [
         { name: 'spawn_subagent', args: { task: 'Multi-step heartbeat check', wait: true, waitTimeoutSeconds: 60 } },
@@ -1173,7 +1176,7 @@ test('synchronous subagent heartbeats keep parent SSE watchdog alive and parent 
     }
     if (last.role === 'tool') {
       const payload = JSON.parse(text);
-      return sseReply(res, body.model, 'Heartbeat summary: ' + payload.summary);
+      return sseReply(res, body.model, payload.status + ' ' + (payload.subagentId ?? ''));
     }
     sseReply(res, body.model, 'ok');
   });
@@ -1194,28 +1197,31 @@ test('synchronous subagent heartbeats keep parent SSE watchdog alive and parent 
     body: JSON.stringify({ version: 1, sessionId: 'test-hb', request: 'chat', replyModes: ['text'], text: 'long sync subagent' }),
   });
 
-  // Subagent takes 8s -> tool call -> another 8s (16s total > parent 10s SSE stall timeout).
   const first = await childTurn1.promise;
+  const sseRes = await ssePromise;
+  assert.equal(sseRes.status, 200);
+  assert.match(await sseRes.text(), /started /);
+  // The child can outlive the original SSE stall budget.
+
   t.mock.timers.tick(8_000);
   sseReply(first.res, first.model, undefined, [{ name: 'get_surface_state', args: {} }]);
   const second = await childTurn2.promise;
   t.mock.timers.tick(8_000);
   sseReply(second.res, second.model, 'HEARTBEAT_OK');
 
-  const sseRes = await ssePromise;
-  assert.equal(sseRes.status, 200);
-  assert.match(await sseRes.text(), /Heartbeat summary: HEARTBEAT_OK/);
-
-  // Now verify parent abort propagates immediately to an awaited child.
-  const parentAbort = new AbortController();
-  const abortedTurn = assert.rejects(run({
-    version: 1, sessionId: 'test-hb', request: 'chat', inputMode: 'text', replyModes: ['text'],
-    text: 'abort sync subagent', state: {},
-  }, parentAbort.signal), { category: 'aborted' });
+  const jobs = () => run.automation!.subagents.list('test-hb').items;
+  await waitFor(() => jobs()[0]?.callback.status === 'delivered');
+  const ask = (text: string) => fetch(base + '/v1/turn', {
+    method: 'POST', headers: agentAuth,
+    body: JSON.stringify({ version: 1, sessionId: 'test-hb', request: 'chat', replyModes: ['text'], text }),
+  }).then(res => res.json());
+  const receipt = await ask('abort sync subagent');
   await cancelChildStarted.promise;
-  parentAbort.abort();
+  assert.equal(jobs()[0]?.status, 'running');
+  assert.match((await ask('stop child ' + receipt.text.split(' ')[1])).text, /cancel_requested/);
   await cancelChildAborted.promise;
-  await abortedTurn;
+  await waitFor(() => jobs()[0]?.callback.status === 'delivered');
+  assert.deepEqual(jobs().map(j => j.status), ['cancelled', 'completed']);
 });
 
 test('trigger inboxPolicy suppresses routine briefings, records on_failure crashes, and stores single concise handoffs', async t => {
@@ -1321,7 +1327,7 @@ test('QQ and Console share owner tools, live model settings and isolated profile
       return sseReply(res, body.model, undefined, [{ name: 'runtime', args: { action: prompt, path } }]);
     }
     if (prompt === 'review' || prompt === 'change reviewer' || prompt === 'delegate') {
-      const args = { wait: true, task: 'Independent check',
+      const args = { returnToParent: false, task: 'Independent check',
         ...(prompt !== 'delegate' && { agent: 'reviewer' }),
         ...(prompt === 'change reviewer' && { model: 'p/cheap' }) };
       return sseReply(res, body.model, undefined, [{ name: 'spawn_subagent', args }]);
@@ -1420,14 +1426,18 @@ test('QQ and Console share owner tools, live model settings and isolated profile
     description: 'Review work', instructions: 'Use independent evidence', allowedTools: [], model: 'p/reviewer',
   }) }, signal);
   for (const [prompt, model] of [['review', 'reviewer'], ['change reviewer', 'cheap'], ['delegate', 'strong']] as const) {
-    const calls = await ask(browser, prompt, { model: 'fast' });
-    const childModels = prompt === 'delegate' ? [model] : [model, model];
-    assert.deepEqual(calls.map(c => c.model), ['quick', ...childModels, 'quick']);
-    assert.doesNotMatch(JSON.stringify(calls[1]!.messages), /astrbot-qq/);
+    const start = requests.length;
+    await ask(browser, prompt, { model: 'fast' });
+    await waitFor(() => run.automation!.subagents.list('owner').items[0]?.status === 'completed');
+    const all = requests.slice(start);
+    const calls = all.filter(c => c.messages.some(m => m.role === 'user' && plain(m.content).includes('<subagent_task>')));
+    assert.deepEqual(all.filter(c => !calls.includes(c)).map(c => c.model), ['quick', 'quick']);
+    assert.deepEqual(calls.map(c => c.model), prompt === 'delegate' ? [model] : [model, model]);
+    assert.doesNotMatch(JSON.stringify(calls[0]!.messages), /astrbot-qq/);
     if (prompt !== 'delegate') {
-      assert.match(JSON.stringify(calls[1]!.messages), /Use independent evidence/);
-      assert.ok(!names(calls[1]!).includes('runtime'));
-      assert.match(plain(calls[2]!.messages.at(-1)!.content), /not permitted by task allowedTools/);
+      assert.match(JSON.stringify(calls[0]!.messages), /Use independent evidence/);
+      assert.ok(!names(calls[0]!).includes('runtime'));
+      assert.match(plain(calls[1]!.messages.at(-1)!.content), /not permitted by task allowedTools/);
     }
   }
   const job = { principalId: 'owner', task: 'check', source: 'trigger:test', isTrigger: true, notifyOnComplete: false };

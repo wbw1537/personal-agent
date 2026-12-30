@@ -1,11 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { principalPattern, type Turn } from './contract.js';
 import type { PrincipalMailbox } from './mailbox.js';
 import { transaction } from './state-documents.js';
-import { stallWatchdog } from './stall-watchdog.js';
-import { AgentTurnError, type TurnErrorCategory } from './turn.js';
+import { privateReturns } from './private-returns.js';
+import type { TurnErrorCategory } from './turn.js';
 
 const sources = ['codex', 'agy', 'acp', 'pi'] as const;
 export function workerTicket(source: string, kind: string) {
@@ -22,9 +22,15 @@ export const workerEvent = z.object({
 }).refine(event => event.kind !== 'ticket.interaction_required' || !!event.payload.interactionId);
 
 type WorkerEvent = z.infer<typeof workerEvent>;
-type Origin = { episodeId: string; request: string; mandate: string; requestId?: string };
+type Origin = { episodeId: string; request: string; mandate: string; requestId?: string; workId?: string; revision?: number };
+type WorkerRecord = Origin & {
+  observedAt?: number; status?: string; terminal?: boolean; workspace?: string; threadId?: string;
+  requestKey?: string; fingerprint?: string; interactionId?: string; action?: string; steer?: { revision: number; text: string };
+};
 export type WorkerReturn = WorkerEvent & { origin?: Origin };
 export type WorkerDelivery = { id: string; attempt: number; reviewOnly: boolean };
+
+export type WorkerReceipt = { delivery: WorkerDelivery; event: WorkerReturn };
 
 // Keep this list conservative. In particular, codemode can invoke mutations.
 const reviewTools = new Set(['history_search', 'subagent_get', 'subagent_events',
@@ -39,6 +45,10 @@ export class WorkerEvents {
       CREATE TABLE IF NOT EXISTS worker_origins (
         principal TEXT NOT NULL, env TEXT NOT NULL, task_id TEXT NOT NULL, context TEXT NOT NULL,
         PRIMARY KEY (principal, env, task_id)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS worker_submissions (
+        principal TEXT NOT NULL, env TEXT NOT NULL, request_key TEXT NOT NULL, context TEXT NOT NULL,
+        PRIMARY KEY (principal, env, request_key)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS worker_events (
         id TEXT PRIMARY KEY, principal TEXT NOT NULL, identity TEXT NOT NULL UNIQUE,
@@ -59,30 +69,127 @@ export class WorkerEvents {
     `);
   }
 
+  // The remote idempotency key is known before transport. On an uncertain
+  // result retain the intent, but do not infer a task ID or retry the call.
+  submitting(principal: string, env: string, key: string, origin: Origin, workspace?: string,
+    args?: Record<string, unknown>) {
+    // Bind even the portion of a mandate beyond its redacted display excerpt.
+    // The Worker keys requests by actor and environment, independently of text.
+    const fingerprint = args && createHash('sha256')
+      .update(JSON.stringify(args, Object.keys(args).sort())).digest('hex');
+    const row = this.db.prepare(`SELECT context FROM worker_submissions WHERE principal=? AND env=? AND request_key=?
+      UNION ALL SELECT context FROM worker_origins WHERE principal=? AND env=?
+        AND json_extract(context,'$.requestKey')=? LIMIT 1`).get(principal, env, key, principal, env, key);
+    if (row) {
+      const old = JSON.parse(String(row.context)) as WorkerRecord;
+      if (old.workId !== origin.workId || old.revision !== origin.revision || old.fingerprint !== fingerprint
+        || old.mandate !== origin.mandate || (!fingerprint && old.workspace !== workspace))
+        throw Error('Submission key already belongs to another request.');
+      return;
+    }
+    this.db.prepare('INSERT INTO worker_submissions VALUES (?,?,?,?)')
+      .run(principal, env, key, JSON.stringify({ ...origin, workspace, fingerprint, requestKey: key, observedAt: this.now() }));
+  }
+
+  confirm(principal: string, env: string, key: string, taskId: string, origin: Origin) {
+    transaction(this.db, () => {
+      const row = this.db.prepare('SELECT context FROM worker_submissions WHERE principal=? AND env=? AND request_key=?')
+        .get(principal, env, key);
+      if (!row) return; // identical, already confirmed submission
+      const submitted = JSON.parse(String(row.context)) as WorkerRecord;
+      if (submitted.workId !== origin.workId || submitted.revision !== origin.revision) return;
+      this.remember(principal, env, taskId, submitted);
+      if (this.lookup(principal, env, taskId)?.requestKey !== key) return;
+      this.db.prepare('DELETE FROM worker_submissions WHERE principal=? AND env=? AND request_key=?')
+        .run(principal, env, key);
+    });
+  }
+
   remember(principal: string, env: string, taskId: string, origin: Origin) {
-    this.db.prepare('INSERT OR IGNORE INTO worker_origins VALUES (?,?,?,?)')
-      .run(principal, env, taskId, JSON.stringify(origin));
+    const inserted = this.db.prepare('INSERT OR IGNORE INTO worker_origins VALUES (?,?,?,?)')
+      .run(principal, env, taskId, JSON.stringify({ ...origin, observedAt: this.now() }));
+    if (!inserted.changes) return;
+    // The webhook may beat the submission response while the foreground
+    // still owns the mailbox. Preserve the observed state in either order.
+    const early = this.db.prepare(`SELECT event FROM worker_events WHERE principal=? AND status='pending'
+      AND json_extract(identity,'$[2]')=? AND json_extract(identity,'$[3]')=?
+      ORDER BY json_extract(identity,'$[4]')='ticket.interaction_required',rowid LIMIT 1`)
+      .get(principal, env, taskId);
+    if (early?.event) this.observeEvent(JSON.parse(String(early.event)));
     this.db.prepare(`DELETE FROM worker_origins WHERE rowid IN (
-      SELECT rowid FROM worker_origins WHERE principal=? ORDER BY rowid DESC LIMIT -1 OFFSET 500
+      SELECT rowid FROM worker_origins WHERE principal=? AND
+        (json_extract(context,'$.terminal')=1 OR json_extract(context,'$.observedAt') IS NULL)
+        ORDER BY rowid DESC LIMIT -1 OFFSET 500
     )`).run(principal);
   }
 
-  origin({ principal, payload }: WorkerEvent): Origin | undefined {
+  lookup(principal: string, env: string, taskId: string): WorkerRecord | undefined {
     const row = this.db.prepare('SELECT context FROM worker_origins WHERE principal=? AND env=? AND task_id=?')
-      .get(principal, payload.env, payload.taskId) as { context: string } | undefined;
+      .get(principal, env, taskId) as { context: string } | undefined;
     return row && JSON.parse(row.context);
   }
 
-  // Only siblings submitted by this user turn can postpone its final report.
+  origin({ principal, payload }: WorkerEvent): Origin | undefined {
+    const record = this.lookup(principal, payload.env, payload.taskId);
+    if (!record) return;
+    // The local snapshot changes over time. Do not copy it into history or
+    // the immutable callback envelope used to verify a long report.
+    const { episodeId, request, mandate, requestId, workId, revision } = record;
+    return { episodeId, request, mandate, ...(requestId && { requestId }),
+      ...(workId && { workId }), ...(revision !== undefined && { revision }) };
+  }
+
+  observe(principal: string, env: string, id: string, data: Record<string, unknown>, action?: string,
+    steer?: WorkerRecord['steer']) {
+    const origin = this.lookup(principal, env, id);
+    if (!origin || origin.terminal) return;
+    const field = (value: unknown) => typeof value === 'string' && /^[\w./:@-]{1,256}$/.test(value) ? value : undefined;
+    const status = field(data.status) ?? origin.status;
+    const terminal = ['completed', 'failed', 'interrupted', 'cancelled'].includes(status ?? '');
+    // A submit response can have been built before a question webhook.
+    // Empty pages (including nonzero offsets) cannot revoke that question.
+    const pending = Array.isArray(data.interactions) && data.interactions[0];
+    const interactionId = terminal ? undefined : field(data.interactionId) ?? field(pending?.id)
+      ?? (action === 'respond' ? undefined : origin.interactionId);
+    const observation: WorkerRecord = {
+      ...origin, observedAt: this.now(), terminal, interactionId,
+      status: interactionId ? 'interaction_required' : status,
+      // A steering acknowledgement records delivery. The main agent still
+      // verifies the final result against the instruction before reporting.
+      ...(steer && !terminal && { steer, revision: steer.revision }),
+      workspace: field(data.workspace) ?? origin.workspace,
+      threadId: field(data.threadId ?? data.thread_id) ?? origin.threadId,
+      action: terminal ? undefined : action ?? origin.action,
+    };
+    this.db.prepare('UPDATE worker_origins SET context=? WHERE principal=? AND env=? AND task_id=?')
+      .run(JSON.stringify(observation), principal, env, id);
+  }
+
+  superseded(event: WorkerEvent) {
+    const current = this.lookup(event.principal, event.payload.env, event.payload.taskId);
+    if (!current) return false;
+    if (current.terminal) return event.kind !== 'ticket.' + current.status;
+    return event.kind === 'ticket.interaction_required' && current.action === 'respond'
+      && !current.interactionId;
+  }
+
+  private observeEvent({ principal, kind, payload }: WorkerEvent) {
+    this.observe(principal, payload.env, payload.taskId, { ...payload, status: kind.slice('ticket.'.length) });
+  }
+
   // A question from a worker leaves its terminal receipt outstanding.
-  awaitingResult(principal: string, requestId: string, current?: string) {
+  awaitingResult(principal: string, workId: string, current: string[] = [], revision = 0) {
+    if (this.db.prepare(`SELECT 1 FROM worker_submissions WHERE principal=?
+      AND json_extract(context,'$.workId')=? AND json_extract(context,'$.revision')=? LIMIT 1`)
+      .get(principal, workId, revision)) return true;
     return !!this.db.prepare(`SELECT 1 FROM worker_origins o
-      WHERE principal=? AND json_extract(context,'$.requestId')=? AND NOT EXISTS (
+      WHERE principal=? AND coalesce(json_extract(context,'$.workId'),json_extract(context,'$.requestId'))=?
+      AND coalesce(json_extract(context,'$.revision'),0)=? AND NOT EXISTS (
         SELECT 1 FROM worker_events w WHERE w.principal=o.principal
         AND json_extract(w.identity,'$[2]')=o.env AND json_extract(w.identity,'$[3]')=o.task_id
         AND json_extract(w.identity,'$[4]')!='ticket.interaction_required'
-        AND (w.status!='pending' OR w.id=?)
-      ) LIMIT 1`).get(principal, requestId, current ?? null);
+        AND (w.status='completed' OR w.id IN (SELECT value FROM json_each(?)))
+      ) LIMIT 1`).get(principal, workId, revision, JSON.stringify(current));
   }
 
   accept(event: WorkerEvent) {
@@ -107,6 +214,7 @@ export class WorkerEvents {
         this.db.prepare("INSERT INTO worker_events VALUES (?,?,?,?,'pending')")
           .run(eventId, principal, identity, JSON.stringify(event));
         this.db.prepare('INSERT INTO worker_delivery(id) VALUES (?)').run(eventId);
+        this.observeEvent(event);
       }
       return { accepted: true, decision: 'queued_main', eventId };
     });
@@ -142,6 +250,42 @@ export class WorkerEvents {
     return { delivery, event: JSON.parse(row.event) as WorkerEvent, wait: row.due - now };
   }
 
+  claimReview(principal: string, turn: Turn) {
+    const first = turn.worker!;
+    const delivery = turn.workerDelivery!;
+    const origin = this.origin(first);
+    const workId = origin?.workId ?? origin?.requestId;
+    const batch: WorkerReceipt[] = [];
+    // Questions need their own answer. A truncated result gets its own
+    // context budget and verified full-report fetch. Never mix recovery scopes.
+    const short = (event: WorkerEvent) => event.kind !== 'ticket.interaction_required'
+      && !event.payload.finalTextTruncated && !event.payload.payloadTruncated;
+    transaction(this.db, () => {
+      this.start(delivery);
+      if (!workId || delivery.attempt !== 1 || delivery.reviewOnly || !short(first) || this.superseded(first)) return;
+      const rows = this.db.prepare(`SELECT w.id,w.event FROM worker_events w
+        JOIN worker_delivery d ON d.id=w.id JOIN worker_origins o ON o.principal=w.principal
+          AND o.env=json_extract(w.identity,'$[2]') AND o.task_id=json_extract(w.identity,'$[3]')
+        WHERE w.principal=? AND w.status='pending' AND d.running=0 AND d.due<=? AND d.attempts=0 AND d.review_only=0
+          AND coalesce(json_extract(o.context,'$.workId'),json_extract(o.context,'$.requestId'))=?
+          AND coalesce(json_extract(o.context,'$.revision'),0)=?
+        ORDER BY w.rowid LIMIT 3`).all(principal, this.now(), workId, origin?.revision ?? 0);
+      let bytes = Buffer.byteLength(JSON.stringify(first));
+      for (const row of rows) {
+        const event: WorkerReturn = JSON.parse(String(row.event));
+        if (!short(event) || this.superseded(event)) continue;
+        event.origin = this.origin(event);
+        bytes += Buffer.byteLength(JSON.stringify(event));
+        if (bytes > 16_384) break; // split into separate reviews, never truncate
+        const sibling = { id: String(row.id), attempt: 1, reviewOnly: false };
+        this.start(sibling);
+        batch.push({ delivery: sibling, event });
+      }
+    });
+    if (batch.length) turn.workerBatch = batch;
+    return [delivery, ...batch.map(item => item.delivery)];
+  }
+
   start({ id, attempt }: WorkerDelivery) {
     const result = this.db.prepare(`UPDATE worker_delivery SET attempts=?,running=1
       WHERE id=? AND running=0 AND attempts=?`).run(attempt, id, attempt - 1);
@@ -156,8 +300,24 @@ export class WorkerEvents {
     if (!result.changes) throw new Error('Worker receipt unavailable');
   }
 
+  finishReview(batch: WorkerDelivery[], failure: TurnErrorCategory | 'yield' | undefined, delays: readonly number[]) {
+    transaction(this.db, () => {
+      for (const { id, attempt } of batch) {
+        if (failure === 'yield') {
+          // Keep the side-effect fence. A user interruption costs no retry.
+          this.db.prepare('UPDATE worker_delivery SET running=0,attempts=attempts-1,due=0 WHERE id=? AND running=1')
+            .run(id);
+        } else {
+          const retryMs = this.finish(id, failure, delays);
+          if (failure) console.warn(JSON.stringify({ event: 'worker_return_failed', eventId: id,
+            attempt, category: failure, retryMs }));
+        }
+      }
+    });
+  }
+
   finish(id: string, failure?: TurnErrorCategory, delays: readonly number[] = [], interrupted = false) {
-    return transaction(this.db, () => {
+    const finish = () => {
       const { attempts, manual } = this.db.prepare('SELECT attempts,manual FROM worker_delivery WHERE id=?').get(id)!;
       const delay = failure && !manual ? delays[Number(attempts) - 1] : undefined;
       this.db.prepare('UPDATE worker_delivery SET running=0,last_error=?,due=?,review_only=max(review_only,?) WHERE id=?')
@@ -168,64 +328,32 @@ export class WorkerEvents {
       if (row) this.db.prepare(`DELETE FROM worker_events WHERE rowid IN (
         SELECT rowid FROM worker_events WHERE principal=? AND status!='pending' ORDER BY rowid DESC LIMIT -1 OFFSET 500
       )`).run(row.principal!);
-    });
+    };
+    return this.db.isTransaction ? finish() : transaction(this.db, finish);
   }
 }
 
 export function startWorkerReturns(events: WorkerEvents, mailbox: PrincipalMailbox, signal: AbortSignal,
   timeoutMs: number, retryDelays: readonly number[] = [15_000, 90_000]) {
-  const active = new Set<string>();
-  const timers = new Map<string, NodeJS.Timeout>();
-  signal.addEventListener('abort', () => {
-    for (const timer of timers.values()) clearTimeout(timer);
-    timers.clear();
-  }, { once: true });
-  function schedule(principal: string, wait: number) {
-    timers.set(principal, setTimeout(() => void drain(principal), wait).unref());
-  }
-  async function drain(principal: string) {
-    if (active.has(principal) || signal.aborted) return;
-    clearTimeout(timers.get(principal));
-    timers.delete(principal);
-    active.add(principal);
-    try {
-      while (!signal.aborted) {
-        const row = events.next(principal);
-        if (!row) return;
-        if (row.wait > 0) return schedule(principal, row.wait);
-        const { delivery } = row;
-        const turn: Turn = {
-          version: 1, principalId: principal, sessionId: 'worker', request: 'chat', state: {},
-          replyModes: ['text'], worker: row.event, workerDelivery: delivery, text: row.event.kind,
-        };
-        // Only one outstanding turn per principal. A busy mailbox must not
-        // spend the model's stall budget or discard a burst of results.
-        const stalled = new AbortController();
-        let watchdog: ReturnType<typeof stallWatchdog> | undefined;
-        try {
-          await mailbox.submit(turn, AbortSignal.any([signal, stalled.signal]), 'background',
-            event => watchdog?.progress(event.type === 'activity' ? event.waitMs : 0),
-            () => { events.start(delivery); watchdog = stallWatchdog(stalled, timeoutMs); });
-        } catch (error) {
-          if (signal.aborted) return;
-          const category = error instanceof AgentTurnError ? error.category : 'model_error';
-          if (!watchdog) return schedule(principal, 500);
-          const retryMs = events.finish(delivery.id, category, retryDelays);
-          console.warn(JSON.stringify({ event: 'worker_return_failed', eventId: delivery.id,
-            attempt: delivery.attempt, category, retryMs }));
-          continue;
-        } finally { watchdog?.stop(); }
-        if (!signal.aborted) events.finish(delivery.id);
-      }
-    } catch {
-      console.warn(JSON.stringify({ event: 'worker_queue_unavailable' }));
-    } finally { active.delete(principal); }
-  }
+  const wake = privateReturns(mailbox, signal, timeoutMs, principal => {
+    const row = events.next(principal);
+    if (!row) return;
+    const turn: Turn = {
+      version: 1, principalId: principal, sessionId: 'worker', request: 'chat', state: {},
+      replyModes: ['text'], worker: row.event, workerDelivery: row.delivery, text: row.event.kind,
+    };
+    let batch: WorkerDelivery[];
+    return {
+      turn, delay: row.wait,
+      claim() { batch = events.claimReview(principal, turn); },
+      finish(error) { events.finishReview(batch, error, retryDelays); },
+    };
+  });
   for (const { id } of events.interrupted()) events.finish(id, 'aborted', retryDelays, true);
-  for (const { principal } of events.pending()) void drain(principal);
+  for (const { principal } of events.pending()) wake(principal);
   return (event: WorkerEvent) => {
     const receipt = events.accept(event);
-    void drain(event.principal);
+    wake(event.principal);
     return receipt;
   };
 }

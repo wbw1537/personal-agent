@@ -115,11 +115,21 @@ whiteboard. The note remains searchable without a permanent core entry.
   ordinary configuration in the draft and publication history. Keep
   credentials and raw diagnostic schemas out of both. An explicit answer
   or quotation by the model is still part of conversation history.
+- [Live work](agent-design.md#keep-the-main-agent-available) belongs to
+  `automation.sqlite3`. The main Agent reads principal-scoped direction,
+  revision, next check and execution receipts into a temporary model input.
+  Rebuild this snapshot before each inference, including after a tool call.
+  Keep the projection out of Pi JSONL, compaction, core state, working state,
+  Notes and the Knowledge Graph. An explicit `work_context` call remains in
+  the tool history. Working state can record intent and references. Check
+  live execution and pending delivery in the receipt stores after recovery.
 - [Worker returns](agent-design.md#resume-the-main-conversation-on-worker-returns)
   keep the bounded callback in the session. A complete report fetched for
   the current delivery is temporary, including on read-only recovery. The
   Worker owns that report. Keep a task reference and a decision when needed.
-  The model's own response can still become searchable history.
+  The same input-only expansion applies to claimed native results from the
+  receipt store. Explicit page reads and the model's own response can still
+  become searchable history.
 - [Reflection](../src/reflection.ts) runs on substantive episode close and
   proposes a summary and optional document changes. [Compaction](../src/compaction.ts)
   summarizes a long context and can propose working state when available.
@@ -224,6 +234,7 @@ and the [graph contract](../services/knowledge/README.md) when changing a mount 
 | A QQ correction supersedes a Console discussion | Current advice follows the correction. The old reasoning remains traceable. |
 | A topic fades while a promise is open | The promise survives reflection and compaction. The topic remains discoverable without a core pointer. |
 | A note is absent from the index, or the graph is offline | Search permitted note contents directly. Report unavailable evidence without inventing facts or discarding the source. |
+| A goal changes between two tool calls | The next inference sees the current revision. Saved messages contain no injected work snapshot. An earlier success cannot notify against the new direction. |
 | A private return or child attempts a broader read or write | Existing scope restrictions still apply, including nested tools. |
 | A foreground update races maintenance | Stale proposals leave newer state intact. Confirm persisted changes separately from model output. |
 

@@ -2,6 +2,7 @@ import { defineTool } from '@earendil-works/pi-coding-agent';
 import Type from 'typebox';
 import type { AutomationStore } from './automation.js';
 import type { Turn } from './contract.js';
+import { workIdOf } from './work-context.js';
 
 type Report = { reason: 'completed' | 'decision_required' | 'finding'; title?: string; text: string };
 
@@ -15,15 +16,23 @@ export class Outcome {
   constructor(private store: AutomationStore, private principal: string, private turn: Turn,
     readonly requestId: string) {}
 
+  private get origin() { return this.turn.worker?.origin ?? this.turn.subagentReturn?.origin; }
+  private get workId() { return workIdOf(this.origin) ?? this.requestId; }
+
   private blocked(reason: Report['reason']) {
     const { worker, subagentReturn: child, workerDelivery } = this.turn;
-    if (workerDelivery?.reviewOnly || child?.notified || (!worker && !child)) return 'Private review only.';
+    if (workerDelivery?.reviewOnly || child?.notified || (!worker && !child)
+      || (worker && this.store.workers.superseded(worker))) return 'Private review only.';
     if (child?.origin.exploration) return reason === 'finding' ? undefined : 'Only an independent finding can be shared.';
     if (reason === 'finding') return 'This is a task return. Keep findings private.';
+    if (this.store.work.restricted(this.principal, this.origin)) return 'Work changed or already reported. Private review only.';
     if (this.continued) return 'Work continues. Wait for the next private return.';
     if (reason === 'completed' && (worker?.kind === 'ticket.interaction_required'
-      || this.store.workers.awaitingResult(this.principal, this.requestId, workerDelivery?.id)
-      || this.store.subagents.awaitingResult(this.principal, this.requestId, child?.subagentId))) {
+      || (child?.status === 'cancelled' && !this.turn.subagentBatch?.some(item => item.status !== 'cancelled'))
+      || this.store.workers.awaitingResult(this.principal, this.workId,
+        workerDelivery && [workerDelivery.id, ...(this.turn.workerBatch ?? []).map(item => item.delivery.id)], this.origin?.revision)
+      || this.store.subagents.awaitingResult(this.principal, this.workId,
+        child && [child.subagentId, ...(this.turn.subagentBatch ?? []).map(item => item.subagentId)], this.origin?.revision))) {
       return 'Related work is still pending. Do not send progress.';
     }
   }
@@ -41,10 +50,12 @@ export class Outcome {
     const { reason, title, text } = this.report;
     const { workerDelivery, subagentReturn: child } = this.turn;
     const deliveryId = workerDelivery?.id ?? child?.subagentId ?? this.requestId;
-    const dedupeKey = reason === 'completed' ? 'completed:' + this.requestId
+    const revision = this.origin?.revision ?? 0;
+    const dedupeKey = reason === 'completed' ? 'completed:' + this.workId + (revision ? ':' + revision : '')
       : (reason === 'finding' ? 'explore:' : 'decision:') + deliveryId;
     await this.store.notify(this.principal, { text, title, urgency: reason === 'finding' ? 'low' : 'normal',
-      dedupeKey, dedupeWindowSeconds: 86400 }, signal, child?.subagentId);
+      dedupeKey, dedupeWindowSeconds: 86400 }, signal, child?.subagentId,
+      reason === 'completed' && this.store.work.get(this.principal, this.workId) ? { workId: this.workId, revision } : undefined);
   }
 }
 

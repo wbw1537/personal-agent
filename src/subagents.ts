@@ -2,8 +2,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Turn, TurnUsage } from './contract.js';
 import type { PrincipalMailbox } from './mailbox.js';
 import { transaction } from './state-documents.js';
-import { stallWatchdog } from './stall-watchdog.js';
-import { AgentTurnError } from './turn.js';
+import { returnEnvelopeData } from './turn.js';
+import { privateReturns } from './private-returns.js';
 
 export const subagentStatuses = ['running', 'cancel_requested', 'completed', 'failed', 'cancelled', 'interrupted'] as const;
 type Status = typeof subagentStatuses[number];
@@ -11,7 +11,9 @@ type Terminal = Exclude<Status, 'running' | 'cancel_requested'>;
 export type SubagentUsage = TurnUsage & { cacheWrite: number; totalTokens: number };
 type Origin = {
   episodeId: string; sessionId: string;
-  requestId?: string;
+  requestId?: string; workId?: string; revision?: number;
+  steer?: { id: string; state: 'queued' | 'consumed' | 'unconsumed'; text: string; revision: number };
+  verificationTools?: string[]; verificationOf?: string;
   exploration?: boolean;
   request: string; task: string; requestTruncated?: boolean; taskTruncated?: boolean;
 };
@@ -25,7 +27,7 @@ type Row = {
   steer_id: string | null; event_seq: number; recent: string;
 };
 type Event =
-  | { type: 'started' | 'wait_expired' | 'cancel_requested' | 'retry' }
+  | { type: 'started' | 'cancel_requested' | 'retry' }
   | { type: 'tool_start'; tool: string }
   | { type: 'tool_end'; tool: string; durationMs: number; success: boolean }
   | { type: 'progress'; summary: string }
@@ -48,8 +50,9 @@ export function excerpt(text: string, bytes: number) {
 }
 
 function view(row: Row) {
-  const { episodeId, sessionId, task } = JSON.parse(row.origin) as Origin;
+  const { episodeId, sessionId, task, workId, requestId, revision } = JSON.parse(row.origin) as Origin;
   return {
+    workId: workId ?? requestId, revision: revision ?? 0,
     subagentId: row.id, episodeId, sessionId, task: excerpt(task, 192), model: row.model,
     status: row.status, startedAt: row.started, lastActivityAt: row.updated, endedAt: row.ended,
     currentTool: row.tool, recent: JSON.parse(row.recent), usage: row.usage && JSON.parse(row.usage),
@@ -96,9 +99,15 @@ export class SubagentStore {
       .run(principal, this.now() - retentionMs, principal);
   }
 
+  hasVerification(principal: string, id: string) {
+    return !!this.db.prepare("SELECT 1 FROM subagents WHERE principal=? AND json_extract(origin,'$.verificationOf')=? LIMIT 1")
+      .get(principal, id);
+  }
+
   start(principal: string, id: string, origin: Origin, model: string, policy: Exclude<Policy, 'notify'>) {
     return transaction(this.db, () => {
       this.prune(principal);
+      if (origin.verificationOf && this.hasVerification(principal, origin.verificationOf)) return false;
       if (this.db.prepare('SELECT 1 FROM subagents WHERE principal=? LIMIT 1 OFFSET 255').get(principal)) return false;
       const at = this.now();
       this.db.prepare(`INSERT INTO subagents(id,principal,origin,model,policy,started,updated,status,callback)
@@ -109,10 +118,14 @@ export class SubagentStore {
     });
   }
 
-  awaitingResult(principal: string, requestId: string, current?: string) {
+  awaitingResult(principal: string, workId: string, current: string[] = [], revision = 0) {
     return !!this.db.prepare(`SELECT 1 FROM subagents WHERE principal=? AND policy='parent'
-      AND callback IN ('waiting','pending','delivering') AND id IS NOT ?
-      AND json_extract(origin,'$.requestId')=? LIMIT 1`).get(principal, current ?? null, requestId);
+      AND coalesce(json_extract(origin,'$.workId'),json_extract(origin,'$.requestId'))=?
+      AND ((callback IN ('waiting','pending','delivering','failed') AND id NOT IN (SELECT value FROM json_each(?))
+        AND coalesce(json_extract(origin,'$.revision'),0)=?)
+        OR (json_extract(origin,'$.steer.state') IN ('queued','unconsumed')
+          AND json_extract(origin,'$.steer.revision')=?)) LIMIT 1`)
+      .get(principal, workId, JSON.stringify(current), revision, revision);
   }
 
   // Only an actual candidate needs a private review. Reuse the same durable
@@ -173,10 +186,11 @@ export class SubagentStore {
     });
   }
 
-  queueSteer(principal: string, id: string, steerId: string) {
+  queueSteer(principal: string, id: string, steerId: string, text = '', revision = 0) {
     return transaction(this.db, () => {
-      const updated = this.db.prepare(`UPDATE subagents SET steer_id=? WHERE principal=? AND id=?
-        AND status='running' AND steer_id IS NULL`).run(steerId, principal, id);
+      const steer = JSON.stringify({ id: steerId, state: 'queued', text: excerpt(text, 512), revision });
+      const updated = this.db.prepare(`UPDATE subagents SET steer_id=?,origin=json_set(origin,'$.steer',json(?))
+        WHERE principal=? AND id=? AND status='running' AND steer_id IS NULL`).run(steerId, steer, principal, id);
       if (updated.changes) this.append(id, { type: 'steer_queued', steerId });
       return Boolean(updated.changes);
     });
@@ -184,14 +198,18 @@ export class SubagentStore {
 
   settleSteer(id: string, steerId: string, consumed: boolean) {
     const settle = () => {
-      const updated = this.db.prepare('UPDATE subagents SET steer_id=NULL WHERE id=? AND steer_id=?').run(id, steerId);
+      const updated = this.db.prepare(`UPDATE subagents SET steer_id=NULL,
+        origin=json_set(origin,'$.steer.state',?,'$.revision',
+          coalesce(json_extract(origin,?),json_extract(origin,'$.revision'),0))
+        WHERE id=? AND steer_id=?`).run(consumed ? 'consumed' : 'unconsumed',
+          consumed ? '$.steer.revision' : '$.revision', id, steerId);
       if (updated.changes) this.append(id, { type: consumed ? 'steer_consumed' : 'steer_unconsumed', steerId });
     };
     if (this.db.isTransaction) settle();
     else transaction(this.db, settle);
   }
 
-  finish(principal: string, id: string, status: Terminal, result: string, error: string | null, sync: boolean, truncated = false) {
+  finish(principal: string, id: string, status: Terminal, result: string, error: string | null, truncated = false) {
     const saved = transaction(this.db, () => {
       const row = this.row(principal, id);
       if (!row || row.ended !== null) return;
@@ -201,7 +219,7 @@ export class SubagentStore {
         result = '';
         error = 'cancelled';
       }
-      const callback = sync ? 'synchronous' : row.policy === 'parent' ? 'pending' : 'disabled';
+      const callback = row.policy === 'parent' ? 'pending' : 'disabled';
       this.db.prepare(`UPDATE subagents SET ended=?,status=?,tool=NULL,result=?,error=?,truncated=?,callback=?
         WHERE id=? AND ended IS NULL`).run(this.now(), status, result, error, Number(truncated), callback, id);
       this.append(id, { type: 'terminal', status });
@@ -270,95 +288,117 @@ export class SubagentStore {
     const row = this.db.prepare(`SELECT * FROM subagents WHERE principal=? AND callback='pending'
       ORDER BY next_try,seq LIMIT 1`).get(principal) as Row | undefined;
     if (!row) return;
+    return { event: this.event(row), delay: row.next_try - this.now() };
+  }
+
+  private event(row: Row) {
     const origin = JSON.parse(row.origin) as Origin;
     const summary = origin.exploration ? row.result ?? '' : excerpt(row.result ?? '', 1024);
     const event: SubagentReturn = {
       subagentId: row.id, origin, status: row.status, error: row.error, summary,
       truncated: Boolean(row.truncated) || summary !== row.result, attempt: row.attempts + 1, notified: Boolean(row.notified),
     };
-    return { event, delay: row.next_try - this.now() };
+    return event;
+  }
+
+  // The saved envelope always carries the preview. Expand only this
+  // review's own claimed results, rechecking space on every inference.
+  reviewReports(principal: string, turn: Turn) {
+    if (!turn.subagentReturn) return;
+    const reports = [turn.subagentReturn, ...(turn.subagentBatch ?? [])].filter(event => event.truncated);
+    if (!reports.length) return;
+    return async (envelope: string, budget: number) => {
+      for (const event of reports) {
+        const row = this.row(principal, event.subagentId);
+        const original = returnEnvelopeData(event);
+        let reason = 'unavailable';
+        if (row?.callback === 'delivering' && row.attempts === event.attempt && row.result?.startsWith(event.summary)) {
+          const full = returnEnvelopeData({ ...event, summary: row.result, truncated: !!row.truncated,
+            report: row.truncated ? 'source_limit' : 'included' });
+          const bytes = Buffer.byteLength(full) - Buffer.byteLength(original);
+          if (bytes <= budget) {
+            envelope = envelope.replace(original, () => full);
+            budget -= bytes;
+            continue;
+          }
+          reason = 'context_limit';
+        }
+        envelope = envelope.replace(original, () => returnEnvelopeData({ ...event, report: reason }));
+      }
+      return envelope;
+    };
+  }
+
+  claimReview(principal: string, turn: Turn) {
+    const first = turn.subagentReturn!;
+    const workId = first.origin.workId ?? first.origin.requestId;
+    const batch = [first];
+    transaction(this.db, () => {
+      if (workId && first.attempt === 1 && !first.notified && !first.origin.exploration) {
+        const rows = this.db.prepare(`SELECT * FROM subagents WHERE principal=? AND callback='pending'
+          AND id!=? AND next_try<=? AND attempts=0 AND notified=0
+          AND coalesce(json_extract(origin,'$.workId'),json_extract(origin,'$.requestId'))=?
+          AND coalesce(json_extract(origin,'$.revision'),0)=?
+          ORDER BY seq LIMIT 3`).all(principal, first.subagentId, this.now(), workId, first.origin.revision ?? 0) as Row[];
+        for (const row of rows) batch.push(this.event(row));
+      }
+      for (const event of batch) this.claim(event.subagentId);
+    });
+    if (batch.length > 1) turn.subagentBatch = batch.slice(1);
+    return batch;
+  }
+
+  finishReview(batch: SubagentReturn[], error?: string) {
+    transaction(this.db, () => {
+      for (const event of batch) this.ack(event.subagentId, error);
+    });
   }
 
   claim(id: string) {
-    transaction(this.db, () => {
+    const claim = () => {
       const row = this.db.prepare(`UPDATE subagents SET callback='delivering',attempts=attempts+1,next_try=0
         WHERE id=? AND callback='pending' RETURNING attempts`).get(id);
       if (!row) throw new Error('Stale subagent receipt');
       this.append(id, { type: 'callback', state: 'delivering', attempt: Number(row.attempts) });
-    });
+    };
+    if (this.db.isTransaction) claim();
+    else transaction(this.db, claim);
   }
 
   ack(id: string, error?: string) {
-    transaction(this.db, () => {
+    const ack = () => {
       const row = this.db.prepare("SELECT attempts FROM subagents WHERE id=? AND callback='delivering'").get(id);
       if (!row) return;
+      if (error === 'yield') {
+        this.db.prepare("UPDATE subagents SET callback='pending',attempts=attempts-1 WHERE id=?").run(id);
+        this.append(id, { type: 'callback', state: 'pending', attempt: Number(row.attempts) - 1 });
+        return;
+      }
       const attempt = Number(row.attempts);
       const state = !error ? 'delivered' : attempt < maxAttempts ? 'pending' : 'failed';
       const retry = state === 'pending' ? this.now() + 1000 * attempt : 0;
       this.db.prepare('UPDATE subagents SET callback=?,last_error=?,next_try=? WHERE id=?').run(state, error ?? null, retry, id);
       this.append(id, { type: 'callback', state, attempt });
-    });
+    };
+    if (this.db.isTransaction) ack();
+    else transaction(this.db, ack);
   }
 }
 
-// Like worker_return, enqueue at most one private continuation per principal.
-// Capacity before admission does not spend a delivery attempt or watchdog time.
 export function startSubagentReturns(store: SubagentStore, mailbox: PrincipalMailbox, signal: AbortSignal, timeoutMs: number) {
-  const active = new Set<string>();
-  const receipts = new Map<string, { id: string; failure?: string }>();
-  const timers = new Map<string, NodeJS.Timeout>();
-  function later(principal: string, delay: number) {
-    if (signal.aborted) return;
-    clearTimeout(timers.get(principal));
-    timers.set(principal, setTimeout(() => void drain(principal), delay).unref());
-  }
-  async function drain(principal: string) {
-    if (signal.aborted || active.has(principal)) return;
-    active.add(principal);
-    clearTimeout(timers.get(principal));
-    timers.delete(principal);
-    try {
-      while (!signal.aborted) {
-        // On a transient SQLite error retry the ack itself, without running Pi again.
-        const receipt = receipts.get(principal);
-        if (receipt) {
-          store.ack(receipt.id, receipt.failure);
-          receipts.delete(principal);
-        }
-        const next = store.next(principal);
-        if (!next) return;
-        if (next.delay > 0) return later(principal, next.delay);
-        const { event } = next;
-        const turn: Turn = { version: 1, principalId: principal, sessionId: 'subagent-return',
-          request: 'chat', state: {}, replyModes: ['text'], text: 'subagent_return', subagentReturn: event };
-        const stalled = new AbortController();
-        let watchdog: ReturnType<typeof stallWatchdog> | undefined;
-        let failure: string | undefined;
-        try {
-          await mailbox.submit(turn, AbortSignal.any([signal, stalled.signal]), 'background',
-            e => watchdog?.progress(e.type === 'activity' ? e.waitMs : 0), () => {
-              store.claim(event.subagentId);
-              watchdog = stallWatchdog(stalled, timeoutMs);
-            });
-        } catch (error) {
-          if (signal.aborted) return;
-          if (!watchdog) return later(principal, 500);
-          failure = error instanceof AgentTurnError ? error.category : 'model_error';
-        } finally { watchdog?.stop(); }
-        receipts.set(principal, { id: event.subagentId, failure });
-      }
-    } catch {
-      if (!signal.aborted) {
-        console.warn(JSON.stringify({ event: 'subagent_return_unavailable' }));
-        later(principal, 1000);
-      }
-    } finally { active.delete(principal); }
-  }
   const pending = store.recover();
-  store.wake = principal => { void drain(principal); };
-  signal.addEventListener('abort', () => {
-    store.wake = undefined;
-    for (const timer of timers.values()) clearTimeout(timer);
-  }, { once: true });
+  store.wake = privateReturns(mailbox, signal, timeoutMs, principal => {
+    const next = store.next(principal);
+    if (!next) return;
+    const turn: Turn = { version: 1, principalId: principal, sessionId: 'subagent-return',
+      request: 'chat', state: {}, replyModes: ['text'], text: 'subagent_return', subagentReturn: next.event };
+    let batch: SubagentReturn[];
+    return {
+      turn, delay: next.delay,
+      claim() { batch = store.claimReview(principal, turn); },
+      finish(error) { store.finishReview(batch, error); },
+    };
+  });
+  signal.addEventListener('abort', () => { store.wake = undefined; }, { once: true });
   for (const { principal } of pending) store.wake(principal);
 }

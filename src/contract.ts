@@ -160,6 +160,9 @@ export type Turn = z.infer<typeof turnInput> & {
   worker?: import('./worker-events.js').WorkerReturn;
   workerDelivery?: import('./worker-events.js').WorkerDelivery;
   subagentReturn?: import('./subagents.js').SubagentReturn;
+  // Additional same-work receipts claimed atomically with the first return.
+  subagentBatch?: import('./subagents.js').SubagentReturn[];
+  workerBatch?: import('./worker-events.js').WorkerReceipt[];
   trigger?: {
     source: TriggerSource; kind: string; ruleId?: string; quietHours: boolean;
     model?: string; eventId?: string; inboxPolicy?: InboxPolicy; exploration?: boolean;

@@ -128,9 +128,46 @@ export async function loadMcpConfigFromEnv(env: NodeJS.ProcessEnv): Promise<{
 
 type ToolMetadata = Omit<ToolDefinition, 'execute'>;
 
-function prepareMcpCall(name: string, input: unknown) {
+const submitWorker = 'mcp__codex__worker_submit';
+const readWorker = 'mcp__codex__worker_task';
+
+type WorkerAction = 'submit' | 'task' | 'respond' | 'cancel' | 'steer';
+export type WorkerCall = (action: WorkerAction, args: Record<string, unknown>, workId?: string) =>
+  { check?(): void; observe(task: Record<string, unknown>): void } | undefined;
+
+function prepareMcpCall(name: string, input: unknown, worker?: WorkerCall) {
   const args = (input && typeof input === 'object' && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
-  return name.startsWith('mcp__email__') ? prepareEmailCall(name, args) : { args };
+  if (name.startsWith('mcp__email__')) return prepareEmailCall(name, args);
+  // Shared by native tools, codemode, the owner registry and saved extensions.
+  // A stale schema or a hand-written call must never opt into long polling.
+  const action = /^mcp__codex__worker_(submit|task|steer|cancel|respond)$/.exec(name)?.[1] as WorkerAction | undefined;
+  if (!action) return { args };
+  const { workId, ...remote } = args;
+  if (action === 'submit' || action === 'task') remote.wait_seconds = 0;
+  if (workId !== undefined && (action !== 'submit' || !worker || typeof workId !== 'string' || !workId))
+    throw Error('Invalid local workId.');
+  // Capture this delivery before a later foreground correction can steer it.
+  const hook = worker?.(action, remote, workId as string | undefined);
+  return { args: remote, hook, result: undefined };
+}
+
+function observeWorker(hook: ReturnType<WorkerCall>, result: unknown) {
+  if (!hook) return;
+  try {
+    type Reply = { isError?: boolean; content?: { type: string; text?: string }[]; structuredContent?: unknown };
+    const raw = result as Reply;
+    const structured = raw.structuredContent as (Reply & Record<string, unknown>) | undefined;
+    if (raw.isError || structured?.isError) return;
+    // The Pi registries keep the full MCP reply inside structuredContent.
+    // Prefer it to the model's possibly shortened text representation.
+    const task = structured?.structuredContent ?? (structured?.id || structured?.taskId ? structured
+      : JSON.parse((structured?.content ?? raw.content)?.find(item => item.type === 'text')?.text ?? '{}'));
+    if (task && typeof task === 'object') hook.observe(task);
+  } catch {
+    // A task may already be running. Never turn a missing context hint
+    // into an error that could trigger a duplicate submission.
+    console.warn(JSON.stringify({ event: 'worker_observation_unavailable' }));
+  }
 }
 
 function formatServerInstructions(tools: readonly ToolMetadata[]): string | undefined {
@@ -167,25 +204,38 @@ function describeCodemodeTools(catalog: readonly ToolMetadata[]) {
 }
 
 export function scopeMcpTool(server: string, definition: ToolDefinition) {
+  if (server === 'codex' && (definition.name === submitWorker || definition.name === readWorker)) {
+    const schema = definition.parameters;
+    const properties = 'properties' in schema ? schema.properties as Record<string, unknown> : undefined;
+    return {
+      ...definition,
+      description: definition.name === submitWorker
+        ? 'Submit a mandate with scope and verification. Returns the task ID immediately. For an owned continuation use mode=resume and thread_id. Check sessions before resubmitting an uncertain request.'
+        : 'Read the current task snapshot, evidence, events and pending interactions. Returns immediately. Do not poll.',
+      parameters: properties ? { ...schema, properties: {
+        ...properties,
+        ...(properties.wait_seconds !== undefined && { wait_seconds: { type: 'number', description: 'Legacy parameter. Always zero.' } }),
+        ...(definition.name === submitWorker && { workId: { type: 'string', minLength: 1, maxLength: 128,
+          description: 'Existing local workId for a continuation across messages. Omit for new work.' } }),
+      } } : schema,
+    };
+  }
   return server === 'email' ? scopeEmailTool(definition) : definition;
 }
 
-export type WorkerSubmission = () => ((env: string, id: string, mandate: string) => void) | undefined;
-
 export function guardMcpTool(definition: ToolDefinition, activeSignal: () => AbortSignal | undefined,
-  limit?: McpLimiter, workerSubmission?: WorkerSubmission, importAttachment?: ImportAttachment | null): ToolDefinition {
+  limit?: McpLimiter, workerCall?: WorkerCall, importAttachment?: ImportAttachment | null): ToolDefinition {
   return { ...definition, execute: async (...args) => {
     const turn = activeSignal();
     if (!turn || turn.aborted) throw new Error('Tool unavailable for this turn');
-    const call = prepareMcpCall(definition.name, args[1]);
+    const call = prepareMcpCall(definition.name, args[1], workerCall);
     if (call.result) return { ...call.result, structuredContent: call.result, details: {} };
     args[1] = call.args;
     const combined = args[2] ? AbortSignal.any([args[2], turn]) : turn;
     args[2] = combined;
-    // Capture the delegating turn before a user can steer it. Both
-    // direct and nested codemode calls pass through this registry.
-    const remember = definition.name === 'mcp__codex__worker_submit' && workerSubmission?.();
+    const hook = 'hook' in call ? call.hook : undefined;
     const execute = async () => {
+      hook?.check?.();
       if (!isEmailDownload(definition.name, call.args)) return definition.execute(...args);
       const saved = await downloadEmailAttachment(call.args, importAttachment, combined,
         async signal => {
@@ -195,19 +245,7 @@ export function guardMcpTool(definition: ToolDefinition, activeSignal: () => Abo
       return { content: saved.content, details: {}, structuredContent: saved };
     };
     const result = await (limit ? limit(combined, execute) : execute());
-    if (remember) {
-      try {
-        const block = result.content.find(item => item.type === 'text');
-        const task = JSON.parse(block?.text ?? '{}');
-        const { env, text } = args[1] as { env?: string; text?: string };
-        const id = task.id ?? task.taskId;
-        if (env && text && typeof id === 'string') remember(env, id, text);
-      } catch {
-        // A task is already running. A missing context hint must never
-        // turn a successful submission into a second submission.
-        console.warn(JSON.stringify({ event: 'worker_origin_unavailable' }));
-      }
-    }
+    observeWorker(hook, result);
     return result;
   } };
 }
@@ -232,7 +270,7 @@ export function homeviewMcpExtension(
   let declarations: string | undefined;
   let codemodeServerSection: string | null | undefined;
   return (activeSignal: () => AbortSignal | undefined,
-    workerSubmission?: WorkerSubmission, importAttachment?: ImportAttachment | null): ExtensionFactory => async pi => {
+    workerCall?: WorkerCall, importAttachment?: ImportAttachment | null): ExtensionFactory => async pi => {
     if (codemode) {
       await createCodemodeExtension({ mode: 'on', models: false, inlineBudget: 0 })({
         ...pi,
@@ -297,7 +335,7 @@ export function homeviewMcpExtension(
         if (tool.exposure === 'hidden') startupTools?.delete(tool.name);
         // Use the site's exposure when building the snapshot, independent of Pi's discovery state.
         else startupTools?.set(tool.name, { ...metadata, exposure: server.exposure });
-        const guarded = guardMcpTool(definition, activeSignal, server.limit, workerSubmission, importAttachment);
+        const guarded = guardMcpTool(definition, activeSignal, server.limit, workerCall, importAttachment);
         if (server.exposure === 'codemode') {
           // Late discovery rebuilds Pi's registry and reactivates allowlisted
           // tools. Indirect tools must leave the current turn's scope intact.
@@ -402,20 +440,22 @@ export class McpInvoker {
     } catch { /* Ignore close errors on broken transport. */ }
   }
 
-  async call(toolName: string, args: unknown, signal: AbortSignal, importAttachment?: ImportAttachment | null): Promise<unknown> {
+  async call(toolName: string, args: unknown, signal: AbortSignal, importAttachment?: ImportAttachment | null,
+    workerCall?: WorkerCall): Promise<unknown> {
     if (this.closed) throw new Error('MCP invoker is closed');
     const match = /^mcp__([a-z0-9_-]+)__([a-zA-Z0-9_-]+)$/.exec(toolName);
     if (!match) throw new Error(`Invalid MCP tool name "${toolName}"`);
     const [, serverName, remoteTool] = match;
     const spec = this.specs.get(serverName!);
     if (!spec) throw new Error(`MCP server "${serverName}" is not configured`);
-    const call = prepareMcpCall(toolName, args);
+    const call = prepareMcpCall(toolName, args, workerCall);
     if (call.result) return call.result;
     const callSignal = AbortSignal.any([signal, AbortSignal.timeout(spec.timeoutMs)]);
     const runOnce = async (requestSignal = callSignal) => {
       const handle = this.connect(spec);
       const { client } = await handle;
       requestSignal.throwIfAborted();
+      if ('hook' in call) call.hook?.check?.();
       // The SDK keeps its abort listener after a response. Stop forwarding
       // the deadline and caller cancellation as soon as this request settles.
       const request = new AbortController();
@@ -430,6 +470,7 @@ export class McpInvoker {
           { signal: request.signal, timeout: 2 * spec.timeoutMs },
         );
         const { _meta: _ignored, ...rest } = raw as Record<string, unknown>;
+        if ('hook' in call) observeWorker(call.hook, rest);
         return rest;
       } catch (error) {
         const local = emailTransferError();

@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { Turn } from './contract.js';
 import { abortable } from './episodes.js';
 import type { McpInvoker } from './mcp.js';
-import { workerEnvelopeData } from './turn.js';
+import { returnEnvelopeData } from './turn.js';
 import type { WorkerReturn } from './worker-events.js';
 
 type Reader = Pick<McpInvoker, 'call' | 'hasServer'>;
@@ -68,7 +68,7 @@ async function fetchReport(event: WorkerReturn, reader: Reader, signal: AbortSig
       parts.push(report.finalText);
       if (!report.finalTextTruncated && report.nextFinalTextCursor == null) {
         if (end !== total) return { status: 'incomplete' };
-        const data = workerEnvelopeData({ ...event, payload: { ...payload,
+        const data = returnEnvelopeData({ ...event, payload: { ...payload,
           finalText: redact(parts.join('')), finalTextBytes: end, finalTextTruncated: false } });
         return { status: 'included', data };
       }
@@ -90,7 +90,7 @@ export function workerReport(turn: Turn, principal: string, reader: Reader, sign
   const event = turn.worker;
   if (!event || !turn.workerDelivery || event.principal !== principal || event.kind === 'ticket.interaction_required'
     || (event.payload.finalTextTruncated !== true && event.payload.payloadTruncated !== true)) return;
-  const original = workerEnvelopeData(event);
+  const original = returnEnvelopeData(event);
   let pending: Promise<Report> | undefined;
   return async (envelope: string, budget: number) => {
     pending ??= fetchReport(event, reader, signal, budget, redact);

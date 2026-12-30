@@ -11,6 +11,7 @@ import { extensionIdPattern, toolPatternRegex } from './extension-policy.js';
 import { defaultTimezone, localTimeFormatter, localTimeParts, nextCronOccurrence } from './cron.js';
 import { WorkerEvents, workerTicket } from './worker-events.js';
 import { SubagentStore } from './subagents.js';
+import { WorkContexts, type WorkLink } from './work-context.js';
 import { initializeFile } from './private-storage.js';
 
 const hourMs = 3_600_000;
@@ -276,6 +277,7 @@ export class AutomationStore {
   private readonly db: DatabaseSync;
   readonly workers: WorkerEvents;
   readonly subagents: SubagentStore;
+  readonly work: WorkContexts;
   private readonly shutdown = new AbortController();
   private readonly outboxListeners = new Set<(event: ProactiveEvent) => void>();
   private synthesize?: AudioProxy['synthesize'];
@@ -422,8 +424,9 @@ export class AutomationStore {
           `);
         });
       }
-      this.workers = new WorkerEvents(this.db);
+      this.workers = new WorkerEvents(this.db, now);
       this.subagents = new SubagentStore(this.db, now);
+      this.work = new WorkContexts(this.db, now);
       this.pruneExpiredAudio();
     } catch (error) {
       this.db.close();
@@ -767,7 +770,8 @@ export class AutomationStore {
       audio: Boolean(row.has_audio), deduped: true };
   }
 
-  async notify(principal: string, input: NotificationInput, parent: AbortSignal, subagentId?: string): Promise<NotificationReceipt> {
+  async notify(principal: string, input: NotificationInput, parent: AbortSignal, subagentId?: string,
+    completed?: WorkLink): Promise<NotificationReceipt> {
     const signal = AbortSignal.any([parent, this.signal]);
     signal.throwIfAborted();
     const { urgency, title, text, dedupeKey, dedupeWindowSeconds = 21_600 } = input;
@@ -787,6 +791,7 @@ export class AutomationStore {
       if (duplicate) return { duplicate };
       const policy = this.getPolicy(principal);
       const quiet = startedQuiet || mustBeQuiet(urgency, policy, now);
+      if (completed) check(this.work.markReported(principal, completed), 'Work already reported or changed.');
       if (subagentId) check(this.subagents.markNotified(principal, subagentId),
         'Notification unavailable or already sent for this subagent.');
       const speech = !quiet && (input.speakText !== undefined || policy.defaultSpeak) ? speechText : null;

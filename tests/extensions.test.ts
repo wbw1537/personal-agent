@@ -754,10 +754,10 @@ test('spawn_subagent allowedTools enforces hard runtime capability bounds and ba
     const text = plain(last?.content);
     if (last?.role !== 'user') {
       const toolTexts = body.messages.filter(m => m.role === 'tool').map(m => plain(m.content)).join('\n');
-      if (body.messages.some(m => m.role === 'user' && plain(m.content).includes('SCOPE_TEST_LIMITED'))) {
+      if (body.messages.some(m => m.role === 'user' && plain(m.content).includes('Task: SCOPE_TEST_LIMITED'))) {
         capturedSubagentToolResults = toolTexts;
       }
-      if (body.messages.some(m => m.role === 'user' && plain(m.content).includes('SCOPE_TEST_EMPTY'))) {
+      if (body.messages.some(m => m.role === 'user' && plain(m.content).includes('Task: SCOPE_TEST_EMPTY'))) {
         capturedEmptyAllowedResults = toolTexts;
       }
       return sseReply(res, body.model, 'done:' + toolTexts.slice(0, 200));
@@ -768,7 +768,6 @@ test('spawn_subagent allowedTools enforces hard runtime capability bounds and ba
           name: 'spawn_subagent',
           args: {
             task: 'SCOPE_TEST_LIMITED',
-            wait: true,
             notifyOnComplete: false,
             allowedTools: ['extension_manage'],
           },
@@ -777,7 +776,6 @@ test('spawn_subagent allowedTools enforces hard runtime capability bounds and ba
           name: 'spawn_subagent',
           args: {
             task: 'SCOPE_TEST_EMPTY',
-            wait: true,
             notifyOnComplete: false,
             allowedTools: [],
           },
@@ -819,6 +817,7 @@ test('spawn_subagent allowedTools enforces hard runtime capability bounds and ba
     version: 1, sessionId: 'main', text: 'SPAWN_SCOPED', request: 'chat', state: {},
   }, AbortSignal.timeout(10_000));
   assert.match(out.text, /done:/);
+  await waitFor(() => capturedSubagentToolResults && capturedEmptyAllowedResults);
   assert.match(capturedSubagentToolResults, /\[\]/, 'read-only extension_manage(list) succeeded');
   assert.match(capturedSubagentToolResults, /foreground-only/, 'background save rejected as foreground-only');
   assert.match(capturedSubagentToolResults, /not permitted by task allowedTools/, 'disallowed history_search blocked');

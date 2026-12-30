@@ -6,6 +6,7 @@ import { exactToolNamePattern } from './extension-policy.js';
 import { excerpt, subagentStatuses, type SubagentStore, type SubagentUsage } from './subagents.js';
 import { safePreview } from './tool-summary.js';
 import { internalTurn } from './turn.js';
+import type { WorkContexts, WorkLink } from './work-context.js';
 
 export function redactSubagentText(text: string, secrets: readonly string[], source: 'summary' | 'worker-report' = 'summary') {
   for (const key of secrets) if (key) text = text.replaceAll(key, '[redacted]');
@@ -28,7 +29,7 @@ export function redactSubagentText(text: string, secrets: readonly string[], sou
 // queued message counts as consumption. A steer can never start a new prompt.
 export class LiveSubagent {
   readonly controller = new AbortController();
-  private pending?: { id: string; envelope: string };
+  private pending?: { id: string; envelope: string; revision: number };
   private session?: AgentSession;
   private readonly tools = new Map<string, { name: string; start: number }>();
   private usage?: SubagentUsage;
@@ -36,7 +37,7 @@ export class LiveSubagent {
   truncated = false;
 
   constructor(private readonly store: SubagentStore, readonly principal: string, readonly id: string,
-    readonly redact: (text: string) => string) {}
+    readonly redact: (text: string) => string, readonly work?: WorkLink, private readonly contexts?: WorkContexts) {}
 
   close() {
     this.session = undefined;
@@ -45,11 +46,14 @@ export class LiveSubagent {
   async steer(text: string) {
     const session = this.session;
     if (!session?.isStreaming || this.controller.signal.aborted) return { error: 'not_streaming' };
+    const work = this.work && this.contexts?.get(this.principal, this.work.workId);
+    if (work?.paused || work?.reported) return { error: 'work_closed' };
+    const revision = work?.revision ?? 0;
     const id = randomUUID();
     const envelope = '<subagent_steer>\nParent clarification within the original task and permissions only.\n'
       + JSON.stringify({ id, text }).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e') + '\n</subagent_steer>';
-    if (!this.store.queueSteer(this.principal, this.id, id)) return { error: 'busy_or_finished' };
-    this.pending = { id, envelope };
+    if (!this.store.queueSteer(this.principal, this.id, id, this.redact(text), revision)) return { error: 'busy_or_finished' };
+    this.pending = { id, envelope, revision };
     try {
       const disposition = await session.steer(envelope);
       if (!this.pending) return { steerId: id, status: 'consumed' };
@@ -71,6 +75,7 @@ export class LiveSubagent {
         : event.message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('');
       if (this.pending && text === this.pending.envelope) {
         this.store.settleSteer(this.id, this.pending.id, true);
+        if (this.work) this.work.revision = this.pending.revision;
         this.pending = undefined;
       }
     }
@@ -102,10 +107,6 @@ export class LiveSubagent {
       this.store.activity(this.id, currentTool(), this.usage);
     }
   }
-
-  detach() {
-    this.store.activity(this.id, [...this.tools.values()].at(-1)?.name ?? null, this.usage, { type: 'wait_expired' });
-  }
 }
 
 const id = Type.String({ minLength: 1, maxLength: 64 });
@@ -121,7 +122,8 @@ export function subagentTools(store: SubagentStore, live: Map<string, LiveSubage
   }
   function allowed(readId?: string) {
     const turn = activeTurn();
-    return turn && !turn.trigger && (!internalTurn(turn) || (readId && turn.subagentReturn?.subagentId === readId));
+    return turn && !turn.trigger && (!internalTurn(turn) || (readId && (turn.subagentReturn?.subagentId === readId
+      || turn.subagentBatch?.some(event => event.subagentId === readId))));
   }
   const denied = () => result({ error: 'not_found' });
   return [

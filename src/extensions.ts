@@ -1,3 +1,4 @@
+import type { WorkerCall } from './mcp.js';
 import { addAbortListener } from 'node:events';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -39,7 +40,7 @@ function check(condition: unknown, message: string): asserts condition {
 
 export const forbiddenExtensionTools = new Set([
   'runtime', 'extension_manage', 'compact_context', 'render_a2ui', 'speak', 'update_state', 'spawn_subagent', 'codemode',
-  'subagent_list', 'subagent_get', 'subagent_events', 'subagent_cancel', 'subagent_steer', 'report_outcome',
+  'subagent_list', 'subagent_get', 'subagent_events', 'subagent_cancel', 'subagent_steer', 'report_outcome', 'subagent_verify', 'work_context',
 ]);
 
 const safeBuiltinExtensionTools = new Set([
@@ -788,6 +789,7 @@ export type ExtensionToolExecutor = (
   signal: AbortSignal,
   depth: number,
   outerAllowedTools?: readonly string[],
+  workerCall?: WorkerCall,
 ) => Promise<unknown>;
 
 export type ExtensionExecutionReport = {
@@ -872,6 +874,7 @@ export class ExtensionRuntime {
     version?: number;
     dryRun?: boolean;
     mockTools?: Record<string, unknown>;
+    workerCall?: WorkerCall;
     outerAllowedTools?: readonly string[];
     denyNotify?: boolean;
     timezone?: string;
@@ -1058,7 +1061,7 @@ export class ExtensionRuntime {
           return { ok: true, dryRun: true, intercepted: true, tool: toolName };
         }
         const combined = AbortSignal.any([options.signal, callSignal]);
-        return this.executeTool(options.principal, toolName, args, combined, depth + 1, effectiveAllowed);
+        return this.executeTool(options.principal, toolName, args, combined, depth + 1, effectiveAllowed, options.workerCall);
       },
     }));
 

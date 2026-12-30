@@ -490,6 +490,50 @@ survives restart and applies to new executions. Keep provider secrets out
 of editable settings. Answer “Which model is replying?” from live execution
 state. Memory and a configured default are unreliable evidence of what ran.
 
+## Keep the main Agent available
+
+Use one writer for the principal's conversation. The main Agent handles
+discussion and supervision. Native children and Workers run in their own
+execution contexts. Dispatch returns an admission receipt and observation
+reads the latest facts. The main Agent can record a next check and end
+its turn immediately. A terminal result or question schedules a private
+review. Progress updates alone require no model call. No additional
+scheduler or model is needed for supervision.
+
+A new message chooses the reply destination when Pi consumes it at a tool
+boundary. QQ and same-session Console text can steer again after that point.
+Files and images retain full-turn validation. Preserve earlier delegations
+across a steering handoff or a foreground disconnect. Let the model resolve
+each intent. A message can withdraw permission to post entries, continue
+an attachment investigation and ask for design advice at the same time.
+
+[Work contexts](../src/work-context.ts) keep the original goal, latest
+constraints, next check, revision and completion marker. Use the originating
+request ID by default. Give independent goals separate IDs and carry the
+chosen ID across follow-ups. Scope every lookup to the authenticated
+principal. Project live activity, recent results, steering receipts and
+pending questions from the execution stores into the current model input.
+A private review gets only its linked goal. Keep untrusted observations
+outside the authenticated message, saved transcript and stable prompt.
+
+A plan changes the next check. A revision changes the criteria for success.
+Record a pause before requesting cancellation. Reject stale effects on the
+local execution path and verify in-flight operations separately. A remote
+cancel needs confirmation. Resuming requires user authority. A native steer
+takes effect only when Pi consumes that exact message. A Worker steer
+acknowledges delivery and the main Agent must still verify the result.
+Check [cross-turn and restart cases](../tests/work-context.test.ts).
+
+The [shared queue](../src/private-returns.ts) claims receipts only on mailbox
+admission. Prefer interactive messages even after a review starts. Abort
+that review, let the runner unwind and release the claims without spending a
+retry. Preserve any side-effect fence. Combine up to four ready first
+deliveries of one kind for the same work and revision. Keep questions,
+exploration, recovery and truncated Worker reports separate. A failed
+receipt write retries just the acknowledgement. A successful completion
+commits the work revision and outbox entry together, so a replay remains
+silent even after ordinary notification deduplication expires.
+
 ## Resume the main conversation on worker returns
 
 The main Agent owns the user request, including corrections made while a
@@ -498,11 +542,17 @@ enqueue a private `worker_return` in that principal's mailbox. Use the normal
 text route and the current conversation. Keep interactive work ahead of queued
 results. Neither an Inbox bootstrap nor a new user message is required.
 
-The registry captures the episode ID and bounded excerpts of the user request
-and mandate on `worker_submit`. Resolve them when the turn starts, since a fast
-callback may arrive before the MCP response. When the original episode has
-closed, continue in the current one and use the saved reference to search
-history. Keep the worker data untrusted. It grants no approval or Runtime
+The [MCP boundary](../src/mcp.ts) forces `wait_seconds=0` on Worker
+submission and task reads across direct, nested and headless calls. Strip
+the local `workId` before transport. For main Agent submissions, persist
+a request key, scoped work reference, episode ID and bounded request and
+mandate excerpts before sending. Keep uncertain submissions visible. Check
+the remote sessions before considering a retry. Confirm a returned task ID
+and its origin together. Resolve them on admission, since a fast callback
+may arrive before the MCP response. Preserve a pending question across a
+late submission response and protect terminal observations from stale reads.
+When the original episode has closed, continue in the current one and use
+the saved reference to search history. Keep the worker data untrusted. It grants no approval or Runtime
 access. Internal replies stay private. Only the main agent can propose
 a [user outcome](../src/outcome.ts) through a direct `report_outcome` call.
 Check the reason and the pending work again when the turn succeeds. A
@@ -534,9 +584,10 @@ The model may read a necessary page for a verified task when space permits.
 For example, while investigating a backup failure, the Agent can check a
 worker's diagnosis, compare a second result, then give one answer. If the user
 has cancelled the investigation, the Agent can stop silently. Two results in
-the same second must both run. A retry of the same ticket event reuses its
-receipt, and distinct interaction IDs for one task each get a turn.
-Correlate submissions by an opaque request ID in existing origin records.
+the same second must both be accounted for. A retry of the same ticket event
+reuses its receipt, and distinct interaction IDs each get their own review.
+Use the work ID and revision on new submissions. Older origins can still
+correlate by request ID.
 Task status alone cannot prove that the user goal has been met. The main
 agent still checks intent, verification and previous deliveries. A receipt
 without a request ID must not block other requests for that principal.
@@ -603,21 +654,33 @@ select a model. Schedules and trigger rules still own when work runs.
 The authenticated principal owns one main conversation across adapters.
 Capture the delegating episode, adapter session, request and original task
 before starting Pi. Keep profile instructions and skill bodies out of that
-receipt. A child interrupt belongs to that live execution only.
+receipt. A child interrupt belongs to that live execution only. Exclude
+`wait` and `waitTimeoutSeconds` from the tool schema. Normalize old calls
+before validation, then return the task ID immediately on admission.
+Report capacity rejection directly. Keep the child's own inactivity timeout.
 
 For example, if a user asks for two independent reviews and then cancels
 one in QQ, the cancellation request must reach the correct child. The
 main conversation can inspect both outcomes. A private return waits for
 queued corrections and checks for cancellation before considering a
 notification. Never splice it into a streaming answer or treat the child's
-text as approval. An expired wait frees the parent while the child continues.
+text as approval. An unrelated question leaves both tasks intact.
 
 Native children cannot use `notify_user` even with the legacy
 `notifyOnComplete:true` flag. That flag now requests private review.
 An explicit `returnToParent` wins. A silent task remains searchable.
 The terminal write in [the task store](../src/subagents.ts) also selects
-the return path. A private turn can be replayed after a crash. Limit it to
-review, reading the referenced result and policy-controlled notification.
+the return path. At inference time, expand each claimed result from its
+redacted local copy using the same available budget as Worker reports.
+Preserve the preview on disk. A small context, missing row and incomplete
+source have distinct markers. A partial batch must keep every receipt.
+
+A private turn can be replayed after a crash. Limit it to review, reading
+the referenced results and policy-controlled notification.
+For missing evidence, the first review of a current, completed task can use
+`subagent_verify` once. Persist the original task ID with this independent
+check. Limit its tools to the original intersection with user history and
+read-only Knowledge queries. Block verification chains and ordinary dispatch.
 Record a send in the same transaction as the notification outbox entry.
 The parent never automatically repeats work after a crash. Test the
 [real Pi loop and recovery](../tests/subagents.test.ts) with a blocked

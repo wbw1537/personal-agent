@@ -83,7 +83,8 @@ export class PrincipalMailbox {
     });
   }
 
-  submit(turn: Turn, signal: AbortSignal, priority: Priority = 'interactive', onEvent?: TurnEventListener, onStart?: () => void): Promise<Output> {
+  submit(turn: Turn, signal: AbortSignal, priority: Priority = 'interactive', onEvent?: TurnEventListener,
+    onStart?: () => void, onPreempt?: () => void): Promise<Output> {
     if (signal.aborted) return Promise.reject(abortError(signal));
     if (this.paused) return Promise.reject(new AgentTurnError('capacity'));
     const principal = this.principalId(turn);
@@ -103,11 +104,13 @@ export class PrincipalMailbox {
       };
       const job: Job = { execute, signal, priority, resolve: resolve as (output: unknown) => void, reject, onAbort: () => {
         const index = current.queue.indexOf(job);
+        // Never release a durable receipt while its runner can still execute tools.
+        if (index < 0 && job.onPreempt) return;
         if (index >= 0) current.queue.splice(index, 1);
         if (!current.active && !current.queue.length) this.lanes.delete(principal);
         reject(abortError(signal));
       } };
-      if (current.active && priority === 'interactive' && turn.interrupt) {
+      if (current.active?.priority === 'interactive' && priority === 'interactive' && turn.interrupt) {
         const steered = this.run.steer?.(turn, signal, onEvent);
         if (steered) {
           signal.addEventListener('abort', job.onAbort, { once: true });
@@ -119,6 +122,9 @@ export class PrincipalMailbox {
       if (current.queue.length >= limit) {
         reject(new AgentTurnError('capacity'));
         return;
+      }
+      if (priority === 'background' && onPreempt) {
+        job.onPreempt = () => { if (current.active === job) onPreempt(); };
       }
       signal.addEventListener('abort', job.onAbort, { once: true });
       current.queue.push(job);

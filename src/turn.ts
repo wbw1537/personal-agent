@@ -5,8 +5,8 @@ import type { AttachmentReceipt, FileRef } from './turn-files.js';
 
 export { resolveReplyModes } from './output-formats.js';
 
-export function workerEnvelopeData(worker: NonNullable<Turn['worker']>) {
-  return JSON.stringify(worker).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
+export function returnEnvelopeData(event: object) {
+  return JSON.stringify(event).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
 }
 
 export type TurnErrorCategory = 'model_error' | 'timeout' | 'aborted' | 'capacity' | 'empty_turn';
@@ -139,15 +139,13 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
     ].join(' '),
     ...(turn.a2uiAction ? formatA2uiAction(turn.a2uiAction) : []),
     '</turn_meta>',
-    ...(child ? [
+    ...(child ? [child, ...turn.subagentBatch ?? []].flatMap(event => [
       '<untrusted_subagent_result>',
-      JSON.stringify(child).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e'),
+      returnEnvelopeData(event),
       '</untrusted_subagent_result>',
-    ] : worker ? [
-      '<untrusted_worker_event>',
-      workerEnvelopeData(worker),
-      '</untrusted_worker_event>',
-    ] : [turn.text]),
+    ]) : worker ? [worker, ...(turn.workerBatch ?? []).map(item => item.event)].flatMap(event => [
+      '<untrusted_worker_event>', returnEnvelopeData(event), '</untrusted_worker_event>',
+    ]) : [turn.text]),
   ].join('\n');
 }
 
@@ -160,7 +158,6 @@ export function formatSubagentEnvelope(options: {
   selection?: string;
   thinkingLevel?: Turn['thinkingLevel'];
   contextBrief?: string;
-  synchronous?: boolean;
   timezone?: string;
   defaultTimezone?: string;
   allowedTools?: readonly string[];
@@ -205,9 +202,7 @@ export function formatSubagentEnvelope(options: {
   } else {
     lines.push(
       '<subagent_task>',
-      options.synchronous
-        ? 'You are running as a subagent awaited by the parent turn. Complete the task using available tools and output a concise, self-contained final summary directly for the parent to synthesize, without calling notify_user.'
-        : 'You are running asynchronously as a subagent. Complete the task using available tools and output a concise final summary for the main conversation log without calling notify_user.',
+      'You are running asynchronously as a subagent. Complete the task using available tools and output a concise final summary for the main conversation log without calling notify_user.',
       'Task: ' + options.task,
       '</subagent_task>',
     );

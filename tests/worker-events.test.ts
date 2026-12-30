@@ -121,3 +121,54 @@ test('old failed callbacks need explicit redelivery, old completed ones remain s
     assert.equal(db.prepare('SELECT count(*) AS n FROM ' + table).get()?.n, 500);
   }
 });
+
+test('interactive admission releases an active Worker review and preserves the effect fence on resume', async t => {
+  const { store, controller } = fixture(t);
+  const reviewing = Promise.withResolvers<void>();
+  const calls: Turn[] = [];
+  let active = 0;
+  const mailbox = new PrincipalMailbox(async (turn, signal) => {
+    assert.equal(++active, 1);
+    calls.push(turn);
+    if (calls.length === 1) {
+      store.markEffect(turn.workerDelivery!);
+      reviewing.resolve();
+      await new Promise(resolve => signal.addEventListener('abort', resolve));
+    }
+    active--;
+    return output;
+  });
+  const receive = startWorkerReturns(store, mailbox, controller.signal, 5000);
+  const receipt = receive(event);
+  await reviewing.promise;
+  await mailbox.submit({ version: 1, sessionId: 'web-console', principalId: 'owner', text: 'a question',
+    request: 'chat', state: {} }, AbortSignal.timeout(2000));
+  await until(() => !store.pending().length);
+  assert.deepEqual(calls.map(turn => turn.text), ['ticket.completed', 'a question', 'ticket.completed']);
+  assert.deepEqual(calls[2]?.workerDelivery, { id: receipt.eventId, attempt: 1, reviewOnly: true });
+  assert.equal(receive(event).decision, 'deduped');
+  assert.equal(store.receipts('owner', 'job')[0]!.attempts, 1);
+});
+
+test('same-work terminal callbacks share a review but keep distinct durable receipts and separate long reports', async t => {
+  const { store, start } = fixture(t);
+  const calls: Turn[] = [];
+  const receive = start(async turn => { calls.push(turn); return output; });
+  for (const id of ['job', 'second', 'report', 'other']) {
+    store.remember('owner', 'dev', id, { episodeId: 'chat', request: 'compare', mandate: 'check', requestId: id,
+      workId: id === 'other' ? 'different' : 'compare' });
+  }
+  const first = receive(event);
+  await Promise.resolve(); // separate I/O callbacks can run a microtask checkpoint
+  const second = receive(another);
+  receive({ ...event, payload: { ...event.payload, taskId: 'report', finalTextTruncated: true } });
+  receive({ ...event, payload: { ...event.payload, taskId: 'other' } });
+  await until(() => !store.pending().length);
+  assert.deepEqual(calls.map(item => item.worker?.payload.taskId), ['job', 'report', 'other']);
+  assert.equal(calls[0]?.workerDelivery?.id, first.eventId);
+  assert.equal(calls[0]?.workerBatch?.[0]?.delivery.id, second.eventId);
+  assert.equal(calls[0]?.workerBatch?.[0]?.event.origin?.workId, 'compare');
+  assert.match(formatTurnEnvelope(calls[0]!, 'owner'), /"taskId":"job"[\s\S]*"taskId":"second"/);
+  assert.equal(store.receipts('owner', 'second')[0]?.deliveryStatus, 'completed');
+  assert.equal(receive(another).decision, 'deduped');
+});
