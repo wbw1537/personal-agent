@@ -42,8 +42,9 @@ export const a2uiActionInput = z.strictObject({
 // 20 MiB decoded expands to ~26.67 MiB of base64 plus the turn envelope.
 export const maxTurnBodyBytes = 28 * 1024 * 1024;
 const fileName = z.string().refine(validFileName);
+export const attachmentId = z.uuidv4();
 export const fileRefs = z.array(z.strictObject({
-  id: z.uuidv4(), name: fileName, size: z.number().int().positive().max(maxImageBytes),
+  id: attachmentId, name: fileName, size: z.number().int().positive().max(maxImageBytes),
 })).min(1).max(maxImages);
 const turnFiles = z.array(z.strictObject({
   name: fileName, data: z.string().min(1).max(4 * Math.ceil(maxImageBytes / 3)),
@@ -53,6 +54,7 @@ const turnFiles = z.array(z.strictObject({
   return { id: randomUUID(), name, size: bytes.length, bytes };
 }));
 const turnImages = z.array(z.strictObject({
+  name: fileName.optional(),
   mimeType: z.enum(imageTypes),
   data: z.string().min(1).max(4 * Math.ceil(maxImageBytes / 3)),
 })).min(1).max(maxImages).refine(images => {
@@ -97,7 +99,7 @@ export const turnInput = z.strictObject({
   if (turn.files) {
     const bytes = turn.files.reduce((n, file) => n + file.size, 0)
       + (turn.images ?? []).reduce((n, image) => n + Buffer.byteLength(image.data, 'base64'), 0);
-    if (turn.sessionId !== 'web-console' || turn.request !== 'chat' || turn.interrupt || turn.a2uiAction
+    if (turn.request !== 'chat' || turn.interrupt || turn.a2uiAction
       || bytes > maxImageBytes || turn.files.length + (turn.images?.length ?? 0) > maxImages) {
       ctx.addIssue({ code: 'custom', message: 'Invalid attachments' });
       return z.NEVER;
@@ -154,6 +156,7 @@ export type Turn = z.infer<typeof turnInput> & {
   // Internal-only metadata. The strict HTTP turn schema never accepts this field.
   runtimeAccess?: boolean;
   consoleAccess?: boolean;
+  attachmentAccess?: boolean;
   worker?: import('./worker-events.js').WorkerReturn;
   workerDelivery?: import('./worker-events.js').WorkerDelivery;
   subagentReturn?: import('./subagents.js').SubagentReturn;

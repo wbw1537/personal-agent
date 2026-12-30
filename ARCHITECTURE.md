@@ -52,6 +52,7 @@ identifies the active Compose project and last accepted release.
 | Change | Contract owner | Check with |
 | --- | --- | --- |
 | Memory placement, recall, maintenance or recovery | [Personal Agent memory contract](docs/memory.md) and [model instructions](src/memory-prompts.ts) | [Sandbox workspace](src/sandbox.ts), [Knowledge MCP](src/mcp.ts), episode and history consumers |
+| Owner uploads and downloaded files | [Agent private originals](src/attachments.ts) and [binary sandbox import](sandbox/agent-sandbox/attachments.mjs) | [Channel access and recovery](docs/agent-design.md#owner-attachments-across-channels), [Pi tools](src/pi.ts) and [history](src/console-episodes.ts) |
 | Text, response streaming, model selection or channel routing | [Agent turn schema](src/contract.ts) and [HTTP handlers](src/http.ts) | HomeView's Agent client, AstrBot bridge, or the Web Console client in [web/src](web/src), depending on the changed fields |
 | Kiosk scenes and local state | [HomeView Surface protocol](https://github.com/wbw1537/homeview/blob/main/docs/PROTOCOL.md) | HomeView's parser, runtime and Vue client. The kiosk consumes Live XML and resolves its live bindings locally |
 | Reply presentation | [Output formats](src/output-formats.ts) and [Runtime preferences](README.md#runtime-output-formats) | Match the v1 adapter to its renderer. Use the same per-delivery selection for the [turn header](src/turn.ts), Runtime status and [A2UI execution](src/pi.ts). |

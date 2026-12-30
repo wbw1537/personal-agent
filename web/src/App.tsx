@@ -9,7 +9,7 @@ import { episodePage, HttpError, json, jsonPost, request, type A2uiActionMessage
 import { usesPlan, retainThinking, turnSelection, type Bootstrap, type ThinkingLevel } from './models.ts';
 import { Brand, clockFor, Composer, EpisodeSection, ModelPicker, MessageView, Notification } from './presentation.tsx';
 import type { Status } from './sse.ts';
-import { followTurn, requestId, stopTurn } from './turns.ts';
+import { followTurn, requestId, stopTurn, turnFailure } from './turns.ts';
 import { addNotification, followLatest, latestHistory, timeline, type Entry, type History } from './timeline.ts';
 import { useVoice } from './voice.ts';
 import { checkAttachments, isPhoto, readAttachment, turnAttachments, type Attachment } from './images.ts';
@@ -186,7 +186,7 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
         await Promise.all(page.pending.map(async id => {
           try {
             await followTurn(id, signal, event => {
-              if (event.type === 'error') setFeedback(event.category === 'aborted' ? '已停止' : '回复失败');
+              if (event.type === 'error') setFeedback(turnFailure(event));
             });
           } catch (error) {
             if (!signal.aborted) reportError(error, '连接已中断，请核对最后一条消息');
@@ -361,6 +361,11 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     const sequence = ++nextMessage.current;
     const id = requestId();
     const { signal } = lifetime.current;
+    function restoreDraft() {
+      if (a2uiAction || sequence !== nextMessage.current) return;
+      setComposer(current => current.text || current.items.length || current.reading
+        ? current : { text: draft, items: attachments, reading: false });
+    }
     streams.current.add(id);
     setActive(true);
     if (!a2uiAction) setComposer({ text: '', items: [], reading: false });
@@ -406,10 +411,8 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
             }));
             return;
           case 'error':
-            update(id, message => ({ ...finishTools(message), pending: false,
-              notice: event.message === 'chatgpt_limit' ? 'ChatGPT 额度受限，请查看用量或选择其他模型'
-                : event.category === 'capacity' ? '助手正忙，请稍后重试'
-                : event.category === 'aborted' ? '已停止' : event.category === 'timeout' ? '回复超时' : '回复失败' }));
+            if (event.message === 'attachment_unavailable') restoreDraft();
+            update(id, message => ({ ...finishTools(message), pending: false, notice: turnFailure(event) }));
             return;
         }
       }, payload);
@@ -426,10 +429,7 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
       const unavailable = error instanceof HttpError && (error.reason === 'ChatGPT unavailable'
         || (usesPlan(bootstrap, model) && [403, 503].includes(error.status)));
       const rejected = error instanceof HttpError && ([400, 413, 503].includes(error.status) || unavailable);
-      if (rejected && !a2uiAction && sequence === nextMessage.current) {
-        setComposer(current => current.text || current.items.length || current.reading
-          ? current : { text: draft, items: attachments, reading: false });
-      }
+      if (rejected) restoreDraft();
       const notice = unavailable ? 'ChatGPT 暂不可用，请稍后重试或刷新模型'
         : !rejected ? '无法确认回复，请查看历史记录'
         : error.status === 413 ? '消息过大，请缩小文件或分开发送'

@@ -51,13 +51,13 @@ function visibleText(text: string) {
   return text.trimStart().startsWith('<episode_bootstrap>') ? '' : text.trim();
 }
 
-function userTurn(id: string, timestamp: number, text: string): ConsoleTurn {
+function userTurn(id: string, timestamp: number, text: string, includeOriginals = false): ConsoleTurn {
   const { meta, text: message } = splitTurnEnvelope(text);
   const level = thinkingLevelInput.safeParse(meta.thinking_level);
   const model = meta.model_id ?? meta.model_alias;
-  const files = recordedFiles(meta.attachments);
+  const files = [...(recordedFiles(meta.attachments) ?? []), ...(includeOriginals ? recordedFiles(meta.image_originals) ?? [] : [])];
   return { id, timestamp, role: 'user', text: visibleText(message),
-    ...(files && { files }),
+    ...(files.length && { files }),
     ...(meta.image_count && { imageCount: Number(meta.image_count) }),
     ...(meta.source && { source: meta.source }), ...(model && { model }),
     ...(level.success && { thinkingLevel: level.data }) };
@@ -87,7 +87,8 @@ function transcriptTurns(entries: Transcript[]) {
 
 export const timeoutEntry = 'homeview-turn-timeout';
 
-function parseTurns(entries: readonly unknown[], episodeId: string, pending: boolean, pictures?: Map<string, Picture[]>) {
+function parseTurns(entries: readonly unknown[], episodeId: string, pending: boolean, pictures?: Map<string, Picture[]>,
+  includeOriginals = false) {
   const turns: ConsoleTurn[] = [];
   let reply: ConsoleTurn | undefined;
   let interruption: ConsoleTurn['interruption'];
@@ -145,7 +146,7 @@ function parseTurns(entries: readonly unknown[], episodeId: string, pending: boo
         flush();
         continue;
       }
-      const turn = userTurn(entry.id, timestamp, text);
+      const turn = userTurn(entry.id, timestamp, text, includeOriginals);
       if (turn.text) {
         if (turn.imageCount && turn.imageCount <= maxImages) {
           const images = blocks.flatMap(block => {
@@ -190,7 +191,7 @@ function parseTurns(entries: readonly unknown[], episodeId: string, pending: boo
 }
 
 export function branchFile(entries: readonly unknown[], episodeId: string, id: string) {
-  return parseTurns(entries, episodeId, false).flatMap(turn => turn.files ?? []).find(file => file.id === id);
+  return parseTurns(entries, episodeId, false, undefined, true).flatMap(turn => turn.files ?? []).find(file => file.id === id);
 }
 
 async function readEpisodeFile(directory: string, principal: string, episode: EpisodeRow) {
@@ -233,7 +234,7 @@ export function consoleEpisodeReader(memory: MemoryManager, bootstrap: ConsoleRe
       const episode = memory.readEpisode(principal, episodeId);
       if (!episode) return;
       const { entries } = await branch(principal, episode);
-      const visible = parseTurns(entries, episodeId, false);
+      const visible = parseTurns(entries, episodeId, false, undefined, true);
       const turns = visible.length ? visible : transcriptTurns(memory.readEpisodeTranscripts(principal, episodeId, 200));
       const file = turns.flatMap(turn => turn.files ?? []).find(file => file.id === fileId);
       if (file) return { name: file.name, bytes: await attachments.read(principal, file) };

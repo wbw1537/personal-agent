@@ -3,11 +3,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
+import { StreamableHttpTransport } from '@earendil-works/pi-mcp';
 import { createCodemodeExtension, createMcpExtension } from '@earendil-works/pi-coding-agent';
 import type { ExtensionFactory, LoadedMcpConfig, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { codemodeSection } from '@earendil-works/pi-codemode/discovery';
 import { credential } from './credentials.js';
 import { emailSummary, prepareEmailCall, scopeEmailTool } from './email-mcp.js';
+import { downloadEmailAttachment, emailFetch, emailTransferError, isEmailDownload } from './email-download.js';
+import type { ImportAttachment } from './attachments.js';
 
 const servers: readonly {
   name: string; url: string; token: string; file: string; timeoutEnv: string; defaultTimeout: number;
@@ -170,7 +173,7 @@ export function scopeMcpTool(server: string, definition: ToolDefinition) {
 export type WorkerSubmission = () => ((env: string, id: string, mandate: string) => void) | undefined;
 
 export function guardMcpTool(definition: ToolDefinition, activeSignal: () => AbortSignal | undefined,
-  limit?: McpLimiter, workerSubmission?: WorkerSubmission): ToolDefinition {
+  limit?: McpLimiter, workerSubmission?: WorkerSubmission, importAttachment?: ImportAttachment | null): ToolDefinition {
   return { ...definition, execute: async (...args) => {
     const turn = activeSignal();
     if (!turn || turn.aborted) throw new Error('Tool unavailable for this turn');
@@ -182,7 +185,16 @@ export function guardMcpTool(definition: ToolDefinition, activeSignal: () => Abo
     // Capture the delegating turn before a user can steer it. Both
     // direct and nested codemode calls pass through this registry.
     const remember = definition.name === 'mcp__codex__worker_submit' && workerSubmission?.();
-    const result = await (limit ? limit(combined, () => definition.execute(...args)) : definition.execute(...args));
+    const execute = async () => {
+      if (!isEmailDownload(definition.name, call.args)) return definition.execute(...args);
+      const saved = await downloadEmailAttachment(call.args, importAttachment, combined,
+        async signal => {
+          args[2] = signal;
+          return (await definition.execute(...args)).structuredContent;
+        });
+      return { content: saved.content, details: {}, structuredContent: saved };
+    };
+    const result = await (limit ? limit(combined, execute) : execute());
     if (remember) {
       try {
         const block = result.content.find(item => item.type === 'text');
@@ -220,7 +232,7 @@ export function homeviewMcpExtension(
   let declarations: string | undefined;
   let codemodeServerSection: string | null | undefined;
   return (activeSignal: () => AbortSignal | undefined,
-    workerSubmission?: WorkerSubmission): ExtensionFactory => async pi => {
+    workerSubmission?: WorkerSubmission, importAttachment?: ImportAttachment | null): ExtensionFactory => async pi => {
     if (codemode) {
       await createCodemodeExtension({ mode: 'on', models: false, inlineBudget: 0 })({
         ...pi,
@@ -264,6 +276,12 @@ export function homeviewMcpExtension(
 
     const nativeWaitMs = codemode && startupTools ? 0 : startupWaitMs;
     const native = createMcpExtension({ loadConfig: () => config, startupWaitMs: nativeWaitMs,
+      // These entries are the fixed HTTP bindings from loadMcpConfigFromEnv.
+      createTransport: ({ name, config: spec }, _cwd, authProvider) => {
+        if (spec.type !== 'http') throw Error('Unsupported built-in MCP transport');
+        return new StreamableHttpTransport({ url: spec.url, headers: builtinHeaders(spec.headers), authProvider,
+          ...(name === 'email' && { fetch: emailFetch }) });
+      },
       logPath: '/dev/null' });
     const direct = new Map<string, ToolDefinition>();
     let registered = false;
@@ -279,7 +297,7 @@ export function homeviewMcpExtension(
         if (tool.exposure === 'hidden') startupTools?.delete(tool.name);
         // Use the site's exposure when building the snapshot, independent of Pi's discovery state.
         else startupTools?.set(tool.name, { ...metadata, exposure: server.exposure });
-        const guarded = guardMcpTool(definition, activeSignal, server.limit, workerSubmission);
+        const guarded = guardMcpTool(definition, activeSignal, server.limit, workerSubmission, importAttachment);
         if (server.exposure === 'codemode') {
           // Late discovery rebuilds Pi's registry and reactivates allowlisted
           // tools. Indirect tools must leave the current turn's scope intact.
@@ -361,6 +379,7 @@ export class McpInvoker {
         const client = new Client({ name: 'homeview-agent-extensions', version: '0.1.0' });
         const transport = new StreamableHTTPClientTransport(new URL(spec.url), {
           requestInit: { headers: spec.headers },
+          ...(spec.name === 'email' && { fetch: emailFetch }),
         });
         await client.connect(transport);
         return { client, transport };
@@ -383,7 +402,7 @@ export class McpInvoker {
     } catch { /* Ignore close errors on broken transport. */ }
   }
 
-  async call(toolName: string, args: unknown, signal: AbortSignal): Promise<unknown> {
+  async call(toolName: string, args: unknown, signal: AbortSignal, importAttachment?: ImportAttachment | null): Promise<unknown> {
     if (this.closed) throw new Error('MCP invoker is closed');
     const match = /^mcp__([a-z0-9_-]+)__([a-zA-Z0-9_-]+)$/.exec(toolName);
     if (!match) throw new Error(`Invalid MCP tool name "${toolName}"`);
@@ -393,14 +412,14 @@ export class McpInvoker {
     const call = prepareMcpCall(toolName, args);
     if (call.result) return call.result;
     const callSignal = AbortSignal.any([signal, AbortSignal.timeout(spec.timeoutMs)]);
-    const runOnce = async () => {
+    const runOnce = async (requestSignal = callSignal) => {
       const handle = this.connect(spec);
       const { client } = await handle;
-      callSignal.throwIfAborted();
+      requestSignal.throwIfAborted();
       // The SDK keeps its abort listener after a response. Stop forwarding
       // the deadline and caller cancellation as soon as this request settles.
       const request = new AbortController();
-      const abort = addAbortListener(callSignal, () => request.abort(callSignal.reason));
+      const abort = addAbortListener(requestSignal, () => request.abort(requestSignal.reason));
       const started = performance.now();
       try {
         const raw = await client.callTool(
@@ -413,6 +432,8 @@ export class McpInvoker {
         const { _meta: _ignored, ...rest } = raw as Record<string, unknown>;
         return rest;
       } catch (error) {
+        const local = emailTransferError();
+        if (local) throw Error(local);
         // A server can also return RequestTimeout. Only the local deadline
         // isolates a request without closing the client on in-flight peers.
         if (!signal.aborted && callSignal.aborted && error instanceof McpError && error.code === ErrorCode.RequestTimeout)
@@ -423,7 +444,9 @@ export class McpInvoker {
         abort[Symbol.dispose]();
       }
     };
-    return spec.limit ? spec.limit(callSignal, runOnce) : runOnce();
+    const execute = isEmailDownload(toolName, call.args)
+      ? () => downloadEmailAttachment(call.args, importAttachment, callSignal, runOnce) : runOnce;
+    return spec.limit ? spec.limit(callSignal, execute) : execute();
   }
 
   async close() {

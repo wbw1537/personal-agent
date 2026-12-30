@@ -220,6 +220,17 @@ the account's Drafts folder. The Agent sets `draft: true` for all three
 actions, including calls from saved extensions. Review and send the draft
 in your mail client. Search, reading and mailbox management remain available.
 
+For an attachment, call `mcp__email__attachments` with `action: "list"`,
+the account, folder and message UID. Filter the results by filename and
+size, then use `action: "download"` with the exact filename for each
+selected file (up to 20 MiB each). The configured owner receives a receipt
+in `structuredContent` with the original ID, name, size and either
+`sandboxPath` or `sandboxError`. Process the file at the verified path
+with sandbox tools. The Agent keeps the original in the same private
+store as conversation uploads. Listing leaves the file on the mail server.
+The [attachment adapter](src/email-download.ts) consumes inline bytes
+before the response reaches Pi, codemode or a saved extension.
+
 To find a previous worker conversation, the Agent can call
 `mcp__codex__worker_sessions` with an environment, a short query such as
 `浏览器`, and an optional workspace alias. The Worker Orchestrator searches
@@ -298,7 +309,7 @@ and optional `a2ui` messages. A2UI v1.0 is the Agent’s dynamic UI protocol.
 `GET /healthz` indicates process readiness on the loopback address.
 
 A turn can include `images`, an ordered array of one to nine objects with
-`mimeType` and standard padded base64 `data`. Accepted types are PNG, JPEG,
+`mimeType`, standard padded base64 `data` and an optional original `name`. Accepted types are PNG, JPEG,
 GIF and WebP. Supply at most 20 MiB of decoded data in total and configure
 the private ingress for 28 MiB on this endpoint. Text-only turns retain the
 128 KiB request limit. A picture without a caption gets a short placeholder.
@@ -306,14 +317,36 @@ Pi normalizes attachments and stores them in the private session. The
 selected model must support images. The Agent rejects unsupported choices
 and stops if Pi omits an attachment. Image turns queue when a turn is active.
 
-An authenticated Console chat turn can also include `files`, an array
-of objects with `name` and padded base64 `data`. Pictures and files share
-the nine-item and 20 MiB budgets. Keep the private `.attachments` directory
-under the session root with the history backups. Installations with only
-a memory root use that directory instead. In-memory sessions use temporary
-storage. Files persist until removed by the operator. Monitor disk usage.
-The history API returns file IDs, names and sizes. The Console downloads
-originals via `GET /v1/console/files/{episodeId}/{fileId}`.
+An owner chat turn can also include `files`, an array of objects with
+`name` and padded base64 `data`. Pictures and files share the nine-item
+and 20 MiB budgets. Use a Console session or the trusted LAN ingress, as
+the sender-checked QQ bridge does. A service bearer alone permits image
+input but cannot upload documents or promote pictures to workspace files.
+The history API returns document IDs, names and sizes. The Console downloads
+originals via `GET /v1/console/files/{episodeId}/{fileId}` after a branch check.
+If private storage fails before inference, HTTP and SSE report
+`attachment_unavailable`. The Console restores the draft when the composer
+is still empty. Let the user decide when to send it again.
+
+All owner channels use the same [attachment store](src/attachments.ts).
+Back up the private `.attachments` directory under the session root with
+history, including the original picture bytes. Installations with only a
+memory root use that directory instead. In-memory sessions use temporary
+storage. With `HOMEVIEW_DEFAULT_PRINCIPAL` and the matching sandbox enabled,
+the Agent also copies each original directly to
+`/workspace/attachments/<id>/<safe-name>`. The owner's authorized Bash
+tools can process these copies across conversations. Other principals
+cannot use the owner's Bash workspace. Keep this volume private to one owner.
+Monitor disk usage and remove unwanted copies and originals separately.
+
+The model sees `sandboxPath` after verification, or `sandboxError` on
+failure. For an older upload on the active branch or an unavailable copy,
+use `read_attachment` with its ID and `sandbox=true`. Restore preserves edits
+and reports a conflict if the target differs. Move the edited copy aside
+before retrying. Omit `sandbox` to read bounded text from the private original.
+The sandbox includes `file`, `unzip`, Poppler and Python 3 with `openpyxl`.
+Inspect archive member paths, links and total expanded size before extracting.
+Preserve encrypted files. Keep passwords out of command arguments and logs.
 
 Clients can provide `originSurfaceId`, `inputMode`, `replyModes`, `principalId`,
 `timezone` and `interrupt` per turn. Clients that omit `replyModes` still

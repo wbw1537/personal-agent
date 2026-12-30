@@ -19,7 +19,7 @@ import { OrderedSpeechPipeline } from './speech-pipeline.js';
 import { defaultSubagentStallTimeoutMs, stallWatchdog } from './stall-watchdog.js';
 import { startWorkerReturns, workerEvent, workerTicket } from './worker-events.js';
 import { normalizeTrigger, startTriggers } from './triggers.js';
-import { abortError, AgentTurnError, ModelSelectionError, resolveReplyModes } from './turn.js';
+import { abortError, AgentTurnError, AttachmentStorageError, ModelSelectionError, resolveReplyModes } from './turn.js';
 
 function json(res: ServerResponse, status: number, data: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(data));
@@ -121,7 +121,8 @@ async function deliverTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn:
     console.error(JSON.stringify({ event: 'turn_error', category, status, durationMs: Math.round(performance.now() - started),
       principalId: mailbox.principalId(turn), ...(stream && { stream }) }));
     const limited = error instanceof AgentTurnError && error.detail === 'chatgpt_limit';
-    const message = category === 'capacity' ? 'Agent busy' : 'Agent model unavailable';
+    const message = error instanceof AttachmentStorageError ? 'attachment_unavailable'
+      : category === 'capacity' ? 'Agent busy' : 'Agent model unavailable';
     const failure = { category, message: limited ? 'chatgpt_limit' : message };
     if (stream) send('error', failure);
     else if (!res.destroyed) json(res, status, { error: message });
@@ -605,10 +606,11 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       if (!turn.images && !turn.files && Number(req.headers['content-length']) > maxBodyBytes) throw new Error('Invalid body size');
     }
     catch { return json(res, 400, { error: 'Invalid turn' }); }
-    if (turn.files && (!defaultPrincipalAuth || !run.console?.file)) return json(res, 403, { error: 'Console session required' });
+    if (turn.files && (!defaultPrincipalAuth || !run.console?.file)) return json(res, 403, { error: 'Authenticated upload required' });
     if (defaultPrincipalAuth) {
       if (turn.principalId && turn.principalId !== defaultPrincipal) return json(res, 403, { error: 'Forbidden' });
       turn.principalId = defaultPrincipal;
+      if (turn.request === 'chat') turn.attachmentAccess = true;
       if (turn.sessionId === 'web-console') turn.consoleAccess = true;
     }
     if (runtimeAccess) turn.runtimeAccess = true;

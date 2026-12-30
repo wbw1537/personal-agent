@@ -1,7 +1,7 @@
 import { imageTypes, maxImageBytes, maxImages } from '../../src/turn-images.ts';
 
 import { validFileName } from '../../src/turn-files.ts';
-export type Photo = { mimeType: typeof imageTypes[number]; data: string; size: number; preview: string };
+export type Photo = { name?: string; mimeType: typeof imageTypes[number]; data: string; size: number; preview: string };
 
 export function checkPhotos(current: Photo[], files: File[]) {
   if (current.length + files.length > maxImages) return `一次最多发送 ${maxImages} 张图片`;
@@ -31,11 +31,11 @@ export async function readAttachment(file: File): Promise<Attachment> {
   const context = canvas.getContext('2d');
   if (!context) throw new Error('Cannot preview image');
   context.drawImage(image, 0, 0, canvas.width, canvas.height);
-  return { mimeType, data: url.slice(url.indexOf(',') + 1), size: file.size, preview: canvas.toDataURL() };
+  return { name: file.name, mimeType, data: url.slice(url.indexOf(',') + 1), size: file.size, preview: canvas.toDataURL() };
 }
 
 export function turnPhotos(photos: Photo[]) {
-  return photos.length ? { images: photos.map(({ mimeType, data }) => ({ mimeType, data })) } : {};
+  return photos.length ? { images: photos.map(({ mimeType, data, name }) => ({ mimeType, data, ...(name && { name }) })) } : {};
 }
 
 type DocumentFile = { name: string; size: number; data: string; local: File };

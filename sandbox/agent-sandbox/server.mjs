@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { memoryRequest } from './memory.mjs';
+import { importAttachment } from './attachments.mjs';
 
 const maxBodyBytes = 128 * 1024;
 const maxOutputBytes = 64 * 1024;
@@ -108,17 +109,18 @@ export async function createSandboxServer({
     if (env[name]) childEnv[name] = childEnv[name.toLowerCase()] = env[name];
   }
   let running = 0;
-  let writingNote = false;
+  let writingWorkspace = false;
 
   const server = createServer({ requestTimeout: 10_000, headersTimeout: 5000, connectionsCheckingInterval: 1000 }, async (req, res) => {
     if (req.method === 'GET' && req.url === '/healthz') return send(res, 200, { status: 'ready' });
     const notes = req.url === '/v1/memory';
-    if (req.method !== 'POST' || (!notes && req.url !== '/v1/exec')) return send(res, 404, { error: 'Not found' });
+    const attachment = req.url === '/v1/attachments';
+    if (req.method !== 'POST' || (!notes && !attachment && req.url !== '/v1/exec')) return send(res, 404, { error: 'Not found' });
     if (!timingSafeEqual(digest(req.headers.authorization ?? ''), expected)) {
       res.setHeader('WWW-Authenticate', 'Bearer');
       return send(res, 401, { error: 'Unauthorized' });
     }
-    if (writingNote || running >= concurrency) return send(res, 429, { error: 'Sandbox busy' });
+    if (writingWorkspace || running >= concurrency || (attachment && running)) return send(res, 429, { error: 'Sandbox busy' });
 
     running++;
     const controller = new AbortController();
@@ -126,6 +128,15 @@ export async function createSandboxServer({
     let cwd;
     let writing = false;
     try {
+      if (attachment) {
+        writing = writingWorkspace = true;
+        try {
+          return send(res, 200, await importAttachment(workspace, req, controller.signal));
+        } catch (error) {
+          res.setHeader('Connection', 'close');
+          return send(res, error.code === 'EEXIST' ? 409 : 400, { error: 'Attachment import failed' });
+        }
+      }
       let input;
       try {
         input = await readInput(req);
@@ -142,7 +153,7 @@ export async function createSandboxServer({
         // Do not race shell commands or another writer between revision check and rename.
         if (input?.op === 'write') {
           if (running > 1) return send(res, 429, { error: 'Sandbox busy' });
-          writing = writingNote = true;
+          writing = writingWorkspace = true;
         }
         try {
           return send(res, 200, await memoryRequest(workspace, input, controller.signal));
@@ -156,7 +167,7 @@ export async function createSandboxServer({
     } catch {
       send(res, 500, { error: 'Sandbox execution failed' });
     } finally {
-      if (writing) writingNote = false;
+      if (writing) writingWorkspace = false;
       running--;
       await cwd?.directory.close().catch(() => {});
     }

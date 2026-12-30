@@ -462,13 +462,14 @@ test('QQ picture and completed tools survive an idle inference and Console follo
     HOMEVIEW_PI_SESSION_DIR: join(root, 'sessions'), HOMEVIEW_MEMORY_DIR: join(root, 'memory'),
     HOMEVIEW_DEFAULT_PRINCIPAL: 'owner' }, [5, 10, 15], 750);
   const bearer = 'synthetic-test-agent-token';
-  const server = agentServer(run, bearer);
+  const origin = 'https://console.test';
+  const server = agentServer(run, bearer, undefined, { allowedOrigins: origin, consoleAuthMode: 'trusted-lan' });
   t.after(async () => { server.close(); await run.close?.(); });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  const post = (body: object) => local('http://127.0.0.1:' + address.port + '/v1/turn', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + bearer,
+  const post = (body: object, trusted = false) => local('http://127.0.0.1:' + address.port + '/v1/turn', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...(trusted ? { Origin: origin } : { Authorization: 'Bearer ' + bearer }),
       Accept: 'text/event-stream' }, body: JSON.stringify({ version: 1, sessionId: 'astrbot-qq',
       request: 'chat', principalId: 'owner', replyModes: ['text'], ...body }),
   });
@@ -500,15 +501,23 @@ test('QQ picture and completed tools survive an idle inference and Console follo
   }
   assert.deepEqual(requests[2].input.filter((i: any) => i.role === 'assistant').map((i: any) => i.phase),
     ['commentary', 'commentary', 'final_answer']);
+  assert.doesNotMatch(JSON.stringify(requests[2].input), /image_originals:/);
   const consolePhoto = await post({ sessionId: 'web-console', originSurfaceId: 'web-console',
-    text: '两张图', images: [...images, ...images] });
+    text: '两张图', images: [{ ...images[0], name: '原图.png' }, ...images] }, true);
   assert.match(await consolePhoto.text(), /event: done/);
   const latest = requests.at(-1).input.filter((item: any) => item.role === 'user').at(-1);
   assert.equal(latest.content.filter((part: any) => part.type === 'input_image').length, 2);
+  const envelope = latest.content.find((part: any) => part.type === 'input_text').text;
+  const originals = JSON.parse(envelope.match(/^image_originals: (.+)$/m)![1]!);
+  assert.deepEqual(originals.map((ref: any) => ref.name), ['原图.png', 'image-2.png']);
+  assert.doesNotMatch(envelope, /^attachments: /m);
   const page = await run.console!.episodes('owner', 1, null);
   const photoTurn = page.episodes[0]?.turns.find(turn => turn.text === '两张图');
   assert.equal(photoTurn?.imageCount, 2);
   assert.equal(photoTurn?.previews?.length, 2);
+  assert.equal(photoTurn?.files, undefined);
+  const original = await run.console!.file!('owner', page.episodes[0]!.episode_id, originals[0].id);
+  assert.equal(original!.bytes.toString('base64'), data);
   const qqPhoto = page.episodes[0]?.turns.find(turn => turn.imageCount === 1);
   assert.equal(qqPhoto?.previews?.length, 1);
   const get = (path: string, authenticated = true) => local('http://127.0.0.1:' + address.port + path, {

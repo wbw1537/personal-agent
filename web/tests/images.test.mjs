@@ -16,10 +16,13 @@ test('picker, paste and drop enforce limits across batches before reading files'
   assert.match(checkPhotos([], [{ type: 'image/jpeg', size: 0 }]), /为空/);
 });
 
-test('only ordered image bytes and MIME types go on the wire, and text has no images field', () => {
+test('ordered image bytes, MIME types and optional original names go on the wire', () => {
   assert.deepEqual(turnPhotos([]), {});
   assert.deepEqual(turnPhotos([first, second]), {
     images: [{ mimeType: 'image/png', data: first.data }, { mimeType: 'image/jpeg', data: second.data }],
+  });
+  assert.deepEqual(turnPhotos([{ ...first, name: '照片.png' }]), {
+    images: [{ mimeType: 'image/png', data: first.data, name: '照片.png' }],
   });
 });
 

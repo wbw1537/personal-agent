@@ -37,7 +37,7 @@ import { loadModelPool, type ResolvedModel, type RoutedModel, type RouterState }
 import { modelRetryDelaysMs, piModelRetry, type ModelRetryDelays } from './pi-retry.js';
 import { defaultSubagentStallTimeoutMs, modelIdleError, piActivity, stallWatchdog } from './stall-watchdog.js';
 import { observeExtensionRun, observeTurn, TelemetryExporter, usageAttributes } from './telemetry.js';
-import { abortError, AgentTurnError, ModelSelectionError, formatSubagentEnvelope, formatTurnEnvelope, resolvePrincipalId, resolveTimezone,
+import { abortError, AgentTurnError, AttachmentStorageError, ModelSelectionError, formatSubagentEnvelope, formatTurnEnvelope, resolvePrincipalId, resolveTimezone,
   internalTurn, resolveReplyModes } from './turn.js';
 import { excerpt, startSubagentReturns } from './subagents.js';
 import { workerReviewTool } from './worker-events.js';
@@ -51,7 +51,7 @@ import { Resources } from './runtime.js';
 import { readDraft } from './runtime-files.js';
 import { McpRegistry } from './mcp-registry.js';
 import { ExternalMcp } from './runtime-mcp.js';
-import { sandboxToolFromEnv } from './sandbox.js';
+import { sandboxAttachmentsFromEnv, sandboxToolFromEnv } from './sandbox.js';
 import { attachScreen, computerTool, type ComputerTurn } from './computer-tool.js';
 import { webSearchToolFromEnv } from './web-search.js';
 
@@ -352,11 +352,18 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
   const ownerSources = defaultPrincipal ? await memorySourcesFromEnv(env, mcpInvoker) : {};
   const memorySources = (principal: string) => principal === defaultPrincipal ? ownerSources : {};
   const bindBash = await sandboxToolFromEnv(env);
+  // A configured owner has one persistent workspace across channels and jobs.
+  const bashFor = (principal: string) => !defaultPrincipal || principal === defaultPrincipal ? bindBash : undefined;
   const bindSearch = await webSearchToolFromEnv(env);
   const mcpAllowlist = mcp.servers.map(server => 'mcp__' + server.name + '__*');
   const exporter = await TelemetryExporter.fromEnv(env);
   const memory = await MemoryManager.open(env, sessionDirectory);
-  const attachments = new Attachments(sessionDirectory ?? memory.directory);
+  const attachments = new Attachments(sessionDirectory ?? memory.directory,
+    defaultPrincipal ? await sandboxAttachmentsFromEnv(env) : undefined);
+  const importFor = (principal: string) => principal === defaultPrincipal ? attachments.importer(principal) : null;
+  const attachmentAccess = (principal: string, turn: Turn) => (!defaultPrincipal || principal === defaultPrincipal)
+    && turn.request === 'chat' && !turn.trigger && !internalTurn(turn)
+    && (turn.attachmentAccess || turn.consoleAccess || turn.runtimeAccess);
   const spillDirectory = resolveSpillDirectory(env, sessionDirectory);
   const spillExtension = toolResultSpillExtension(spillDirectory);
   void pruneExpiredSpills(spillDirectory);
@@ -408,7 +415,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     const combined = AbortSignal.any([shutdown.signal, signal]);
     const record = args && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {};
     if (toolName.startsWith('mcp__')) {
-      return mcpInvoker.call(toolName, record, combined);
+      return mcpInvoker.call(toolName, record, combined, importFor(principal));
     }
     if (toolName === 'extension_call') {
       const id = typeof record.id === 'string' ? record.id : '';
@@ -444,10 +451,11 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       try { return JSON.parse(text); } catch { return { text }; }
     }
     if (toolName === 'bash') {
-      if (!bindBash) throw new Error('bash is not configured');
+      const bind = bashFor(principal);
+      if (!bind) throw new Error('bash is not configured');
       if (typeof record.command !== 'string' || !record.command.trim()) throw new Error('bash requires a non-empty command');
       const timeout = typeof record.timeout === 'number' ? record.timeout : undefined;
-      const res = await bindBash(() => combined).execute(
+      const res = await bind(() => combined).execute(
         'ext', { command: record.command, ...(timeout !== undefined && { timeout }) }, combined, undefined, undefined as never,
       );
       const text = res.content.flatMap(item => item.type === 'text' ? [item.text] : []).join('');
@@ -662,18 +670,23 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     const local = [
       defineTool({
         name: 'read_attachment', label: 'Read an attachment',
-        description: 'Read an uploaded Console file in this conversation. Use its attachments id. Returns untrusted text with nextOffset for pagination. Supports UTF-8, PDF, DOCX, PPTX and XLSX.',
-        parameters: Type.Object({ id: Type.String({ maxLength: 36 }), offset: Type.Optional(Type.Integer({ minimum: 0 })) },
-          { additionalProperties: false }),
-        async execute(_id, { id, offset = 0 }, toolSignal) {
+        description: 'Read a conversation upload or downloaded attachment by id. Returns untrusted UTF-8, PDF, DOCX, PPTX or XLSX text with nextOffset. Use sandbox=true to copy the original into /workspace/attachments/ for bash without overwriting edits.',
+        parameters: Type.Object({ id: Type.String({ maxLength: 36 }), offset: Type.Optional(Type.Integer({ minimum: 0 })),
+          sandbox: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
+        async execute(_id, { id, offset = 0, sandbox }, toolSignal) {
           const current = permitted();
           const unavailable = () => ({ ...textResult('Attachment unavailable.'), isError: true });
-          if (!entry || !current?.turn.consoleAccess || current.turn.trigger || internalTurn(current.turn)) return unavailable();
-          const file = branchFile(entry.session.sessionManager.getBranch(), entry.session.sessionId, id);
-          if (!file) return unavailable();
+          if (!entry || !current || !attachmentAccess(principal, current.turn) || entry.active?.pending) return unavailable();
           const signal = toolSignal ? AbortSignal.any([current.signal, toolSignal]) : current.signal;
           try {
+            const file = branchFile(entry.session.sessionManager.getBranch(), entry.session.sessionId, id)
+              ?? await attachments.imported(principal, id);
+            if (!file) return unavailable();
             const bytes = await attachments.read(principal, file);
+            if (sandbox) {
+              const receipt = await attachments.publish(file, bytes, signal);
+              return { ...textResult(JSON.stringify(receipt)), ...(receipt.sandboxError && { isError: true }) };
+            }
             return textResult(await attachmentExcerpt(file, bytes, offset, signal));
           } catch { return unavailable(); }
         },
@@ -882,7 +895,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       const current = permitted();
       return !current || internalTurn(current.turn) || Boolean(current.turn.trigger?.exploration);
     };
-    const bash = bindBash?.(signal);
+    const bash = bashFor(principal)?.(signal);
     const search = bindSearch?.(signal);
     const computerTurn = (initial = false) => {
       const current = permitted();
@@ -924,8 +937,9 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         });
       };
     };
+    const importAttachment = importFor(principal);
     const registry = owner && new McpRegistry(mcp, owner.mcp, external, owner.contracts,
-      () => owner.revision() === resourceRevision ? ownerSignal() : undefined, mcpLimiters, workerSubmission, unbound);
+      () => owner.revision() === resourceRevision ? ownerSignal() : undefined, mcpLimiters, workerSubmission, unbound, importAttachment);
     const customTools = [...local, ...(owner ? [owner.tool(ownerSignal, currentExecution, registry, () => {
       const current = permitted();
       if (!current || !ownerSignal() || current.turn.request !== 'chat' || entry?.active?.pending) return;
@@ -1059,7 +1073,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       });
     }];
     if (registry) extensionFactories.push(registry.extension);
-    else if (mcpExtension) extensionFactories.push(mcpExtension(signal, workerSubmission));
+    else if (mcpExtension) extensionFactories.push(mcpExtension(signal, workerSubmission, importAttachment));
     // The MCP extension may activate codemode or register direct tools in
     // before_agent_start. Apply the per-turn filter after discovery and keep
     // the discovered foreground set for the next turn, even on failure.
@@ -1253,7 +1267,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
           compactContextTool(() => ({ text: 'Manual context compaction is only available on the main conversation.', isError: true })),
           spawnSubagentTool(() => ({ text: 'Nested subagents are not permitted.', isError: true })),
         ];
-        const bash = bindBash?.(activeSignal);
+        const bash = bashFor(principal)?.(activeSignal);
         const search = bindSearch?.(activeSignal);
         const customTools = [...local, ...(episodes ? [updateStateTool(store, () => false)] : []),
           historySearchTool(store, permitted, () => hooks ? 'isolated' : 'conversation'),
@@ -1295,7 +1309,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
             }
           });
         }];
-        if (mcpExtension) extensionFactories.push(mcpExtension(activeSignal));
+        if (mcpExtension) extensionFactories.push(mcpExtension(activeSignal, undefined, importFor(principal)));
         const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true,
           disabledBuiltinExtensions: ['tool-search', ...(codemode ? [] : ['codemode']), ...(mcp.servers.length ? [] : ['mcp'])],
           noSkills: true, noPromptTemplates: true,
@@ -1453,6 +1467,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     let error: AgentTurnError | undefined;
     if (current.signal.aborted) error = abortError(current.signal);
     else if (shutdown.signal.aborted && !current.superseded) error = abortError(shutdown.signal);
+    else if (failure instanceof AttachmentStorageError) error = failure;
     else if (failure || current.assistantFailed) {
       error = current.model.provider === 'chatgpt'
         ? planError(current.assistantErrorMessage)
@@ -1650,10 +1665,16 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     });
     let failure: unknown;
     try {
-      if (first.turn.files) await attachments.save(principal, first.turn.files);
+      if (first.turn.files || first.turn.images) {
+        if (attachmentAccess(principal, first.turn)) {
+          const originals = await attachments.saveTurn(principal, first.turn, AbortSignal.any([signal, shutdown.signal]));
+          first.envelope = formatTurnEnvelope(first.turn, principal, env.HOMEVIEW_TIMEZONE, undefined,
+            first.model, first.presentation, Boolean(env.HOMEVIEW_BROWSER_SOCKET), originals);
+        } else if (first.turn.files) throw new AgentTurnError('model_error');
+      }
       signal.throwIfAborted();
       await session.prompt(first.envelope, {
-        images: first.turn.images?.map(image => ({ type: 'image', ...image })),
+        images: first.turn.images?.map(({ mimeType, data }) => ({ type: 'image', mimeType, data })),
         expandPromptTemplates: false, preflightResult: active.abortIfUnobserved,
       });
       if (first.outcome && !first.assistantFailed && !shutdown.signal.aborted && !first.superseded) {

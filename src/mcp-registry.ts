@@ -9,6 +9,8 @@ import { builtinHeaders, guardMcpTool, mcpCallTimeout, scopeMcpTool, type McpLim
 import { callOnce, DiscoveryFailure, failure, scan } from './mcp-discovery.js';
 import { captureOffered, offeredSnapshot, type CaptureOffered } from './mcp-offered.js';
 import type { ExternalMcp, McpFile } from './runtime-mcp.js';
+import type { ImportAttachment } from './attachments.js';
+import { emailFetch, emailTransferError } from './email-download.js';
 
 type Candidate = {
   client: McpClient;
@@ -118,7 +120,7 @@ class Service {
 
   constructor(readonly source: Source, private contracts: McpContracts,
     private signal: () => AbortSignal | undefined, private limits: McpLimiterMap,
-    private worker?: WorkerSubmission) {}
+    private worker?: WorkerSubmission, private importAttachment?: ImportAttachment | null) {}
 
   private retire(generation?: Generation) {
     if (!generation) return;
@@ -189,6 +191,8 @@ class Service {
           const { content } = await limitMcpContent(await toMcpModelContent(id, result));
           return { content, details: {}, structuredContent: script as unknown as Awaited<ReturnType<ToolDefinition['execute']>>['structuredContent'], isError: result.isError };
         } catch (error) {
+          const local = emailTransferError();
+          if (local) throw Error(local);
           const problem = failure('call', error);
           if (!signal?.aborted && problem.phase === 'call' && problem.code === 'timeout') {
             if (this.active === generation) this.check();
@@ -206,7 +210,7 @@ class Service {
       },
     };
     const scoped = scopeMcpTool(id, definition);
-    return scoped && guardMcpTool(scoped, this.signal, this.limits.get(id), this.worker);
+    return scoped && guardMcpTool(scoped, this.signal, this.limits.get(id), this.worker, this.importAttachment);
   }
 
   private evaluate(connection: Candidate, action: Inspection) {
@@ -356,8 +360,9 @@ class Service {
 export class McpRegistry {
   private services = new Map<string, Service>();
   constructor(config: LoadedMcpConfig, external: ExternalMcp, file: McpFile | undefined, contracts: McpContracts,
-    private signal: () => AbortSignal | undefined, limits: McpLimiterMap, worker?: WorkerSubmission, unbound: string[] = []) {
-    const add = (source: Source) => this.services.set(source.id, new Service(source, contracts, signal, limits, worker));
+    private signal: () => AbortSignal | undefined, limits: McpLimiterMap, worker?: WorkerSubmission, unbound: string[] = [],
+    importAttachment?: ImportAttachment | null) {
+    const add = (source: Source) => this.services.set(source.id, new Service(source, contracts, signal, limits, worker, importAttachment));
     for (const id of unbound) {
       add({ id, kind: 'builtin', direct: id === 'ha', enabled: true, async open() {
         throw new DiscoveryFailure('binding', 'missing_credential');
@@ -367,7 +372,8 @@ export class McpRegistry {
       if (spec.type !== 'http') continue;
       add({ id, kind: 'builtin', direct: spec.exposure === 'direct', enabled: true, async open(signal, capture) {
         const headers = builtinHeaders(spec.headers);
-        const result = await scan({ url: spec.url, headers }, (spec.timeout ?? 30) * 1000, signal);
+        const result = await scan({ url: spec.url, headers, ...(id === 'email' && { fetch: emailFetch }) },
+          (spec.timeout ?? 30) * 1000, signal);
         if (capture) await captureOffered(capture, result, id, Object.values(headers).map(v => v.replace(/^Bearer /i, '')));
         return { client: result.client, selected: result.offered, stale: result.stale };
       } });

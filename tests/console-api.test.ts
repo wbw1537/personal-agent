@@ -17,6 +17,8 @@ import { consoleEpisodeReader, timeoutEntry } from '../src/console-episodes.js';
 import { ConsolePush } from '../src/console-push.js';
 import { generateRequestDetails, generateVAPIDKeys } from 'web-push';
 import { isBrowserCommand, toolSummary } from '../src/tool-summary.js';
+import { AgentTurnError } from '../src/turn.js';
+import { createSandboxServer } from '../sandbox/agent-sandbox/server.mjs';
 
 const token = 'homeview-console-test-token';
 const bearer = { Authorization: 'Bearer ' + token };
@@ -41,6 +43,7 @@ async function tempDir(t: TestContext) {
 type ModelRequest = {
   model: string; reasoning_effort?: string;
   messages: { role: string; content: string | { text: string }[] }[];
+  tools?: { function: { name: string } }[];
 };
 type ToolCall = { name: string; arguments: object };
 
@@ -842,7 +845,7 @@ test('Console files survive restart and stay out of history and the prompt until
   assert.equal((await postTurn(base, turn)).status, 403);
   for (const bad of [{ files: [{ ...file, name: '../file' }] }, { files: [{ ...file, name: 'a\nkind: trigger' }] },
     { files: [{ ...file, data: 'invalid' }] }, { files: Array(10).fill(file) }, { interrupt: true },
-    { sessionId: 'astrbot-qq' }, { consoleAccess: true }]) {
+    { request: 'temporary' }, { attachmentAccess: true }, { consoleAccess: true }]) {
     assert.equal((await postTurn(base, { ...turn, ...bad }, headers)).status, 400);
   }
   const reply = await postTurn(base, turn, headers);
@@ -866,4 +869,94 @@ test('Console files survive restart and stay out of history and the prompt until
   assert.match(downloaded.headers.get('cache-control')!, /no-store/);
   assert.equal(await downloaded.text(), secret);
   assert.equal((await stat(join(dir, '.attachments', principal, fileId))).mode & 0o777, 0o600);
+});
+
+test('trusted QQ uploads share the owner workspace and Console can restore a missing original by id', async t => {
+  const origin = 'https://console.test';
+  const headers = { Origin: origin };
+  const dir = await tempDir(t);
+  const workspace = await tempDir(t);
+  const sandboxToken = 'fixture-sandbox-token-without-secrets';
+  const sandbox = await listen(t, await createSandboxServer({ workspace, token: sandboxToken }));
+  const requests: ModelRequest[] = [];
+  let id = '';
+  const model = await modelFixture(t, (body, res) => {
+    requests.push(body);
+    if (id && body.messages.at(-1)?.role === 'user') {
+      return modelReply(res, body.model, undefined, { name: 'read_attachment', arguments: { id, sandbox: true } });
+    }
+    modelReply(res, body.model, 'ok');
+  });
+  const run = await piRunner({ HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'console-fixture',
+    HOMEVIEW_PI_BASE_URL: model, HOMEVIEW_PI_API_KEY: 'test', HOMEVIEW_PI_SESSION_DIR: dir,
+    HOMEVIEW_DEFAULT_PRINCIPAL: principal, HOMEVIEW_SANDBOX_URL: sandbox, HOMEVIEW_SANDBOX_TOKEN: sandboxToken });
+  t.after(() => run.close?.());
+  const base = await listen(t, agentServer(run, token, undefined, { defaultPrincipal: principal,
+    consoleAuthMode: 'trusted-lan', allowedOrigins: origin }));
+  const bytes = Buffer.from('binary\0fixture_content_72109');
+  const file = { name: '比对 12月.zip', data: bytes.toString('base64') };
+  const turn = { sessionId: 'astrbot-qq', originSurfaceId: 'astrbot-qq-official', files: [file] };
+  assert.equal((await postTurn(base, { ...turn, principalId: principal })).status, 403);
+  assert.equal((await postTurn(base, { ...turn, principalId: 'other' }, headers)).status, 403);
+  assert.equal((await postTurn(base, turn, headers)).status, 200);
+  const prompt = requests[0]!.messages.at(-1)!.content;
+  const text = typeof prompt === 'string' ? prompt : prompt[0]!.text;
+  id = JSON.parse(text.match(/^attachments: (.+)$/m)![1]!)[0].id;
+  const target = 'attachments/' + id + '/比对_12月.zip';
+  const path = join(workspace, target);
+  assert.ok(text.includes('/workspace/' + target));
+  assert.ok(!text.includes(file.data) && !text.includes(dir) && !text.includes(sandboxToken));
+  assert.deepEqual(await readFile(path), bytes);
+  assert.ok(requests[0]!.tools?.some(tool => tool.function.name === 'bash'));
+  await rm(path);
+  // Neither knowing the id nor a service token and a Console label grants private reads.
+  const restore = { sessionId: 'web-console', text: '取回文件' };
+  assert.equal((await postTurn(base, { ...restore, principalId: principal })).status, 200);
+  assert.match(JSON.stringify(requests.at(-1)!.messages.at(-1)), /Attachment unavailable/);
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+  assert.equal((await postTurn(base, { ...restore, principalId: 'other' })).status, 200);
+  assert.equal(requests.at(-1)!.tools?.some(tool => tool.function.name === 'bash'), false);
+  assert.match(JSON.stringify(requests.at(-1)!.messages.at(-1)), /Attachment unavailable/);
+  assert.equal((await postTurn(base, restore, headers)).status, 200);
+  assert.ok(JSON.stringify(requests.at(-1)!.messages.at(-1)).includes('/workspace/' + target));
+  assert.deepEqual(await readFile(path), bytes);
+  await writeFile(path, 'kept edits');
+  assert.equal((await postTurn(base, restore, headers)).status, 200);
+  assert.match(JSON.stringify(requests.at(-1)!.messages.at(-1)), /conflict/);
+  assert.equal(await readFile(path, 'utf8'), 'kept edits');
+  const page = await run.console!.episodes(principal, 1, null);
+  assert.deepEqual((await run.console!.file!(principal, page.episodes[0]!.episode_id, id))!.bytes, bytes);
+  assert.ok(!JSON.stringify(requests).includes('fixture_content_72109'));
+});
+
+test('only private attachment storage failures invite resubmission, before any model call', async t => {
+  const origin = 'https://console.test';
+  const dir = await tempDir(t);
+  const outside = await tempDir(t);
+  const link = join(dir, '.attachments');
+  await symlink(outside, link);
+  let calls = 0;
+  const model = await modelFixture(t, (body, res) => {
+    calls++;
+    modelReply(res, body.model, 'ok');
+  });
+  const run = await piRunner({ HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'console-fixture',
+    HOMEVIEW_PI_BASE_URL: model, HOMEVIEW_PI_API_KEY: 'test', HOMEVIEW_PI_SESSION_DIR: dir,
+    HOMEVIEW_DEFAULT_PRINCIPAL: principal });
+  t.after(() => run.close?.());
+  const base = await listen(t, agentServer(run, token, undefined, { defaultPrincipal: principal,
+    consoleAuthMode: 'trusted-lan', allowedOrigins: origin }));
+  const turn = { sessionId: 'web-console', files: [{ name: 'private.txt', data: 'YWJj' }] };
+  const response = await postTurn(base, turn, { Origin: origin });
+  assert.equal(response.status, 502);
+  assert.deepEqual(await response.json(), { error: 'attachment_unavailable' });
+  const stream = await postTurn(base, turn, { Origin: origin, Accept: 'text/event-stream' });
+  assert.deepEqual(sseEvents(await stream.text(), 'error'), [{ category: 'model_error', message: 'attachment_unavailable' }]);
+  assert.equal(calls, 0);
+  assert.deepEqual(await readdir(outside), []);
+  await rm(link);
+  assert.equal((await postTurn(base, turn, { Origin: origin })).status, 200);
+  assert.equal(calls, 1);
+  const other = await listen(t, agentServer(async () => { throw new AgentTurnError('model_error', 'attachment_unavailable'); }, token));
+  assert.deepEqual(await (await postTurn(other, {})).json(), { error: 'Agent model unavailable' });
 });

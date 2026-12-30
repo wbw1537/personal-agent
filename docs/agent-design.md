@@ -81,16 +81,44 @@ Recheck episode ownership and current branch visibility on each read.
 Keep image bytes out of the history JSON and use the count as a fallback
 for transcripts that no longer have picture blocks.
 
-Console file uploads and large pasted text follow the same explicit-send
-rule. Preserve original bytes in private files under server-generated
-IDs. Give the model escaped metadata in the envelope and let it request
-bounded text with `read_attachment`. For example, a 40,000-character log
-can be read in chunks while the user's question remains in the bubble.
-Only authenticated foreground Console turns can read files in the active
-branch. Downloading an older file checks episode ownership and visibility.
-Treat file text and names as untrusted input. Extract Office and PDF text
-in a separate process with a timeout and bounded output. Exercise upload,
-tool access, restart and download in the Console API fixture.
+### Owner attachments across channels
+
+Console files and large pastes follow the same explicit-send rule as
+pictures. The [HTTP ingress](../src/http.ts) admits uploads on owner chat
+turns authenticated by a Console session or the trusted LAN. A service
+bearer can still supply Pi images without creating workspace files.
+Neither a surface name nor a principal string grants access to private
+originals. The same owner can send a ZIP from QQ and inspect it in Console.
+
+Keep exact bytes under [server-generated IDs](../src/attachments.ts)
+before Pi normalizes a picture. Preserve the existing `attachments` field
+for documents and keep `image_originals` separate so history shows each
+picture once. Authenticate original downloads and check episode ownership
+and branch visibility. Foreground `read_attachment` looks up a visible
+upload on the current branch or a standalone download recorded privately
+for this owner. A 40,000-character log can be read in chunks while the
+question stays in the bubble. Office and PDF text extraction runs in a
+separate process with a timeout and bounded output.
+
+The [binary import](../sandbox/agent-sandbox/attachments.mjs) accepts up to
+20 MiB at a time over the authenticated sandbox connection. It excludes
+commands and other writers, verifies size and SHA-256, rejects links and
+publishes a file without overwriting an existing one. The Agent supplies a
+sanitized leaf beneath `/workspace/attachments/<id>/`. Display names and
+file contents remain untrusted. Only verified copies get a `sandboxPath`.
+Retry a rejected busy import briefly with the same ID and bytes. If the
+sandbox remains busy, is unavailable or runs an older release, keep the
+private original and report `sandboxError`. Use `read_attachment({id,sandbox:true})`
+to restore the copy without another email download.
+An identical file succeeds after a lost response. Preserve edits on conflict.
+
+The workspace persists across conversations. Only the configured owner's
+executions can use its Bash, including allowed child and extension calls.
+Without an explicit owner, skip publication to the shared sandbox. Keep
+private original reads scoped to authenticated foreground turns. Exercise
+cross-channel recovery, denial, restart and original download in the
+[Console API](../tests/console-api.test.ts) and link, checksum and conflict
+handling in the [sandbox tests](../tests/sandbox.test.ts).
 
 ## Resolve presentation per delivery
 
@@ -181,7 +209,7 @@ Web Push on successful final output to the originating Console session.
 Suppress it on supersession, cancellation and failure. Notification delivery
 can fail independently of saving the reply.
 
-## QQ progress and pictures
+## QQ progress and attachments
 
 A QQ stream once displayed only the first character of a pre-tool message
 while the Agent spent minutes using a browser. A follow-up screenshot then
@@ -191,9 +219,10 @@ reached AstrBot's independent conversation. These are separate decisions.
   before loading media. Explicit quotes and forwards stay outside the
   owner's history. Explain unsupported input in QQ. Never pass an attachment
   failure to the native LLM or silently submit only the caption.
-* For one sender, private chat and persona, collect text and pictures until
+* For one sender, private chat and persona, collect text, pictures and files until
   one second of quiet or three seconds from the first event. Keep their
-  order and image numbers. Voice travels separately.
+  order and attachment numbers. Fetch files only from approved QQ media
+  URLs in the original event. Voice travels separately.
 * After the Agent reports thinking or tool activity, the next text-only
   burst in that chat may steer. Each applied correction reopens steering.
   Keep earlier media ahead of later text. A queued status
@@ -212,7 +241,7 @@ reached AstrBot's independent conversation. These are separate decisions.
   one for the final and count a single typing notification conservatively.
   Attempt at most two distinct progress messages even on timeouts, since
   QQ may already have accepted the send.
-* Accept up to nine images totalling 20 MiB decoded per turn. The 28 MiB
+* Accept up to nine images and files totalling 20 MiB decoded per turn. The 28 MiB
   private turn body accommodates base64 and JSON. Keep the 128 KiB cap
   for text-only turns.
 * The Agent sends pictures as Pi image blocks in the same user turn. Model
@@ -375,6 +404,25 @@ Regression cases in [registry tests](../tests/mcp-registry.test.ts) and
 failed authorization and recovery, contract drift, restricted metadata,
 draining connections, revocation, actual direct and codemode declarations,
 Worker correlation and owner-to-bearer isolation.
+
+### Email attachments
+
+List metadata first and download only the selected originals. The built-in
+Email MCP sends `content_base64` and `file.blob` in structured data and
+mirrors both in text. A 381,192-byte file therefore contributes 2,033,024
+bytes before framing. Keep the normal MCP message budget. The
+[download adapter](../src/email-download.ts) strips these fields from the
+JSON or SSE stream, decodes only the structured body and validates the
+correlated response, filename and byte count before importing. Other
+tools and other servers retain their regular response handling.
+
+The managed catalog, native Pi and headless extension client all return
+the same receipt. File or storage errors stay local to the download and
+never replay it. Authentication failures retain the normal service policy.
+The [fixtures](../tests/email-download.test.ts) exercise both transports,
+split fields, overlapping calls, response limits, interrupted transfers and
+storage failures. The [Pi test](../tests/agent.test.ts) compares both
+copies against the original and checks what reached the next model call.
 
 ### Email drafts
 

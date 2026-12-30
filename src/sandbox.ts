@@ -1,8 +1,13 @@
+import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createBashToolDefinition, defineTool } from '@earendil-works/pi-coding-agent';
 import type { BashOperations } from '@earendil-works/pi-coding-agent';
 import { credential } from './credentials.js';
+import { abortable } from './episodes.js';
 import { readBoundedJson } from './remote-json.js';
+import type { AttachmentReceipt, FileRef } from './turn-files.js';
+import { maxImageBytes, maxImages } from './turn-images.js';
 
 type SandboxResult = { output: string; exitCode: number | null; truncated: boolean; timedOut: boolean };
 
@@ -61,7 +66,7 @@ export function sandboxBashOperations(url: URL, token: string): BashOperations {
   };
 }
 
-export async function sandboxEndpoint(env: NodeJS.ProcessEnv, endpoint: 'exec' | 'memory') {
+export async function sandboxEndpoint(env: NodeJS.ProcessEnv, endpoint: 'exec' | 'memory' | 'attachments') {
   if (!env.HOMEVIEW_SANDBOX_URL) return;
   const url = new URL(env.HOMEVIEW_SANDBOX_URL);
   if (url.username || url.password || /[?#]/.test(url.href)
@@ -72,6 +77,70 @@ export async function sandboxEndpoint(env: NodeJS.ProcessEnv, endpoint: 'exec' |
   if (!token || !/^[\x20-\x7e]{24,}$/.test(token)) throw new Error('Configure the Sandbox bearer token');
   url.pathname = url.pathname.replace(/\/$/, '') + '/v1/' + endpoint;
   return { url, token };
+}
+
+function workspaceName(name: string) {
+  const safe = name.normalize('NFKC').replace(/[^\p{L}\p{M}\p{N}_.-]+/gu, '_').replace(/^[.\p{M}-]+/u, '_');
+  if (Buffer.byteLength(safe) <= 255) return safe;
+  const extension = /\.[a-z0-9]{1,16}$/i.exec(safe)?.[0] ?? '';
+  return [...safe.slice(0, safe.length - extension.length)].slice(0, 59).join('') + extension;
+}
+
+export type SandboxAttachment = (file: FileRef, bytes: Buffer, signal: AbortSignal) => Promise<AttachmentReceipt>;
+
+export async function sandboxAttachmentsFromEnv(env: NodeJS.ProcessEnv): Promise<SandboxAttachment | undefined> {
+  const endpoint = await sandboxEndpoint(env, 'attachments');
+  if (!endpoint) return;
+  // The daemon excludes shell commands and other writers during publication.
+  // Serialize parallel downloads and include queueing in each request deadline.
+  let tail = Promise.resolve();
+  let pending = 0;
+  return async ({ id, name, size }, bytes, signal) => {
+    signal.throwIfAborted();
+    const ref = { id, name, size };
+    if (pending >= maxImages || size !== bytes.length || !size || size > maxImageBytes)
+      return { ...ref, sandboxError: 'unavailable' };
+    pending++;
+    const bound = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
+    const work = tail.then(async (): Promise<AttachmentReceipt> => {
+      bound.throwIfAborted();
+      const leaf = workspaceName(name);
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      const body = bytes.buffer instanceof ArrayBuffer
+        ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
+      const upload = () => fetch(endpoint.url, {
+        method: 'POST', redirect: 'error', signal: bound, body,
+        headers: { Authorization: 'Bearer ' + endpoint.token, 'Content-Type': 'application/octet-stream',
+          'X-Attachment-Id': id, 'X-Attachment-Name': encodeURIComponent(leaf), 'X-Attachment-SHA256': sha256 },
+      });
+      let response = await upload();
+      // Only "busy" is rejected before the daemon starts writing. Give a
+      // short running command time to finish without fetching the mail again.
+      for (const ms of [150, 350, 750, 1500]) {
+        if (response.status !== 429) break;
+        await response.body?.cancel();
+        await delay(ms, undefined, { signal: bound });
+        response = await upload();
+      }
+      if (!response.ok) {
+        await response.body?.cancel();
+        return { ...ref, sandboxError: response.status === 409 ? 'conflict' : 'unavailable' };
+      }
+      const ack = await readBoundedJson(response, 2048) as Record<string, unknown> | null;
+      if (ack?.id !== id || ack.name !== leaf || ack.size !== size || ack.sha256 !== sha256)
+        throw Error('Invalid attachment receipt');
+      return { ...ref, sandboxPath: '/workspace/attachments/' + id + '/' + leaf };
+    });
+    // A caller can leave immediately while queued. Release its slot only
+    // when the queue drains past this item so repeated stops stay bounded.
+    const release = () => { pending--; };
+    tail = work.then(release, release);
+    try { return await abortable(bound, () => work); }
+    catch {
+      signal.throwIfAborted();
+      return { ...ref, sandboxError: 'unavailable' };
+    }
+  };
 }
 
 export async function sandboxToolFromEnv(env: NodeJS.ProcessEnv) {

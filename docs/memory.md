@@ -21,6 +21,15 @@ it helps resume a conversation. A skill describes how to do a repeatable
 task. A schedule or rule owns timed actions. Neither a note nor a reminder
 in working state schedules execution.
 
+Owner uploads and standalone downloads are untrusted source material.
+Their [private originals](../src/attachments.ts) and editable copies under
+`/workspace/attachments/` stay outside Notes and graph ingestion. Import
+does not update core or working state. Preserve useful, verified facts or
+references only under the normal memory rules. History retains upload IDs
+and Pi's image blocks. Restore the private originals with Agent history
+and the editable copies with the owner's workspace. A permitted foreground
+turn can republish a missing copy by ID using `read_attachment`.
+
 ## When to retrieve
 
 In episode mode the [bootstrap](../src/episodes.ts) supplies core and working

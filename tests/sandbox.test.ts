@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { access, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
+import { importAttachment } from '../sandbox/agent-sandbox/attachments.mjs';
 import { createSandboxServer } from '../sandbox/agent-sandbox/server.mjs';
 import { memoryNotePath, memorySourcesFromEnv } from '../src/memory-sources.js';
-import { sandboxBashOperations, sandboxToolFromEnv } from '../src/sandbox.js';
+import { sandboxAttachmentsFromEnv, sandboxBashOperations, sandboxToolFromEnv } from '../src/sandbox.js';
 
 const token = 'fixture-sandbox-exec-token';
 
@@ -118,6 +120,150 @@ test('Sandbox bounds combined output and the Pi BashOperations adapter streams t
 
 const noGraph = { hasServer: () => false, call: async () => assert.fail('Unexpected MCP call') };
 const active = new AbortController().signal;
+
+test('Sandbox imports original binary files without shell interpolation, overwrites or duplicate copies', async t => {
+  const { base, workspace, exec } = await sandbox(t);
+  const publish = await sandboxAttachmentsFromEnv({ HOMEVIEW_SANDBOX_URL: base, HOMEVIEW_SANDBOX_TOKEN: token });
+  assert.ok(publish);
+  const bytes = randomBytes(160_001);
+  const file = { id: randomUUID(), name: '-报表 $(touch BAD) 12月.xlsx', size: bytes.length };
+  const copy = { ...file, id: randomUUID() };
+  const long = { ...file, id: randomUUID(), name: '账'.repeat(210) + '.zip' };
+  const [receipt, duplicate, shortened] = await Promise.all([file, copy, long].map(ref => publish(ref, bytes, active)));
+  const leaf = '_报表_touch_BAD_12月.xlsx';
+  const path = join(workspace, 'attachments', file.id, leaf);
+  assert.deepEqual(receipt, { ...file, sandboxPath: '/workspace/attachments/' + file.id + '/' + leaf });
+  assert.equal(duplicate!.sandboxPath, '/workspace/attachments/' + copy.id + '/' + leaf);
+  assert.match(shortened!.sandboxPath!, /账+\.zip$/);
+  assert.deepEqual(await readFile(path), bytes);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.equal((await stat(join(workspace, 'attachments'))).mode & 0o777, 0o700);
+  assert.equal((await stat(join(workspace, 'attachments', file.id))).mode & 0o777, 0o700);
+  const check = await (await exec({ command: 'sha256sum ' + receipt!.sandboxPath!.slice('/workspace/'.length) })).json();
+  assert.equal(check.output.split(' ')[0], createHash('sha256').update(bytes).digest('hex'));
+  await assert.rejects(access(join(workspace, 'BAD')), { code: 'ENOENT' });
+  assert.deepEqual(await publish(file, bytes, active), receipt);
+  const changed = randomBytes(bytes.length);
+  await writeFile(path, changed);
+  assert.deepEqual(await publish(file, bytes, active), { ...file, sandboxError: 'conflict' });
+  assert.deepEqual(await readFile(path), changed);
+  await rm(path);
+  assert.deepEqual(await publish(file, bytes, active), receipt);
+  await assert.rejects(publish(file, bytes, AbortSignal.abort()), { name: 'AbortError' });
+  assert.deepEqual((await readdir(join(workspace, 'attachments'))).sort(), [file.id, copy.id, long.id].sort());
+});
+
+test('Sandbox rejects untrusted attachment paths, links, bad digests and busy imports', async t => {
+  const { base, directory, workspace, exec } = await sandbox(t);
+  const root = join(workspace, 'attachments');
+  const id = randomUUID();
+  const body = 'fixture';
+  const post = (headers: Record<string, string> = {}) => fetch(base + '/v1/attachments', {
+    method: 'POST', body, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/octet-stream',
+      'X-Attachment-Id': id, 'X-Attachment-Name': 'safe.zip',
+      'X-Attachment-SHA256': createHash('sha256').update(body).digest('hex'), ...headers },
+  });
+  assert.equal((await post({ Authorization: '' })).status, 401);
+  assert.equal((await post({ 'Content-Type': 'text/plain' })).status, 400);
+  assert.equal((await post({ 'X-Attachment-Id': '../outside' })).status, 400);
+  for (const size of ['0', '20971521']) {
+    const request = { headers: { 'content-type': 'application/octet-stream', 'content-length': size, 'x-attachment-id': id,
+      'x-attachment-name': 'safe.zip', 'x-attachment-sha256': createHash('sha256').update(body).digest('hex') } };
+    await assert.rejects(importAttachment(workspace, request, active), /Invalid attachment/);
+  }
+  for (const leaf of ['../outside', '.hidden', '-flag', 'a\\b', 'a/b', '\n', 'x'.repeat(256), '$(touch BAD)']) {
+    assert.equal((await post({ 'X-Attachment-Name': encodeURIComponent(leaf) })).status, 400);
+  }
+  await symlink(directory, root);
+  assert.equal((await post()).status, 400);
+  await assert.rejects(access(join(directory, id)), { code: 'ENOENT' });
+  await rm(root);
+  assert.equal((await post({ 'X-Attachment-SHA256': '0'.repeat(64) })).status, 400);
+  assert.deepEqual(await readdir(root), []);
+  const folder = join(root, id);
+  const outside = join(directory, 'safe.zip');
+  await writeFile(outside, body, { mode: 0o600 });
+  await symlink(directory, folder);
+  assert.equal((await post()).status, 400);
+  await rm(folder);
+  await mkdir(folder, { mode: 0o700 });
+  const target = join(folder, 'safe.zip');
+  await symlink(outside, target);
+  assert.equal((await post()).ok, false);
+  await rm(target);
+  await link(outside, target);
+  assert.equal((await post()).status, 409);
+  assert.equal(await readFile(outside, 'utf8'), body);
+  await rm(target);
+  const shell = exec({ command: 'touch started; while [ ! -f done ]; do sleep 0.02; done', timeoutSeconds: 2 });
+  for (let i = 0; i < 50 && !await access(join(workspace, 'started')).then(() => true, () => false); i++) await wait(10);
+  assert.equal((await post()).status, 429);
+  await writeFile(join(workspace, 'done'), '');
+  assert.equal((await shell).status, 200);
+  assert.equal((await post()).status, 200);
+});
+
+test('only an explicit busy response retries a local copy, with the same id and cancellable delay', async t => {
+  const publish = await sandboxAttachmentsFromEnv({ HOMEVIEW_SANDBOX_URL: 'http://127.0.0.1:4183', HOMEVIEW_SANDBOX_TOKEN: token });
+  assert.ok(publish);
+  const bytes = Buffer.from('abc');
+  const file = { id: randomUUID(), name: 'data.dat', size: bytes.length };
+  const ack = { ...file, sha256: createHash('sha256').update(bytes).digest('hex') };
+  const statuses = [429, 200, 409, 401, 503, 429];
+  const waiting = Promise.withResolvers<void>();
+  const ids: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init: RequestInit) => {
+    ids.push(new Headers(init.headers).get('X-Attachment-Id')!);
+    const status = statuses.shift();
+    if (!statuses.length) waiting.resolve();
+    return Response.json(ack, { status });
+  });
+  assert.ok((await publish(file, bytes, active)).sandboxPath);
+  for (const error of ['conflict', 'unavailable', 'unavailable'])
+    assert.equal((await publish(file, bytes, active)).sandboxError, error);
+  const controller = new AbortController();
+  const cancelled = publish(file, bytes, controller.signal);
+  await waiting.promise;
+  controller.abort();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  assert.deepEqual(ids, Array(6).fill(file.id));
+});
+
+test('attachment publication bounds its queue, honors cancellation and accepts only verified receipts', { timeout: 3000 }, async t => {
+  const publish = await sandboxAttachmentsFromEnv({ HOMEVIEW_SANDBOX_URL: 'http://127.0.0.1:4183', HOMEVIEW_SANDBOX_TOKEN: token });
+  assert.ok(publish);
+  const bytes = Buffer.from('skip-abc').subarray(5);
+  const file = { id: randomUUID(), name: 'data.dat', size: bytes.length };
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const gate = Promise.withResolvers<Response>();
+  const calls: RequestInit[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init: RequestInit) => {
+    calls.push(init);
+    if (calls.length === 1) return gate.promise;
+    if (calls.length === 2) return Response.json({ ...file, sha256: digest, name: '../forged' });
+    if (calls.length === 3) return Response.json({ ...file, sha256: digest, extra: 'x'.repeat(2048) });
+    if (calls.length === 4) return Response.json({ ...file, sha256: digest, size: 2 });
+    return Response.json({ ...file, sha256: digest, sandboxPath: '/private/path' });
+  });
+  const blocked = publish(file, bytes, active);
+  const cancel = new AbortController();
+  const queued = Array.from({ length: 8 }, () => publish(file, bytes, cancel.signal));
+  cancel.abort();
+  for (const work of queued) await assert.rejects(work, { name: 'AbortError' });
+  const unavailable = { ...file, sandboxError: 'unavailable' };
+  assert.deepEqual(await publish(file, bytes, active), unavailable);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.redirect, 'error');
+  assert.deepEqual(Buffer.from(calls[0]!.body as Uint8Array), bytes);
+  gate.resolve(Response.json({ ...file, sha256: '0'.repeat(64) }));
+  assert.deepEqual(await blocked, unavailable);
+  await wait(0);
+  assert.deepEqual(await publish(file, bytes, active), unavailable);
+  assert.deepEqual(await publish(file, bytes, active), unavailable);
+  assert.deepEqual(await publish(file, bytes, active), unavailable);
+  assert.deepEqual(await publish(file, bytes, active), { ...file, sandboxPath: '/workspace/attachments/' + file.id + '/data.dat' });
+  assert.equal(calls.length, 5);
+});
 
 async function memorySandbox(t: TestContext) {
   const { base, workspace } = await sandbox(t);

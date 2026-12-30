@@ -4,6 +4,15 @@ import { readTurnEvents, type TurnEvent } from './sse.ts';
 type Result = Extract<TurnEvent, { type: 'done' | 'error' }>;
 const path = (id: string) => '/v1/console/turns/' + id;
 
+export function turnFailure(event: Extract<TurnEvent, { type: 'error' }>) {
+  if (event.message === 'attachment_unavailable') return '附件保存失败，请稍后重新发送';
+  if (event.message === 'chatgpt_limit') return 'ChatGPT 额度受限，请查看用量或选择其他模型';
+  if (event.category === 'capacity') return '助手正忙，请稍后重试';
+  if (event.category === 'aborted') return '已停止';
+  if (event.category === 'timeout') return '回复超时';
+  return '回复失败';
+}
+
 export function requestId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
 }

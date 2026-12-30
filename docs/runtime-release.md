@@ -7,10 +7,16 @@ each storage root.
 
 | Service | UID | Private state under the site | Credentials |
 | --- | --- | --- | --- |
-| personal-agent | 10001 | `data/agent` including SQLite, sessions, OAuth and Runtime state | `secrets/agent` |
-| agent-sandbox | 10003 | `data/workspace` including Markdown Notes | `secrets/sandbox` |
+| personal-agent | 10001 | `data/agent` including SQLite, sessions, private attachment originals, OAuth and Runtime state | `secrets/agent` |
+| agent-sandbox | 10003 | `data/workspace` including Markdown Notes and attachment copies | `secrets/sandbox` |
 | egress-proxy | 10004 | None | None |
 | knowledge-service | 10006 | `data/knowledge` including SQLite and `mutations.jsonl` | `secrets/knowledge` |
+
+Upgrade the Agent and sandbox together for authenticated binary imports.
+An older sandbox leaves originals in the Agent store with an unavailable
+copy status. After upgrading, use `read_attachment` with `sandbox=true` to
+restore a copy on demand. Retain the workspace for the same owner only.
+Keep the Agent store outside all sandbox mounts.
 
 ## Build an offline bundle
 

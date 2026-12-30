@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { followTurn, requestId, stopTurn } from '../src/turns.ts';
+import { followTurn, requestId, stopTurn, turnFailure } from '../src/turns.ts';
 
 function browser(t, fetch) {
   globalThis.document = new EventTarget();
@@ -8,6 +8,20 @@ function browser(t, fetch) {
   t.mock.method(globalThis, 'fetch', fetch);
   t.after(() => { delete globalThis.document; delete globalThis.window; });
 }
+
+test('live and recovered upload failures keep a fixed message and never display arbitrary error details', async t => {
+  const failure = { type: 'error', category: 'model_error', message: 'attachment_unavailable' };
+  const id = requestId();
+  browser(t, async url => url === '/v1/turn'
+    ? new Response('event: error\ndata: ' + JSON.stringify(failure) + '\n\n', { headers: { 'Content-Type': 'text/event-stream' } })
+    : Response.json(failure));
+  const notices = [];
+  for (const payload of [{ method: 'POST' }, undefined]) {
+    await followTurn(id, new AbortController().signal, event => notices.push(turnFailure(event)), payload);
+  }
+  assert.deepEqual(notices, ['附件保存失败，请稍后重新发送', '附件保存失败，请稍后重新发送']);
+  assert.equal(turnFailure({ ...failure, message: '/some/private/path' }), '回复失败');
+});
 
 test('missing SSE tail recovers final text and UI without resubmission', async t => {
   const id = requestId();

@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
+import { createSandboxServer } from '../sandbox/agent-sandbox/server.mjs';
 import { A2UI_BASIC_CATALOG_ID, type A2uiAgentMessage } from '../src/a2ui.js';
 import { turnInput } from '../src/contract.js';
 import { audioFromEnv } from '../src/audio.js';
@@ -544,6 +545,50 @@ test('hybrid MCP freezes the first catalog and prefix while late tools remain ca
     assert.doesNotMatch(sys, /<codemode>|mcp__codex__late_tool/);
     assert.equal(modelPrefix(request), modelPrefix(requests[0]!));
   }
+});
+
+test('native Pi codemode imports the email original into the owner sandbox without sending bytes to the model', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'mail-session-'));
+  const workspace = await mkdtemp(join(tmpdir(), 'mail-sandbox-'));
+  t.after(() => Promise.all([directory, workspace].map(dir => rm(dir, { recursive: true, force: true }))));
+  const sandbox = await createSandboxServer({ workspace, token });
+  const port = await listen(sandbox);
+  t.after(() => { sandbox.closeAllConnections(); sandbox.close(); });
+  const original = Buffer.alloc(381192, 87);
+  const args = { action: 'download', filename: '账单 1.zip', account: 'fixture', folder: 'INBOX', uid: 42 };
+  let calls = 0;
+  const email = await mcpFixture(t, 'email', server => {
+    server.registerTool('attachments', { inputSchema: { action: z.string(), filename: z.string(),
+      account: z.string(), folder: z.string(), uid: z.number() } }, params => {
+      calls++;
+      const body = { ...params, size: original.length, content_base64: original.toString('base64'),
+        file: { blob: original.toString('base64') } };
+      return { ...mcpText(JSON.stringify(body, null, 2)), structuredContent: body };
+    });
+  });
+  const requests: ModelRequest[] = [];
+  const model = createServer(async (req, res) => {
+    const request = await readJson(req) as ModelRequest;
+    requests.push(request);
+    if (requests.length > 1) return streamReply(res, 'done');
+    const code = 'return await tools.mcp__email__attachments(' + JSON.stringify(args) + ');';
+    streamReply(res, undefined, [{ name: 'codemode', args: { code } }]);
+  });
+  t.after(() => model.close());
+  const run = await piRunner({ ...modelEnv(await listen(model)), ...email.env, HOMEVIEW_MCP_EXPOSURE: 'hybrid',
+    HOMEVIEW_DEFAULT_PRINCIPAL: 'owner', HOMEVIEW_PI_SESSION_DIR: directory,
+    HOMEVIEW_SANDBOX_URL: 'http://127.0.0.1:' + port, HOMEVIEW_SANDBOX_TOKEN: token });
+  t.after(() => run.close?.());
+  await run({ ...turn, request: 'chat', principalId: 'owner' }, AbortSignal.timeout(10_000));
+  assert.equal(calls, 1);
+  assert.equal(requests.length, 2);
+  const output = plainText(requests[1]!.messages.at(-1)!.content);
+  assert.doesNotMatch(JSON.stringify(requests), /content_base64|V1dXV1dXV1dX/);
+  assert.match(output, /sandboxPath/);
+  const id = /\/workspace\/attachments\/([a-f0-9-]+)\/账单_1\.zip/.exec(output)?.[1];
+  assert.ok(id);
+  assert.deepEqual(await readFile(join(workspace, 'attachments', id, '账单_1.zip')), original);
+  assert.deepEqual(await readFile(join(directory, '.attachments', 'owner', id)), original);
 });
 
 test('codemode uses the same allowlist across nested MCP calls', async t => {
