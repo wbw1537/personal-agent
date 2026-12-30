@@ -491,27 +491,28 @@ test('hybrid MCP discovers Colab tools and executes list_runtimes from codemode'
   assert.match(plainText(requests[1]!.messages.at(-1)!.content), /Colab fixture runtime/);
 });
 
-test('hybrid MCP freezes the first catalog and prefix while late tools remain callable', async t => {
+test('hybrid MCP refreshes late tools at a boundary and each session sees its own current catalog', async t => {
   const gate = latch();
-  const slow = new McpServer({ name: 'slow', version: '1.0.0' });
-  slow.registerTool('late_tool', {}, () => mcpText('late'));
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => crypto.randomUUID(), enableJsonResponse: true });
-  await slow.connect(transport);
   let listed = false;
-  const hanging = createServer(async (req, res) => {
-    await gate.promise;
-    if (res.destroyed) return;
-    const body = req.method === 'POST' ? await readJson(req) : undefined;
-    await transport.handleRequest(req, res, body);
-    if (body?.method === 'tools/list') listed = true;
+  let haName = 'GetLiveContext';
+  const mcp = createServer(async (req, res) => {
+    if (req.method !== 'POST') return res.writeHead(405).end();
+    const slow = req.url === '/codex';
+    const direct = req.url === '/ha';
+    if (slow) await gate.promise;
+    const { method, id } = await readJson(req);
+    if (id === undefined) return res.writeHead(202).end();
+    const name = slow ? 'late_tool' : direct ? haName : 'startup_probe';
+    const result = method === 'initialize'
+      ? { protocolVersion: '2025-11-25', serverInfo: { name: 'local', version: '1' },
+        capabilities: { tools: {} }, instructions: 'Remote fixture instructions.' }
+      : method === 'tools/list' ? { tools: [{ name, inputSchema: { type: 'object' } }] }
+      : mcpText(slow ? 'late' : 'healthy fixture');
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    if (slow && method === 'tools/list') listed = true;
   });
-  t.after(async () => { gate.resolve(); await slow.close(); hanging.closeAllConnections(); hanging.close(); });
-  const ha = await mcpFixture(t, 'ha', server => {
-    server.registerTool('GetLiveContext', {}, () => mcpText('healthy fixture'));
-  });
-  const windmill = await mcpFixture(t, 'windmill', server => {
-    server.registerTool('startup_probe', {}, () => mcpText('startup probe fixture'));
-  });
+  t.after(() => { gate.resolve(); mcp.closeAllConnections(); mcp.close(); });
+  const base = 'http://127.0.0.1:' + await listen(mcp);
   const requests: ModelRequest[] = [];
   const model = createServer(async (req, res) => {
     const request = await readJson(req) as ModelRequest;
@@ -532,27 +533,34 @@ test('hybrid MCP freezes the first catalog and prefix while late tools remain ca
     streamReply(res, 'healthy');
   });
   t.after(() => model.close());
-  const run = await piRunner({ ...modelEnv(await listen(model)), ...ha.env, ...windmill.env,
-    HOMEVIEW_MCP_CODEX_URL: 'http://127.0.0.1:' + await listen(hanging) + '/mcp', HOMEVIEW_MCP_CODEX_TOKEN: 'fixture' });
+  const run = await piRunner({ ...modelEnv(await listen(model)),
+    HOMEVIEW_MCP_HA_URL: base + '/ha', HOMEVIEW_MCP_HA_TOKEN: 'fixture',
+    HOMEVIEW_MCP_WINDMILL_URL: base + '/windmill', HOMEVIEW_MCP_WINDMILL_TOKEN: 'fixture',
+    HOMEVIEW_MCP_CODEX_URL: base + '/codex', HOMEVIEW_MCP_CODEX_TOKEN: 'fixture' });
   t.after(() => run.close?.());
   assert.equal((await run(turn, AbortSignal.timeout(8000))).text, 'healthy');
   gate.resolve();
   for (let attempt = 0; attempt < 100 && !listed; attempt++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(listed, true, 'the previously hanging server completed discovery');
   assert.equal((await run({ ...turn, text: 'call late tool' }, AbortSignal.timeout(5000))).text, 'late tool available');
+  haName = 'FreshContext';
   assert.equal((await run({ ...turn, principalId: 'different', text: 'different principal' },
     AbortSignal.timeout(5000))).text, 'separate history');
   for (const request of requests) {
-    assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), [...staticTools, 'mcp__ha__GetLiveContext', 'codemode'].sort());
+    const nextSession = latestUser(request).endsWith('different principal');
+    const direct = nextSession ? 'mcp__ha__FreshContext' : 'mcp__ha__GetLiveContext';
+    assert.deepEqual(request.tools.map(tool => tool.function.name).sort(), [...staticTools, direct, 'codemode'].sort());
     const description = request.tools.find(tool => tool.function.name === 'codemode')!.function.description;
     assert.match(description, /mcp__windmill__startup_probe/);
-    assert.doesNotMatch(description, /mcp__ha__GetLiveContext|mcp__codex__late_tool/);
+    assert.doesNotMatch(description, /mcp__ha__/);
+    assert.equal(description.includes('mcp__codex__late_tool'), nextSession || latestUser(request).endsWith('call late tool'));
     const sys = request.messages.filter(message => message.role === 'system').map(message => plainText(message.content)).join('\n');
     assert.match(sys, /<mcp_instructions>\s*\[ha\]\s*Remote fixture instructions\.\s*<\/mcp_instructions>/);
     assert.match(sys, /<mcp_servers>[\s\S]*mcp__windmill \(codemode\): Remote fixture instructions\./);
     assert.doesNotMatch(sys, /<codemode>|mcp__codex__late_tool/);
-    assert.equal(modelPrefix(request), modelPrefix(requests[0]!));
   }
+  assert.equal(modelPrefix(requests[0]!), modelPrefix(requests[1]!));
+  assert.equal(modelPrefix(requests[2]!), modelPrefix(requests[3]!));
 });
 
 test('native Pi codemode imports the email original into the owner sandbox without sending bytes to the model', async t => {
@@ -1676,6 +1684,7 @@ test('owner resources reload in a live Pi episode, scoped external MCP in codemo
   t.after(async()=>{model.close();await run.close?.();await rm(dir,{recursive:true});});
   const resources=run.resources!;
   t.mock.method(resources.mcp as any,'connect',async()=>({
+    stale: () => false,
     offered:[{name:'read',description:'Read example',inputSchema:{type:'object',properties:{}}}],
     client:{close:async()=>{},callTool:async()=>{calls++;return {content:[{type:'text',text:'sample'}]};}},
   }));
@@ -2046,6 +2055,7 @@ test('owner MCP management updates direct and deferred Pi tools on the next turn
   t.mock.method(run.resources!.mcp as any, 'connect', async () => {
     docConnections++;
     return {
+      stale: () => false,
       offered: ['read', ...(docAvailable ? ['details'] : []), 'newTool'].map(name =>
         ({ name, inputSchema: { type: 'object' } })),
       client: { close: async () => {}, callTool: async () => mcpText('deferred-' + ++docCalls) },
@@ -2242,7 +2252,7 @@ test('owner offered discovery through HTTP, Pi and a site-bound paged MCP', asyn
   let expiredId: string;
   await t.test('offered lists eight names and exposes the six individual contracts only this turn', async t => {
     type Item = { id: string; name: string; blockedBy?: string; runtimeAllowed: boolean; callable: boolean };
-    const baseline = run.resources!.contracts.get('docs');
+    const revision = run.resources!.revision();
     const before = listed.length;
     const [text] = await ask([discover({ view: 'offered' })], raw => {
       if (!raw.startsWith('{')) return [];
@@ -2276,7 +2286,7 @@ test('owner offered discovery through HTTP, Pi and a site-bound paged MCP', asyn
       assert.deepEqual({ name, description, inputSchema, outputSchema }, contract(item.name));
     });
     assert.deepEqual(received, allowed);
-    assert.deepEqual(run.resources!.contracts.get('docs'), baseline);
+    assert.equal(run.resources!.revision(), revision);
     await ask([{ name: 'runtime', args: { action: 'mcp_status', server: 'docs' } }]);
     const log = await episodeLog();
     const receipts = log.trim().split('\n').map(line => JSON.parse(line).message)
@@ -2364,7 +2374,7 @@ test('owner offered discovery through HTTP, Pi and a site-bound paged MCP', asyn
   });
   await tracesReady();
   for (const name of restricted) assert(!JSON.stringify(traces.spans).includes(name));
-  await t.test('only an explicit Runtime publication adds tools to the same credential', async t => {
+  await t.test('an explicit Runtime selection stays restrictive until changed on the same credential', async t => {
     const original = await readFile(binding);
     const draft = { 'mcp.json': JSON.stringify({ servers: { docs: { credential: 'docs', tools: pages.flat() } } }) };
     t.mock.method(run.resources! as any, 'draft', async () => draft);
@@ -2379,6 +2389,29 @@ test('owner offered discovery through HTTP, Pi and a site-bound paged MCP', asyn
     assert.deepEqual(await readFile(binding), original);
     await tracesReady();
     assert(!JSON.stringify(traces.spans).includes(bearer));
+  });
+  await t.test('omitting tools follows the full server including additions and withdrawals without republishing', async () => {
+    const original = await readFile(binding);
+    const status = discover({ action: 'mcp_status' });
+    const draft = { 'mcp.json': JSON.stringify({ servers: { docs: { credential: 'docs' } } }) };
+    await run.resources!.submit('mcp.json', draft, AbortSignal.timeout(6000));
+    const revision = run.resources!.revision();
+    const start = JSON.parse((await ask([status]))[0]!);
+    assert.equal(start.configured, 'all');
+    assert.deepEqual(start.callable, pages.flat());
+    pages[0]![0] = 'new_status';
+    const changed = JSON.parse((await ask([discover()]))[0]!);
+    assert(!changed.callable.includes('status'));
+    assert(!changed.callable.includes('new_status'));
+    assert.deepEqual(changed.nextOwnerTurn, pages.flat());
+    const before = received.length;
+    const [fresh, withdrawn] = await ask([invoke('new_status'), invoke('status')]);
+    assert.match(fresh!, /upstream-new_status/);
+    assert.match(withdrawn!, /does not exist/);
+    assert.deepEqual(received.slice(before), ['new_status']);
+    assert.deepEqual(JSON.parse((await ask([status]))[0]!).callable, pages.flat());
+    assert.equal(run.resources!.revision(), revision);
+    assert.deepEqual(await readFile(binding), original);
   });
 });
 

@@ -38,8 +38,8 @@ test('a worker question leaves its task open, a genuine choice can reach the use
   const question = review('one', 'approval');
   assert.match(question.outcome.propose(completed)!, /pending/);
   assert.equal(question.outcome.propose(decision), undefined);
-  await question.outcome.commit(store.signal);
-  await question.outcome.commit(store.signal);
+  await question.outcome.commit(store.signal, 'current');
+  await question.outcome.commit(store.signal, 'current');
   assert.equal(store.latestOutboxSeq('owner'), 1);
   assert.equal(store.nextOutboxEvent('owner', 0)?.text, decision.text);
   question.finish();
@@ -49,10 +49,11 @@ test('a worker question leaves its task open, a genuine choice can reach the use
   partial.finish();
   const last = review('one');
   assert.equal(last.outcome.propose(completed), undefined);
-  await last.outcome.commit(store.signal);
+  await last.outcome.commit(store.signal, 'current');
   last.finish();
   assert.equal(store.latestOutboxSeq('owner'), 2);
   assert.equal(store.nextOutboxEvent('owner', 1)?.text, completed.text);
+  assert.deepEqual(store.episodeReplies('owner', 'current').map(row => row.text), [decision.text, completed.text]);
   assert.equal(store.latestOutboxSeq('another'), 0);
 });
 
@@ -67,8 +68,8 @@ test('exploration deduplicates replay of a review without silencing other review
     subagents.claim(id);
     const outcome = new Outcome(store, 'owner', { ...base, subagentReturn: event }, requestId);
     assert.equal(outcome.propose({ reason: 'finding', text: id }), undefined);
-    await outcome.commit(store.signal);
-    await outcome.commit(store.signal);
+    await outcome.commit(store.signal, 'explore');
+    await outcome.commit(store.signal, 'explore');
     subagents.ack(id, 'interrupted after notification');
     const retry = subagents.next('owner')!.event;
     subagents.claim(id);
@@ -79,6 +80,7 @@ test('exploration deduplicates replay of a review without silencing other review
   assert.equal(store.latestOutboxSeq('owner'), 2);
   assert.equal(store.nextOutboxEvent('owner', 0)?.text, 'network');
   assert.equal(store.nextOutboxEvent('owner', 1)?.text, 'storage');
+  assert.deepEqual(store.episodeReplies('owner', 'explore'), []);
 });
 
 test('a newly dispatched worker or child keeps an already proposed completion private', async t => {
@@ -116,8 +118,9 @@ test('recovery, continued execution, cancellation of the turn and foreground del
   assert.match(recovery.propose(decision)!, /private/i);
   assert.match(new Outcome(store, 'owner', base, requestId).propose(completed)!, /private/i);
   assert.equal(outcome.propose(completed), undefined);
-  await assert.rejects(outcome.commit(AbortSignal.abort()), { name: 'AbortError' });
+  await assert.rejects(outcome.commit(AbortSignal.abort(), 'current'), { name: 'AbortError' });
   outcome.continued = true;
-  await outcome.commit(store.signal);
+  await outcome.commit(store.signal, 'current');
   assert.equal(store.latestOutboxSeq('owner'), 0);
+  assert.deepEqual(store.episodeReplies('owner', 'current'), []);
 });

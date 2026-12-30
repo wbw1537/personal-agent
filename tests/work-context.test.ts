@@ -56,7 +56,16 @@ test('one work spans turns and executors, survives restart and cannot notify twi
   store.subagents.claim(event.subagentId);
   const close = new Outcome(store, 'owner', { ...base, subagentReturn: event }, 'request-a');
   assert.equal(close.propose(done), undefined);
-  await close.commit(store.signal);
+  const db = new DatabaseSync(join(dir, 'automation.sqlite3'));
+  try {
+    db.exec(`CREATE TRIGGER reject_reply BEFORE INSERT ON conversation_replies
+      BEGIN SELECT RAISE(ABORT, 'fixture cannot save reply'); END;`);
+    await assert.rejects(close.commit(store.signal, 'current'), /cannot save reply/);
+    assert.equal(store.work.get('owner', link.workId)?.reported, 0);
+    assert.equal(store.latestOutboxSeq('owner'), 0);
+    db.exec('DROP TRIGGER reject_reply');
+  } finally { db.close(); }
+  await close.commit(store.signal, 'current');
   assert.equal(store.work.get('owner', link.workId)?.reported, 1);
   assert.equal(store.latestOutboxSeq('owner'), 1);
   store.close();
@@ -69,6 +78,13 @@ test('one work spans turns and executors, survives restart and cannot notify twi
   assert.match(replay.propose(done)!, /private/i);
   await replay.commit(store.signal);
   assert.equal(store.latestOutboxSeq('owner'), 1);
+  const sent = store.nextOutboxEvent('owner', 0)!;
+  for (let i = 0; i < 200; i++) await store.notify('owner', { urgency: 'normal', text: 'alert' }, store.signal);
+  assert.equal(store.nextOutboxEvent('owner', 0)?.seq, 2);
+  assert.deepEqual(store.episodeReplies('owner', 'current').map(reply => [reply.id, reply.timestamp, reply.text]),
+    [[sent.id, Date.parse(sent.createdAt), done.text]]);
+  assert.deepEqual(store.episodeReplies('foreign', 'current'), []);
+  assert.deepEqual(store.episodeReplies('owner', 'chat'), []);
 });
 
 test('revocation beats staged completion, unconsumed steering and stale success cannot satisfy the new mandate', async t => {

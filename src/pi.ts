@@ -700,9 +700,9 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       '',
       'On explicit user request, edit the requested draft under /workspace/.agent/ with bash.',
       'Use runtime read for the live file, check then submit the relative path, then read it back. Submit and rollback publish immediately. New tools load on the next owner turn.',
-      'Never handle tokens. Preserve site credential references. For HTTPS use mcp.json {"servers":{"name":{"url":"https://example.org/mcp","tools":["read"],"auth":"bearer"}}}. Omit auth for public tools. The owner can enter tokens in the Console.',
-      'For external MCP tools change only the requested tools list in mcp.json. No token change is needed. After publication check callable next owner turn before claiming new tools work.',
-      'To inspect upstream MCP tools or diagnose hiddenCount or missing names, call runtime directly with action="mcp_discover", server and view="offered". Discovery grants no access.',
+      'Never handle tokens. Preserve site credential references. For HTTPS use mcp.json {"servers":{"name":{"url":"https://example.org/mcp","auth":"bearer"}}}. Omit auth for public tools. The owner can enter tokens in the Console.',
+      'MCP servers provide their current tools by default. An optional "tools":["read"] restricts that server to the named tools. Preserve explicit restrictions unless the owner asks to change them.',
+      'To inspect upstream MCP tools, call runtime directly with action="mcp_discover", server and view="offered". Check callable next owner turn after discovery or publication.',
       'Skills require name and description in YAML frontmatter. Load relevant SKILL.md instructions with runtime read.',
       'Role JSON requires description, instructions, allowedTools and optional model, thinking and skills. Use spawn_subagent with agent for a published role.',
       'Use runtime status for the current model and catalog. Read models.json before editing and preserve unrelated choices.',
@@ -959,7 +959,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
       }, redact)(action, args, selected);
     };
     const importAttachment = importFor(principal);
-    const registry = owner && new McpRegistry(mcp, owner.mcp, external, owner.contracts,
+    const registry = owner && new McpRegistry(mcp, owner.mcp, external,
       () => owner.revision() === resourceRevision ? ownerSignal() : undefined, mcpLimiters, workerCall, unbound, importAttachment);
     const customTools = [...local, ...(owner ? [owner.tool(ownerSignal, currentExecution, registry, () => {
       const current = foregroundOwner();
@@ -1368,7 +1368,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         const direction = hooks && children.directions(principal, subagentId).at(-1);
         let discoveryWork = hooks && direction ? { ...hooks.live.work, revision: direction.revision } : undefined;
         if (hooks && scope && delegated.length && resources) {
-          const registry = new McpRegistry(mcp, resources.mcp, scope.file, resources.contracts,
+          const registry = new McpRegistry(mcp, resources.mcp, scope.file,
             activeSignal, mcpLimiters, childWorker, unbound, importAttachment, {
               tools: delegated,
               current: () => scope.current() && !automation.work.restricted(principal, discoveryWork ?? hooks.live.work),
@@ -1766,7 +1766,8 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         expandPromptTemplates: false, preflightResult: active.abortIfUnobserved,
       });
       if (first.outcome && !signal.aborted && !first.assistantFailed && !shutdown.signal.aborted && !first.superseded) {
-        await first.outcome.commit(signal);
+        // A delayed return may belong to a newer conversation than its original request.
+        await first.outcome.commit(signal, session.sessionId);
       }
     } catch (error) {
       failure = error;
@@ -2019,7 +2020,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     if (entry?.session.sessionId === id) {
       return { entries: entry.session.sessionManager.getBranch(), pending: Boolean(entry.active?.started) };
     }
-  }, sessionDirectory, defaultPrincipal, attachments);
+  }, sessionDirectory, defaultPrincipal, attachments, automation);
   run.validateTurn = async turn => {
     // A physical ID can be requested before the first Console bootstrap.
     if (chatgpt && turn.model?.startsWith('chatgpt/')) await pool.discoverCatalog().catch(() => { throw planError(); });

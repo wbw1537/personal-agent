@@ -98,3 +98,30 @@ export async function episodePage(signal: AbortSignal, before?: string) {
   }
   return page;
 }
+
+// The same history version can survive an outage. A failed GET must recover
+// even if no further event arrives. Never replay a chat submission.
+export function refreshEpisodePage(ready: (page: EpisodePage) => void, failed: (error: unknown) => void) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let retry: ReturnType<typeof setTimeout>;
+  let delay = 1000;
+  async function load() {
+    let page: EpisodePage;
+    try {
+      page = await episodePage(AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof HttpError && error.status < 500 && error.status !== 408 && error.status !== 429) {
+        failed(error);
+        return;
+      }
+      retry = setTimeout(load, delay);
+      delay = Math.min(delay * 2, 30_000);
+      return;
+    }
+    if (!signal.aborted) ready(page);
+  }
+  void load();
+  return () => { controller.abort(); clearTimeout(retry); };
+}

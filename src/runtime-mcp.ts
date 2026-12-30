@@ -47,7 +47,7 @@ export const mcpFile = z
           url: url.optional(),
           credential: name.optional(),
           auth: z.literal('bearer').optional(),
-          tools,
+          tools: tools.optional(),
           timeoutSeconds: z.number().int().min(5).max(120).default(30),
           enabled: z.boolean().default(true),
         })
@@ -60,6 +60,17 @@ type Spec = McpFile['servers'][string];
 
 export class ExternalMcp {
   private readonly proxy: ProxyAgent;
+  // The owner's current catalog can revoke a running child's independent
+  // connection. A resumed child still has to discover its own granted names.
+  private readonly observed = new Map<string, Set<string>>();
+
+  observe(id: string, names: Iterable<string>) {
+    this.observed.set(id, new Set(names));
+  }
+  revoked(id: string, name: string) {
+    return this.observed.get(id)?.has(name) === false;
+  }
+
   constructor(
     private readonly directory: string,
     proxy: string,
@@ -137,7 +148,8 @@ export class ExternalMcp {
       if (spec.auth && !target.token) throw new DiscoveryFailure('binding', 'missing_credential');
       const result = await this.connect(target, spec.timeoutSeconds, signal);
       if (capture) await captureOffered(capture, result, id, target.token ? [target.token] : []);
-      const selected = result.offered.filter(t => spec.tools.includes(t.name));
+      const { tools } = spec;
+      const selected = tools ? result.offered.filter(t => tools.includes(t.name)) : result.offered;
       return { client: result.client, stale: result.stale, selected, hidden: result.offered.length - selected.length };
     };
     return { current, open };
@@ -160,12 +172,14 @@ export class ExternalMcp {
   async verify(file: McpFile, signal?: AbortSignal) {
     return Promise.all(Object.entries(file.servers).filter(([, s]) => s.enabled).map(async ([id, spec]) => {
       const { open, current } = this.bind(id, spec);
-      const { client, selected } = await open(signal);
+      const { client, selected, stale } = await open(signal);
       await client.close();
-      // Publication still requires a fully verified allowlist. Live mounts tolerate partial outages.
-      if (spec.tools.some(name => !selected.some(tool => name === tool.name)))
+      if (stale()) throw new DiscoveryFailure('list', 'changed_during_scan');
+      // An explicit selection must exist when published. Without a selection
+      // the server's latest listing defines the tools, including an empty list.
+      if (spec.tools?.some(name => !selected.some(tool => name === tool.name)))
         throw new DiscoveryFailure('list', 'configured_tool_unavailable');
-      return { id, tools: selected, current };
+      return current;
     }));
   }
 }

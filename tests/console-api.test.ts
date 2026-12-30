@@ -321,6 +321,78 @@ test('Console replays owner notifications and learns about completed QQ turns in
   await resumed.return();
 });
 
+test('a Worker decision refreshes the current conversation once and keeps phone delivery independent', { timeout: 15000 }, async t => {
+  const question = '请确认 **目标目录**。';
+  const tokenForWorker = 'console-worker-test-trigger-token';
+  const model = await modelFixture(t, (body, res) => {
+    if (body.messages.at(-1)?.role === 'tool') return modelReply(res, body.model, 'private review');
+    if (JSON.stringify(body.messages.at(-1)).includes('kind: worker_return')) {
+      return modelReply(res, body.model, undefined,
+        { name: 'report_outcome', arguments: { reason: 'decision_required', title: '目录', text: question } });
+    }
+    modelReply(res, body.model, '已开始检查。');
+  });
+  const run = await piRunner({
+    HOMEVIEW_PI_PROVIDER: 'homeview-compatible', HOMEVIEW_PI_MODEL: 'console-fixture',
+    HOMEVIEW_PI_BASE_URL: model, HOMEVIEW_PI_API_KEY: 'fixture-test-key',
+    HOMEVIEW_PI_SESSION_DIR: await tempDir(t), HOMEVIEW_DEFAULT_PRINCIPAL: principal,
+  });
+  const base = await listen(t, agentServer(run, token, undefined, { triggerToken: tokenForWorker }));
+  const login = await fetch(base + '/v1/console/auth', { method: 'POST', headers: bearer });
+  const headers = { Cookie: login.headers.get('set-cookie')!.split(';')[0]! };
+  const history = async () => (await fetch(base + '/v1/console/episodes', { headers })).json();
+  const connect = async (query: string) => {
+    const response = await fetch(base + '/v1/events/stream?after=0&' + query, { headers, signal: AbortSignal.timeout(8000) });
+    assert.equal(response.status, 200);
+    return sseFrames(response.body!);
+  };
+  assert.equal((await postTurn(base, { principalId: principal, text: '开始检查' })).status, 200);
+  const before = await history();
+  const stream = await connect('history=1');
+  assert.deepEqual((await stream.next()).value, { event: 'history', data: before.historyVersion });
+  const store = run.automation!;
+  store.workers.remember(principal, 'dev', 'job', {
+    episodeId: 'earlier-episode', request: 'original request', mandate: 'private mandate',
+  });
+  const callback = await fetch(base + '/internal/v1/worker-events', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + tokenForWorker, ...jsonHeaders },
+    body: JSON.stringify({ source: 'codex', kind: 'ticket.completed', principal,
+      payload: { env: 'dev', taskId: 'job', finalText: 'private evidence' } }),
+  });
+  assert.equal((await callback.json()).decision, 'queued_main');
+  const event = (await stream.next()).value!;
+  assert.equal(event.event, 'history');
+  assert.notEqual(event.data, before.historyVersion);
+  const page = await history();
+  assert.equal(page.historyVersion, event.data);
+  assert.equal(page.episodes[0].episode_id, before.episodes[0].episode_id);
+  const sent = store.nextOutboxEvent(principal, 0)!;
+  assert.deepEqual(page.episodes[0].turns, [...before.episodes[0].turns,
+    { role: 'assistant', id: sent.id, text: question, timestamp: Date.parse(sent.createdAt) }]);
+  assert.doesNotMatch(JSON.stringify(page), /private|report_outcome|worker_return/);
+  for (const channel of ['astrbot', 'android']) {
+    const phones = await connect('channel=' + channel);
+    const push = (await phones.next()).value!;
+    assert.equal(push.event, 'proactive');
+    assert.equal(JSON.parse(push.data).text, question);
+    assert.equal(JSON.parse(push.data).id, sent.id);
+    await phones.return();
+  }
+  // Neither live delivery nor a reconnect should duplicate the question as an alert.
+  const alert = await store.notify(principal, { text: '监测已恢复', urgency: 'normal', dedupeKey: 'decision:external' }, store.signal);
+  assert.equal(JSON.parse((await stream.next()).value!.data).id, alert.id);
+  await stream.return();
+  const resumed = await connect('history=1');
+  assert.deepEqual((await resumed.next()).value, event);
+  assert.equal(JSON.parse((await resumed.next()).value!.data).id, alert.id);
+  assert.deepEqual((await history()).episodes[0].turns, page.episodes[0].turns);
+  await resumed.return();
+  assert.equal((await postTurn(base, { principalId: principal, text: '用第二个目录' })).status, 200);
+  const later = (await history()).episodes[0].turns;
+  assert.deepEqual(later.map((turn: { text: string }) => turn.text),
+    ['开始检查', '已开始检查。', question, '用第二个目录', '已开始检查。']);
+});
+
 test('Android has its own cursor and receives only its own successful Console reply signal', { timeout: 10000 }, async t => {
   const automation = new AutomationStore();
   t.after(() => automation.close());
@@ -744,6 +816,12 @@ test('unfinished history keeps public progress separate from the final and disca
     models: [], presets: [], routes: { text: 'a', voice: 'a', trigger: 'a', subagent: 'a' } },
     () => ({ entries, pending }));
   const history = async () => (await reader.episodes(principal, 1, null)).episodes[0]!.turns;
+  // A truncated branch may start after the private worker_return envelope.
+  append({ role: 'assistant', timestamp: 0, stopReason: 'toolUse', content: [
+    { type: 'toolCall', id: 'hidden', name: 'report_outcome', arguments: { text: 'uncommitted' } },
+  ] });
+  append({ role: 'assistant', timestamp: 0, stopReason: 'stop', content: 'private review' });
+  assert.deepEqual(await history(), []);
   append({ role: 'user', content: 'search', timestamp: 1 });
   append({ role: 'assistant', timestamp: 2, stopReason: 'toolUse', content: [
     { type: 'thinking', thinking: 'hidden' },

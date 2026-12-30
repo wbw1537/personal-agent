@@ -133,6 +133,13 @@ whiteboard. The note remains searchable without a permanent core entry.
   keep separate status markers. The tool record holds the selection ID.
   Explicit page reads and the model's own response can still become
   searchable history.
+- [Published assistant replies](agent-design.md#follow-the-same-conversation-in-the-console)
+  persist in `automation.sqlite3` with the principal, current episode, event
+  ID and publication time. Keep that database with the episode files on
+  recovery. Only successful completions and decision requests get this
+  public representation. The Console can show them after notification
+  expiry without appending another model turn, indexing an extra transcript
+  or changing state, Notes or graph memory.
 - [Pi Durable](../src/durable-work.ts) stores task and inbox identifiers,
   phases, wake signals and deadlines in the private `pi-durable.sqlite3`.
   Keep the database with the Agent state and outside sandbox mounts.

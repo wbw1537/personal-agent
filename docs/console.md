@@ -35,8 +35,14 @@ resubmitting a task with side effects.
 
 ## QQ and background messages
 
-The Console updates when a QQ turn finishes for the same owner. Opening
-or reconnecting the page also recovers background notifications, including
+The Console updates when a QQ turn finishes for the same owner. After a
+delegated task, the main Agent's final answer or question appears in chat
+with Markdown and the usual speech controls. Private reviews stay hidden.
+The page can reconnect automatically after a service restart and catch up
+on missed conversation changes without resending the prompt. After upgrading
+an already open tab, reload it once to load the new client.
+
+Opening or reconnecting the page also recovers background notifications, including
 QQ alerts, from the Agent's last 200 notifications per owner. Use 加载更早对话
 to see alerts from earlier conversations. The time on each 后台通知 is when
 the Agent issued it. Delivery to QQ can happen later. Messages sent directly

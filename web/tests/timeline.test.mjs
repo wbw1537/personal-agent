@@ -1,6 +1,46 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { addNotification, followLatest, latestHistory, timeline } from '../src/timeline.ts';
+import { refreshEpisodePage } from '../src/api.ts';
+
+test('one history event survives a failed read without resubmitting a turn', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requests.push([url, init.method ?? 'GET']);
+    if (requests.length === 1) return new Response(null, { status: 502 });
+    if (requests.length === 2) throw new TypeError('network');
+    return Response.json({ historyVersion: 'new', episodes: [], hasMore: false });
+  });
+  const done = Promise.withResolvers();
+  const stop = refreshEpisodePage(done.resolve, done.reject);
+  t.after(stop);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(1000);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(2000);
+  assert.equal((await done.promise).historyVersion, 'new');
+  assert.deepEqual(requests, Array(3).fill(['/v1/console/episodes?limit=4', 'GET']));
+});
+
+test('stale history reads cannot replace a new submission or retry after logout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const old = Promise.withResolvers();
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => ++calls === 1 ? old.promise : new Response(null, { status: 401 }));
+  const pages = [];
+  const stop = refreshEpisodePage(page => pages.push(page), assert.fail);
+  stop();
+  old.resolve(Response.json({ historyVersion: 'old', episodes: [] }));
+  const errors = [];
+  const leave = refreshEpisodePage(page => pages.push(page), error => errors.push(error.status));
+  await new Promise(setImmediate);
+  t.mock.timers.tick(60_000);
+  leave();
+  assert.deepEqual(pages, []);
+  assert.deepEqual(errors, [401]);
+  assert.equal(calls, 2);
+});
 
 test('delayed growth keeps the latest message in view until the reader scrolls up', () => {
   const viewport = scrollTop => ({ scrollHeight: 2630, clientHeight: 630, scrollTop });

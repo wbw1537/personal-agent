@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { McpConnectionClosedError, McpHttpError, McpTimeoutError } from '@earendil-works/pi-mcp';
 import { ErrorCode } from '@modelcontextprotocol/sdk/types.js';
-import { McpContracts, McpRegistry } from '../src/mcp-registry.js';
+import { McpRegistry } from '../src/mcp-registry.js';
 import { loadMcpConfigFromEnv, McpInvoker } from '../src/mcp.js';
 import { ExternalMcp, mcpFile } from '../src/runtime-mcp.js';
 import { DiscoveryFailure, scan } from '../src/mcp-discovery.js';
@@ -27,8 +26,13 @@ async function fixture(t: TestContext) {
     for await (const chunk of req) raw += chunk;
     const { method, id, params } = JSON.parse(raw);
     if (id === undefined) return res.writeHead(202).end();
-    const send = (result: unknown) => res.writeHead(200, { 'Content-Type': 'application/json' })
-      .end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    const send = (result: unknown) => {
+      const body = JSON.stringify({ jsonrpc: '2.0', id, result });
+      if (state.mode !== 'notify-' + method) return res.writeHead(200, { 'Content-Type': 'application/json' }).end(body);
+      return res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(
+        'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n' +
+        'event: message\ndata: ' + body + '\n\n');
+    };
     if (method === 'initialize') {
       state.starts++;
       return send({ protocolVersion: '2025-11-25', serverInfo: { name: 'local', version: '1' }, capabilities: { tools: {} } });
@@ -114,11 +118,10 @@ for (const path of ['owner', 'headless']) {
     });
     const caller = new AbortController();
     const owner = caller.signal;
-    const db = new DatabaseSync(':memory:');
     const external = new ExternalMcp('/unused', 'http://127.0.0.1:1');
     const saved = new McpInvoker(config);
-    t.after(async () => { await saved.close(); await external.close(); db.close(); });
-    const registry = new McpRegistry(config, external, undefined, new McpContracts(db, 'test'), () => owner, new Map());
+    t.after(async () => { await saved.close(); await external.close(); });
+    const registry = new McpRegistry(config, external, undefined, () => owner, new Map());
     const session = path === 'owner' ? await bind(t, registry) : undefined;
     const invoke = (tool: string) => {
       const name = 'mcp__ha__' + tool;
@@ -187,9 +190,8 @@ for (const path of ['owner', 'headless']) {
 }
 
 async function externalSession(t: TestContext) {
-  const db = new DatabaseSync(':memory:');
   const external = new ExternalMcp('/unused', 'http://127.0.0.1:1');
-  t.after(async () => { await external.close(); db.close(); });
+  t.after(async () => { await external.close(); });
   const file = mcpFile.parse({ servers: { docs: { credential: 'docs', tools: ['first', 'second'] } } });
   const state = {
     owner: new AbortController().signal as AbortSignal | undefined, version: 0, attempts: 0, calls: 0,
@@ -211,7 +213,7 @@ async function externalSession(t: TestContext) {
       return { client, selected: state.selected, stale: () => client.stale };
     } };
   });
-  const registry = new McpRegistry({ servers: [], errors: [] }, external, file, new McpContracts(db, 'test'),
+  const registry = new McpRegistry({ servers: [], errors: [] }, external, file,
     () => state.owner, new Map());
   const { turn, tools } = await bind(t, registry);
   const report = async (action = 'mcp_status') => {
@@ -254,8 +256,9 @@ test('external timeouts preserve a staged refresh and cannot evict its replaceme
   assert.equal(state.calls, 3);
 });
 
-test('a closed MCP client gets one authorized catalog check without replay or contract changes', async t => {
-  const { state, clients, turn, invoke, report } = await externalSession(t);
+test('a closed MCP client gets one authorized catalog check with the current schema and no replay', async t => {
+  const { state, clients, turn, invoke, report, tools } = await externalSession(t);
+  const old = tools.get('mcp__docs__first')!;
   state.call = async () => {
     clients[0]!.connectionState = 'closed';
     throw new McpTimeoutError(1000);
@@ -269,9 +272,9 @@ test('a closed MCP client gets one authorized catalog check without replay or co
   state.owner = new AbortController().signal;
   state.selected = [tool('first', 'number'), tool('second')];
   await turn();
-  assert.deepEqual((await report()).changed, ['first']);
-  assert.deepEqual((await report()).callable, ['second']);
-  await assert.rejects(invoke(), /no longer available/);
+  assert.deepEqual((await report()).callable, ['first', 'second']);
+  assert.match(JSON.stringify(tools.get(old.name)!.parameters), /"type":"number"/);
+  await assert.rejects(invoke(old), /no longer available/);
   clients[1]!.connectionState = 'closed';
   await turn();
   await turn();
@@ -342,24 +345,78 @@ test('cancellation, credential rotation and list changes take precedence over a 
   await report('mcp_refresh');
   state.call = async () => { clients[2]!.stale = true; throw new McpTimeoutError(1000); };
   await assert.rejects(invoke(), /outcome is unknown/);
-  await turn();
   const status = await report();
   assert.equal(status.error, 'list_changed');
   assert.deepEqual(status.callable, []);
   assert.equal(status.nextOwnerTurn, undefined);
-  assert.equal(state.attempts, 3);
+  await turn();
+  await turn();
+  assert.deepEqual((await report()).callable, ['first', 'second']);
+  assert.equal(state.attempts, 4);
   assert.equal(state.calls, 3);
 });
 
-test('builtin discovery bounds cursors, reports generic errors and recovers without replay or automatic grants', async t => {
+test('a wire list change rescans only once at the next owner turn, without replay or unstable publication', async t => {
   const { state, url } = await fixture(t);
   const { config } = await loadMcpConfigFromEnv({ HOMEVIEW_MCP_HA_URL: url, HOMEVIEW_MCP_HA_TOKEN: 'fixture-$literal' });
-  const db = new DatabaseSync(':memory:');
-  const contracts = new McpContracts(db, 'test');
   const external = new ExternalMcp('/unused', 'http://127.0.0.1:1');
-  t.after(async () => { await external.close(); db.close(); });
+  t.after(() => external.close());
+  const owner = new AbortController().signal;
+  const registry = new McpRegistry(config, external, undefined, () => owner, new Map());
+  const { turn, tools } = await bind(t, registry);
+  const first = tools.get('mcp__ha__first')!;
+  const invoke = (def: ToolDefinition) => def.execute('id', {}, owner, undefined, undefined as never);
+  state.mode = 'notify-tools/call';
+  state.pages = [[tool('first', 'number'), tool('third')]];
+  await invoke(first);
+  assert.equal(state.starts, 1);
+  state.mode = 'ok';
+  await turn();
+  await turn();
+  assert.equal(state.starts, 2);
+  assert.equal(state.calls, 1);
+  assert.equal(tools.get('mcp__ha__second')?.exposure, 'hidden');
+  assert.equal(tools.get('mcp__ha__third')?.exposure, 'direct');
+  assert.match(JSON.stringify(tools.get(first.name)!.parameters), /"type":"number"/);
+  await assert.rejects(invoke(first), /no longer available/);
+  state.mode = 'notify-tools/list';
+  const stale = await registry.manage('mcp_refresh', 'ha');
+  assert(!Array.isArray(stale));
+  assert.equal(stale.error, 'changed_during_scan');
+  assert.deepEqual(stale.callable, []);
+  assert.equal(stale.nextOwnerTurn, undefined);
+  assert.equal(state.calls, 1);
+});
+
+for (const stage of ['active', 'pending']) test(`a stale scan cannot override a more recent list change on the ${stage} client`, async t => {
+  const { state, clients, turn, report } = await externalSession(t);
+  if (stage === 'pending') {
+    clients[0]!.connectionState = 'closed';
+    await report('mcp_refresh');
+  }
+  const previous = clients.at(-1)!;
+  const listing = Promise.withResolvers<void>();
+  state.scan = () => listing.promise;
+  const refreshing = report('mcp_refresh');
+  previous.stale = true;
+  listing.resolve();
+  const stale = await refreshing;
+  assert.equal(stale.error, 'list_changed');
+  assert.equal(stale.nextOwnerTurn, undefined);
+  assert.equal(clients.at(-1)!.closes, 1);
+  state.selected = [tool('second')];
+  await turn();
+  assert.deepEqual((await report()).callable, ['second']);
+  assert.equal(state.attempts, stage === 'pending' ? 4 : 3);
+});
+
+test('builtin discovery adopts changes on the next turn and bounds failed scans without replay', async t => {
+  const { state, url } = await fixture(t);
+  const { config } = await loadMcpConfigFromEnv({ HOMEVIEW_MCP_HA_URL: url, HOMEVIEW_MCP_HA_TOKEN: 'fixture-$literal' });
+  const external = new ExternalMcp('/unused', 'http://127.0.0.1:1');
+  t.after(async () => { await external.close(); });
   const owner = new AbortController();
-  const make = () => new McpRegistry(config, external, undefined, contracts, () => owner.signal, new Map());
+  const make = () => new McpRegistry(config, external, undefined, () => owner.signal, new Map());
   const registry = make();
   const { turn, tools } = await bind(t, registry);
   const report = async (action = 'mcp_status') => {
@@ -373,26 +430,36 @@ test('builtin discovery bounds cursors, reports generic errors and recovers with
   const first = tools.get('mcp__ha__first')!;
   assert.equal(first.exposure, 'direct');
   const invoke = (def: ToolDefinition) => def.execute('id', {}, owner.signal, undefined, undefined as never);
+  state.pages = [[{ ...tool('first'), description: 'revised documentation' }, tool('second')]];
+  const revised = await report('mcp_refresh');
+  assert.deepEqual(revised.callable, ['first', 'second']);
+  assert.deepEqual(revised.nextOwnerTurn, revised.callable);
+  await turn();
+  const previous = tools.get(first.name)!;
+  assert.notEqual(first, previous);
+  await assert.rejects(invoke(first), /no longer available/);
   state.pages = [[tool('first', 'object'), tool('new')]];
-  const baseline = contracts.get('ha');
   const probe = await registry.offered('ha');
   assert.deepEqual((probe.read() as any).items.map((item: any) => [item.name, item.loaded, item.callable, item.blockedBy]),
-    [['first', true, false, 'contract_changed'], ['new', false, false, 'unapproved']]);
-  assert.deepEqual(contracts.get('ha'), baseline);
+    [['first', true, false, 'inactive'], ['new', false, false, 'not_loaded']]);
   const changed = await report('mcp_discover');
   assert.equal(probe.current(), false);
-  assert.deepEqual(changed.changed, ['first']);
   assert.deepEqual(changed.missing, ['second']);
-  assert.deepEqual(changed.added, ['new']);
+  assert.deepEqual(changed.nextOwnerTurn, ['first', 'new']);
   assert.deepEqual(changed.callable, []);
   assert.match(JSON.stringify(changed.schema), /object/);
-  await assert.rejects(invoke(first));
+  await assert.rejects(invoke(previous), /no longer available/);
   assert.equal(state.calls, 0);
   await turn();
-  assert.equal(tools.get(first.name)?.exposure, 'hidden');
+  assert.equal(tools.get('mcp__ha__second')?.exposure, 'hidden');
+  assert.equal(tools.get(first.name)?.exposure, 'direct');
+  assert.equal(tools.get('mcp__ha__new')?.exposure, 'direct');
+  assert.deepEqual((await report()).callable, ['first', 'new']);
+  await invoke(tools.get('mcp__ha__new')!);
+  assert.equal(state.calls, 1);
   const reopened = make();
   await bind(t, reopened);
-  assert.deepEqual((await reopened.manage('mcp_status', 'ha') as any).loaded, []);
+  assert.deepEqual((await reopened.manage('mcp_status', 'ha') as any).loaded, ['first', 'new']);
   for (const mode of ['cycle', 'deny', 'overflow']) {
     state.mode = mode;
     const before = state.lists;
@@ -402,6 +469,7 @@ test('builtin discovery bounds cursors, reports generic errors and recovers with
     assert(state.lists - before <= 64);
     assert.deepEqual(failed.callable, []);
   }
+  await turn();
   state.mode = 'ok';
   state.pages = [[tool('first')]];
   const fresh = await report('mcp_reconnect');
@@ -412,7 +480,7 @@ test('builtin discovery bounds cursors, reports generic errors and recovers with
   await invoke(tools.get(first.name)!);
   state.mode = 'fail-call';
   await assert.rejects(invoke(tools.get(first.name)!), /MCP call failed/);
-  assert.equal(state.calls, 2);
+  assert.equal(state.calls, 3);
   assert.equal((await report()).phase, 'call');
   await assert.rejects(registry.manage('mcp_refresh', 'https://arbitrary.invalid'));
   owner.abort();
@@ -421,9 +489,8 @@ test('builtin discovery bounds cursors, reports generic errors and recovers with
 });
 
 test('external refresh preserves in-flight work and disables stale and revoked clients', async t => {
-  const db = new DatabaseSync(':memory:');
   const external = new ExternalMcp('/unused', 'http://127.0.0.1:1');
-  t.after(async () => { await external.close(); db.close(); });
+  t.after(async () => { await external.close(); });
   const file = mcpFile.parse({ servers: { docs: { credential: 'docs', tools: ['first', 'second'] },
     disabled: { url: 'https://example.com', tools: ['tool'], enabled: false } } });
   const signal = new AbortController().signal;
@@ -439,7 +506,7 @@ test('external refresh preserves in-flight work and disables stale and revoked c
       }),
     };
   });
-  const registry = new McpRegistry({ servers: [], errors: [] }, external, file, new McpContracts(db, 'test'),
+  const registry = new McpRegistry({ servers: [], errors: [] }, external, file,
     () => signal, new Map());
   const { turn, tools } = await bind(t, registry);
   const status = async () => await registry.manage('mcp_status', 'docs', 'notConfigured') as any;
@@ -479,20 +546,16 @@ test('MCP scan never follows a redirect', async t => {
   await assert.rejects(scan({ url: 'http://127.0.0.1:' + address.port }, 5000), { phase: 'connect' });
 });
 
-test('credentials can recover after failed startup without re-pinning tools or retrying unchanged credentials', async t => {
+test('credentials can recover after failed startup without retrying unchanged credentials', async t => {
   const { MockAgent } = await import('undici');
   const proxy = new MockAgent();
   proxy.disableNetConnect();
   const external = new ExternalMcp('/unused', 'http://127.0.0.1:1');
   await external.close();
   Object.assign(external, { proxy });
-  const db = new DatabaseSync(':memory:');
-  t.after(async () => { await proxy.close(); db.close(); });
+  t.after(async () => { await proxy.close(); });
   const file = mcpFile.parse({ servers: { docs: { credential: 'docs', tools: ['first'] } } });
-  const contracts = new McpContracts(db, 'test');
   const sample = tool('first');
-  contracts.publish('docs', [sample], []);
-  contracts.publish('docs', [tool('first', 'number')], ['first']);
   const server = proxy.get('https://example.com');
   let error = true;
   let listed = 0;
@@ -516,7 +579,7 @@ test('credentials can recover after failed startup without re-pinning tools or r
       return { statusCode: 200, data: { jsonrpc: '2.0', id, result }, responseOptions: { headers: { 'content-type': 'application/json' } } };
     }).persist();
   const signal = new AbortController().signal;
-  const registry = new McpRegistry({ servers: [], errors: [] }, external, file, contracts, () => signal, new Map());
+  const registry = new McpRegistry({ servers: [], errors: [] }, external, file, () => signal, new Map());
   const { turn } = await bind(t, registry);
   const report = async (action: string) => {
     const result = await registry.manage(action, 'docs', 'first');
@@ -541,18 +604,15 @@ test('credentials can recover after failed startup without re-pinning tools or r
   assert.deepEqual((await report('mcp_reconnect')).nextOwnerTurn, ['first']);
   await turn();
   assert.deepEqual((await report('mcp_status')).callable, ['first']);
-  const baseline = contracts.get('docs');
   const snapshot = await registry.offered('docs');
   assert.deepEqual((snapshot.read() as any).items.map((i: any) => [i.name, i.runtimeAllowed, i.callable, i.blockedBy]),
     [['first', true, true, undefined], ['second', false, false, 'runtime'], ['invisible', false, false, 'runtime']]);
-  assert.deepEqual(contracts.get('docs'), baseline);
   token = 'rotated';
   assert.equal(snapshot.current(), false);
   assert.equal(snapshot.read(), undefined);
   assert.deepEqual((await report('mcp_status')).callable, []);
   await turn();
   assert.deepEqual((await report('mcp_status')).callable, ['first']);
-  assert.deepEqual(contracts.get('docs'), baseline);
   const before = attempts;
   await turn();
   assert.equal(attempts, before);
@@ -576,12 +636,11 @@ for (const exposure of ['direct', 'hybrid']) {
     state.pages = [[tool('send')], [messages]];
     const { config } = await loadMcpConfigFromEnv({ HOMEVIEW_MCP_EMAIL_URL: url,
       HOMEVIEW_MCP_EMAIL_TOKEN: 'fixture-$literal', HOMEVIEW_MCP_EXPOSURE: exposure });
-    const db = new DatabaseSync(':memory:');
     const external = new ExternalMcp('/unused', 'http://127.0.0.1:1');
     const saved = new McpInvoker(config);
-    t.after(async () => { await saved.close(); await external.close(); db.close(); });
+    t.after(async () => { await saved.close(); await external.close(); });
     const signal = new AbortController().signal;
-    const registry = new McpRegistry(config, external, undefined, new McpContracts(db, 'test'), () => signal, new Map());
+    const registry = new McpRegistry(config, external, undefined, () => signal, new Map());
     const { turn, tools } = await bind(t, registry);
     const snapshot = await registry.offered('email');
     const { items } = snapshot.read() as any;
@@ -619,18 +678,15 @@ for (const exposure of ['direct', 'hybrid']) {
   });
 }
 
-test('offered projects bounded untrusted contracts, has opaque pagination, and never pins a failed startup', async t => {
+test('offered projects bounded untrusted contracts with opaque pagination after a failed startup', async t => {
   const { state, url } = await fixture(t);
   const { config } = await loadMcpConfigFromEnv({ HOMEVIEW_MCP_HA_URL: url, HOMEVIEW_MCP_HA_TOKEN: 'fixture-$literal' });
-  const db = new DatabaseSync(':memory:');
   const external = new ExternalMcp('/unused', 'http://127.0.0.1:1');
-  t.after(async () => { await external.close(); db.close(); });
-  const contracts = new McpContracts(db, 'test');
+  t.after(async () => { await external.close(); });
   const controller = new AbortController();
-  const registry = new McpRegistry(config, external, undefined, contracts, () => controller.signal, new Map());
+  const registry = new McpRegistry(config, external, undefined, () => controller.signal, new Map());
   state.mode = 'deny';
   const { tools } = await bind(t, registry);
-  assert.equal(contracts.get('ha'), undefined);
   const view = new OfferedView();
   const read = (tool?: string, cursor?: string) => view.read('call', 'ha', tool, cursor, () => registry.offered('ha'));
   const inject = (receipt: object, call = 'call') => {
@@ -663,8 +719,7 @@ test('offered projects bounded untrusted contracts, has opaque pagination, and n
   const page = inject(receipt);
   assert.equal(page.total, 36);
   assert.equal(page.items.length, 32);
-  assert(page.partial && page.items.every((i: any) => i.blockedBy === 'no_baseline' && !i.callable));
-  assert.equal(contracts.get('ha'), undefined);
+  assert(page.partial && page.items.every((i: any) => i.blockedBy === 'not_loaded' && !i.callable));
   assert.equal(tools.has('mcp__ha__public'), false);
   assert.deepEqual(inject(receipt, 'other'), receipt);
   const before = state.lists;
@@ -690,18 +745,16 @@ test('offered projects bounded untrusted contracts, has opaque pagination, and n
   await assert.rejects(read(item.id), /unknown_or_expired/);
   state.mode = 'timeout';
   await assert.rejects(read(), { phase: 'list', code: 'timeout' });
-  assert.equal(contracts.get('ha'), undefined);
   assert.equal(state.calls, 0);
 });
 
 test('all offered pages remain reachable while model context and access stay bounded', async t => {
   const { state, url } = await fixture(t);
   const { config } = await loadMcpConfigFromEnv({ HOMEVIEW_MCP_HA_URL: url, HOMEVIEW_MCP_HA_TOKEN: 'fixture-$literal' });
-  const db = new DatabaseSync(':memory:');
   const external = new ExternalMcp('/unused', 'http://127.0.0.1:1');
-  t.after(async () => { await external.close(); db.close(); });
+  t.after(async () => { await external.close(); });
   let owner = new AbortController();
-  const registry = new McpRegistry(config, external, undefined, new McpContracts(db, 'test'), () => owner.signal, new Map());
+  const registry = new McpRegistry(config, external, undefined, () => owner.signal, new Map());
   const { tools } = await bind(t, registry);
   const count = 1024;
   state.pages = [Array.from({ length: count }, (_, n) => tool('item_' + n))];

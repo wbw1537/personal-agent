@@ -5,10 +5,12 @@ import { McpCredential } from './McpCredential.tsx';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useA2uiSurfaces } from './a2ui.tsx';
 import { browserLink } from './links.ts';
-import { episodePage, HttpError, json, jsonPost, request, type A2uiActionMessage, type Auth, type Message, type Proactive } from './api.ts';
+import { episodePage, HttpError, json, jsonPost, refreshEpisodePage, request,
+  type A2uiActionMessage, type Auth, type Message, type Proactive } from './api.ts';
 import { usesPlan, retainThinking, turnSelection, type Bootstrap, type ThinkingLevel } from './models.ts';
 import { Brand, clockFor, Composer, EpisodeSection, ModelPicker, MessageView, Notification } from './presentation.tsx';
 import type { Status } from './sse.ts';
+import { watchConsoleEvents } from './events.ts';
 import { followTurn, requestId, stopTurn, turnFailure } from './turns.ts';
 import { addNotification, followLatest, latestHistory, timeline, type Entry, type History } from './timeline.ts';
 import { useVoice } from './voice.ts';
@@ -224,26 +226,12 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
       if (event.data?.type === 'open-reply') openLatest();
     }, { signal });
     window.addEventListener('personal-agent-open', openLatest, { signal });
-    const source = new EventSource('/v1/events/stream?after=0&history=1');
-    source.addEventListener('history', (message: MessageEvent<string>) => {
-      if (!signal.aborted) setHistoryVersion(message.data);
+    watchConsoleEvents(signal, {
+      authPath, locked, history: setHistoryVersion,
+      proactive: event => setNotifications(previous => addNotification(previous, event)),
     });
-    source.addEventListener('proactive', (message: MessageEvent<string>) => {
-      try {
-        const { id, urgency, title, text, createdAt } = JSON.parse(message.data) as Proactive;
-        if (signal.aborted || typeof id !== 'string' || typeof text !== 'string') return;
-        setNotifications(previous => addNotification(previous, { id, urgency, title, text, createdAt }));
-      } catch { /* Ignore a malformed notification. */ }
-    });
-    source.onerror = () => {
-      if (signal.aborted || source.readyState !== EventSource.CLOSED) return;
-      void json<Auth>(authPath, { signal }).then(auth => {
-        if (!signal.aborted && !auth.authenticated) locked();
-      }).catch(() => {});
-    };
     return () => {
       controller.abort();
-      source.close();
       pending.clear();
     };
   }, [load, locked]);
@@ -253,16 +241,13 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
   useEffect(() => {
     const changed = historyVersion && historyVersion !== loadedVersion;
     if (loading || loadError || active || (!refreshHistory && !changed)) return;
-    const controller = new AbortController();
-    void episodePage(controller.signal).then(page => {
-      if (controller.signal.aborted || streams.current.size) return;
+    const submitted = nextMessage.current;
+    return refreshEpisodePage(page => {
+      if (streams.current.size || submitted !== nextMessage.current) return;
       setHistory(previous => latestHistory(page, previous));
       setLive([]);
       setRefreshHistory(false);
-    }).catch(error => {
-      if (!controller.signal.aborted) reportError(error, '未能刷新对话，请重新加载');
-    });
-    return () => controller.abort();
+    }, error => reportError(error, '未能刷新对话，请重新加载'));
   }, [refreshHistory, historyVersion, loadedVersion, loading, loadError, active, reportError]);
 
   useEffect(() => {

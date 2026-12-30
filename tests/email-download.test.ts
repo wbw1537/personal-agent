@@ -3,12 +3,11 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { Attachments, type ImportAttachment } from '../src/attachments.js';
 import { downloadEmailAttachment, emailFetch } from '../src/email-download.js';
-import { McpContracts, McpRegistry } from '../src/mcp-registry.js';
+import { McpRegistry } from '../src/mcp-registry.js';
 import { loadMcpConfigFromEnv, McpInvoker } from '../src/mcp.js';
 import { ExternalMcp } from '../src/runtime-mcp.js';
 import { maxImageBytes } from '../src/turn-images.js';
@@ -69,10 +68,9 @@ async function setup(t: TestContext, save: ImportAttachment | null) {
     return reply(id, payload, state.sse, state.step);
   });
   const { config } = await loadMcpConfigFromEnv(fixture);
-  const db = new DatabaseSync(':memory:');
   const external = new ExternalMcp('/unused', 'http://127.0.0.1:1');
   const invoker = new McpInvoker(config);
-  const registry = new McpRegistry(config, external, undefined, new McpContracts(db, 'fixture'),
+  const registry = new McpRegistry(config, external, undefined,
     () => controller.signal, new Map(), undefined, [], save);
   const listeners = new Map<string, Function[]>();
   const tools = new Map<string, ToolDefinition>();
@@ -84,7 +82,7 @@ async function setup(t: TestContext, save: ImportAttachment | null) {
   async function emit(n: string) {
     for (const f of listeners.get(n) ?? []) await f({ systemPromptOptions: { sections: {} } });
   }
-  t.after(async () => { await emit('session_shutdown'); await invoker.close(); await external.close(); db.close(); });
+  t.after(async () => { await emit('session_shutdown'); await invoker.close(); await external.close(); });
   await emit('session_start');
   await emit('before_agent_start');
   const owner = (args: object = request) => tools.get(name)!.execute('fixture', args, controller.signal, undefined, undefined as never);

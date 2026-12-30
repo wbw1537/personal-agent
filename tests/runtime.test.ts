@@ -235,11 +235,44 @@ test('Console tokens follow the exact server and URL across tool changes, outsid
   const { current } = mcp.bind('demo', scope);
   t.mock.method(mcp, 'verify', async () => {
     mcp.setCredential({ id: 'demo', url: spec.url, token: token + '-rotated' });
-    return [{ id: 'demo', tools: [], current }];
+    return [current];
   });
   await assert.rejects(r.submit('mcp.json', files({}), signal), /binding_changed/);
   assert.deepEqual(r.snapshot(), saved);
   assert.equal(JSON.stringify([r.status(), r.snapshot(), store.db.prepare('SELECT * FROM runtime_versions').all()]).includes(token), false);
+});
+
+test('legacy MCP pin rows remain untouched across publication and restart', async t => {
+  const store = new ExtensionStore();
+  const mcp = new ExternalMcp('/unused', 'http://127.0.0.1:1');
+  t.after(async () => { store.close(); await mcp.close(); });
+  const open = () => new Resources('owner', store, mcp, async () => ({}), models);
+  open();
+  assert.equal(store.db.prepare("SELECT name FROM sqlite_master WHERE name='runtime_mcp_contracts'").get(), undefined);
+  store.db.exec(`CREATE TABLE runtime_mcp_contracts (
+    principal TEXT NOT NULL, server TEXT NOT NULL, contracts TEXT NOT NULL, PRIMARY KEY(principal, server)
+  ) STRICT;
+  INSERT INTO runtime_mcp_contracts VALUES('owner', 'demo', 'legacy-opaque-value');`);
+  const rows = () => store.db.prepare('SELECT * FROM runtime_mcp_contracts').all();
+  const before = rows();
+  let stale = false;
+  t.mock.method(mcp as any, 'connect', async () => ({
+    client: { close: async () => {} }, stale: () => stale, offered: [{ name: 'read', inputSchema: { type: 'object' } }],
+  }));
+  const files = (tools?: string[]) => ({ 'mcp.json': JSON.stringify({
+    servers: { demo: { url: 'https://example.org/mcp', tools } },
+  }) });
+  assert.equal((await open().submit('mcp.json', files(), signal)).state, 'active');
+  const r = open();
+  const saved = r.snapshot().find(item => item.kind === 'mcp');
+  assert(saved?.servers.demo);
+  assert.equal(saved.servers.demo.tools, undefined);
+  await assert.rejects(r.submit('mcp.json', files(['absent']), signal), /configured_tool_unavailable/);
+  await assert.rejects(r.submit('mcp.json', files([]), signal));
+  stale = true;
+  await assert.rejects(r.submit('mcp.json', files(['read']), signal), /changed_during_scan/);
+  assert.deepEqual(r.snapshot().find(item => item.kind === 'mcp'), saved);
+  assert.deepEqual(rows(), before);
 });
 
 test('a cancelled or stale MCP verification cannot overwrite a later submission', async t => {

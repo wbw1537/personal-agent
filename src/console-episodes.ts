@@ -9,6 +9,7 @@ import type { MemoryManager, Transcript } from './memory.js';
 import { toolSummary } from './tool-summary.js';
 import { internalEnvelope, splitTurnEnvelope } from './turn.js';
 import { recordedFiles, type Attachments } from './attachments.js';
+import type { AutomationStore } from './automation.js';
 
 export type ConsoleToolCall = NonNullable<ConsoleMessage['toolCalls']>[number];
 export type ConsoleTurn = ConsoleMessage;
@@ -93,7 +94,9 @@ function parseTurns(entries: readonly unknown[], episodeId: string, pending: boo
   let reply: ConsoleTurn | undefined;
   let interruption: ConsoleTurn['interruption'];
   let progress: string | undefined;
-  let internal = false;
+  // A bounded JSONL tail can start midway through a private return. Until
+  // the next user envelope its assistant and tool entries have no audience.
+  let internal = true;
   let diagrams: string[] | undefined;
   const calls = new Map<string, ConsoleToolCall>();
   const a2ui: A2uiAgentMessage[] = [];
@@ -211,7 +214,8 @@ async function readEpisodeFile(directory: string, principal: string, episode: Ep
 
 export function consoleEpisodeReader(memory: MemoryManager, bootstrap: ConsoleReader['bootstrap'],
   activeBranch: (principal: string, episodeId: string) => { entries: readonly unknown[]; pending: boolean } | undefined,
-  directory?: string, defaultPrincipal?: string, attachments?: Attachments): ConsoleReader {
+  directory?: string, defaultPrincipal?: string, attachments?: Attachments,
+  automation?: Pick<AutomationStore, 'episodeReplies'>): ConsoleReader {
   // Concurrent thumbnail requests share a read, without caching private sessions.
   const reads = new Map<string, Promise<readonly unknown[]>>();
   async function branch(principal: string, episode: EpisodeRow) {
@@ -254,9 +258,19 @@ export function consoleEpisodeReader(memory: MemoryManager, bootstrap: ConsoleRe
         const { managed: _managed, jsonl_path: _path, ...record } = episode;
         const { entries, pending } = await branch(principal, episode);
         const fromBranch = parseTurns(entries, episode.episode_id, pending);
-        const turns = fromBranch.length ? fromBranch
+        const branchTurns = fromBranch.length ? fromBranch
           : transcriptTurns(memory.readEpisodeTranscripts(principal, episode.episode_id, 200));
-        episodes.push({ ...record, turns });
+        // Only a committed publication is public. A private tool call in the
+        // branch may have been cancelled or superseded before the turn ended.
+        const turns: ConsoleTurn[] = [];
+        let index = 0;
+        for (const reply of automation?.episodeReplies(principal, episode.episode_id) ?? []) {
+          while (index < branchTurns.length && branchTurns[index]!.timestamp <= reply.timestamp) {
+            turns.push(branchTurns[index++]!);
+          }
+          turns.push({ role: 'assistant', ...reply });
+        }
+        episodes.push({ ...record, turns: turns.length ? turns.concat(branchTurns.slice(index)) : branchTurns });
       }
       const hasMore = rows.length > limit;
       return { episodes, hasMore, ...(hasMore && { nextBefore: episodes.at(-1)!.episode_id }) };

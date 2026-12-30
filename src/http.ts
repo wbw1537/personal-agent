@@ -135,12 +135,13 @@ async function deliverTurn(res: ServerResponse, mailbox: PrincipalMailbox, turn:
   }
 }
 
-function outboxStream(store: AutomationStore) {
+function outboxStream(store: AutomationStore, defaultPrincipal: string) {
   // A Console can miss turns on another adapter while disconnected. Keep
   // this invalidation token separate from the durable notification cursor.
   let historyVersion = randomUUID();
   const clients = new Map<ServerResponse, { principal: string; send: () => void; authorized?: () => boolean }>();
-  const unsubscribe = store.onOutbox(event => {
+  const unsubscribe = store.onOutbox((event, inHistory) => {
+    if (inHistory && event.principalId === defaultPrincipal) historyVersion = randomUUID();
     for (const client of clients.values()) {
       if (client.principal === event.principalId) client.send();
     }
@@ -181,7 +182,9 @@ function outboxStream(store: AutomationStore) {
             sentVersion = historyVersion;
             if (!res.write(`event: history\ndata: ${sentVersion}\n\n`)) return;
           }
-          const event = store.nextOutboxEvent(principal, cursor);
+          // A Console following history reads published replies as assistant
+          // messages. Channel subscribers still receive the original push.
+          const event = store.nextOutboxEvent(principal, cursor, watchHistory && !channels.size);
           if (!event) return;
           cursor = event.seq;
           if (channels.size && !event.channels.some(channel => channels.has(channel))) continue;
@@ -286,7 +289,7 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
   const serveConsole = consoleStatic(options.consoleDir ?? (process.env.HOMEVIEW_CONSOLE_DIR || undefined));
   const store = run.automation ?? options.automation ?? new AutomationStore();
   const push = options.push ?? new ConsolePush(store.directory);
-  const events = outboxStream(store);
+  const events = outboxStream(store, defaultPrincipal);
   if (audio?.synthesize) store.setSynthesizer(audio.synthesize.bind(audio));
   const mailbox = new PrincipalMailbox(run);
   run.bindMailbox?.(mailbox);

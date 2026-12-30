@@ -122,11 +122,16 @@ Keep the site private. Apply again to deploy site setting changes.
 
 ### External MCP credentials
 
-The owner now controls the tool list in the published Runtime configuration.
-Before migrating, review the identity's upstream permissions and the
-published names. Anyone with owner Runtime access can enable more tools
-available to this identity. Use scoped credentials if the service requires
-an independent limit.
+Review the upstream identity before enabling an entire service. With no
+`tools` field in the published `mcp.json`, new tools become available on
+discovery. Existing explicit lists remain in force. Older versions require
+an explicit list, so publish one before a downgrade if the owner has since
+omitted it. Older releases also enforce stored definition fingerprints.
+The new runtime leaves any existing `runtime_mcp_contracts` table intact.
+Verify owner `callable` and `loaded` after switching versions.
+
+The following credential migration steps apply only to installations that
+still bind tool lists to credentials.
 
 - Back up site bindings privately. During the upgrade remove `tools` from
   each `runtime-mcp-NAME.json`, preserving `url`, `token`, ownership and

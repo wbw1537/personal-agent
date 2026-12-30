@@ -1,11 +1,9 @@
-import { createHash } from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
 import { createCodemodeExtension, type ExtensionFactory, type LoadedMcpConfig, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import {
   createMcpResultSchema, createMcpToolName, isMcpInputSchemaDeclarable, limitMcpContent,
   McpConnectionClosedError, normalizeMcpInputSchema, toMcpModelContent, type McpClient, type Tool,
 } from '@earendil-works/pi-mcp';
-import { builtinHeaders, guardMcpTool, mcpCallTimeout, scopeMcpTool, type McpLimiterMap, type WorkerCall } from './mcp.js';
+import { acceptsMcpCall, builtinHeaders, guardMcpTool, mcpCallTimeout, scopeMcpTool, type McpLimiterMap, type WorkerCall } from './mcp.js';
 import { callOnce, DiscoveryFailure, failure, scan } from './mcp-discovery.js';
 import { captureOffered, offeredSnapshot, type CaptureOffered } from './mcp-offered.js';
 import type { ExternalMcp, McpFile } from './runtime-mcp.js';
@@ -31,7 +29,7 @@ type Source = {
   configured?: string[];
   delegated?: boolean;
 } & (Binding | { bind(): Binding });
-type Inspection = 'startup' | 'discover' | 'refresh' | 'reconnect' | 'recover';
+type Inspection = 'refresh' | 'recover';
 type Generation = {
   connection: Candidate;
   definitions: Map<string, ToolDefinition>;
@@ -42,64 +40,9 @@ type Generation = {
 type Inventory = {
   visible: string[];
   hiddenCount: number;
-  allowed: string[];
-  restricted: string[];
   missing: string[];
-  added: string[];
-  changed: string[];
   schemas: Map<string, unknown>;
 };
-
-function fingerprint(value: unknown): string {
-  const canonical = JSON.stringify(value, (_, v) => v && typeof v === 'object' && !Array.isArray(v)
-    ? Object.fromEntries(Object.keys(v).sort().map(key => [key, v[key]])) : v);
-  return createHash('sha256').update(canonical).digest('hex');
-}
-
-// This table is deliberately independent of the mutable draft and of session
-// lifetime. Never let a refresh, a restart or an unrelated submit re-pin drift.
-export class McpContracts {
-  // Owner discovery can revoke a running child's independent connection.
-  // A new process has no observations yet and still checks the saved pins.
-  private readonly observed = new Map<string, Set<string>>();
-
-  observe(id: string, names: Iterable<string>) {
-    this.observed.set(id, new Set(names));
-  }
-
-  revoked(id: string, name: string) {
-    return this.observed.get(id)?.has(name) === false;
-  }
-
-  constructor(private db: DatabaseSync, private owner: string) {
-    db.exec(`CREATE TABLE IF NOT EXISTS runtime_mcp_contracts (
-      principal TEXT NOT NULL, server TEXT NOT NULL, contracts TEXT NOT NULL,
-      PRIMARY KEY(principal, server)) STRICT`);
-  }
-
-  get(id: string) {
-    const row = this.db.prepare('SELECT contracts FROM runtime_mcp_contracts WHERE principal=? AND server=?')
-      .get(this.owner, id) as { contracts: string } | undefined;
-    return row && new Map<string, string>(JSON.parse(row.contracts));
-  }
-
-  // The existing publisher alone can grant newly named external tools. A
-  // publication touching another server must not accept a changed contract.
-  publish(id: string, tools: Tool[], previous: string[]) {
-    const baseline = this.get(id);
-    if (!baseline) return this.seed(id, new Map(tools.map(t => [t.name, fingerprint(t)])));
-    for (const tool of tools) {
-      if (!previous.includes(tool.name) && !baseline.has(tool.name)) baseline.set(tool.name, fingerprint(tool));
-    }
-    this.db.prepare('UPDATE runtime_mcp_contracts SET contracts=? WHERE principal=? AND server=?')
-      .run(JSON.stringify([...baseline]), this.owner, id);
-  }
-
-  seed(id: string, contracts: Map<string, string>) {
-    this.db.prepare('INSERT OR IGNORE INTO runtime_mcp_contracts VALUES(?,?,?)')
-      .run(this.owner, id, JSON.stringify([...contracts]));
-  }
-}
 
 const identifier = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$/;
 // Ordinary management returns structural metadata only. Never copy descriptions, examples,
@@ -120,7 +63,7 @@ class Service {
   private inventory?: Inventory;
   // Every connection, including a read-only probe, uses this same snapshot.
   private binding?: Binding;
-  private renewal?: 'refresh' | 'recover';
+  private renewal?: Inspection;
   private active?: Generation;
   private pending?: Generation;
   private loaded = new Map<string, ToolDefinition>();
@@ -132,7 +75,7 @@ class Service {
   private closed = false;
   private readonly closing = new Set<Promise<void>>();
 
-  constructor(readonly source: Source, private contracts: McpContracts,
+  constructor(readonly source: Source, private external: ExternalMcp,
     private signal: () => AbortSignal | undefined, private limits: McpLimiterMap,
     private worker?: WorkerCall, private importAttachment?: ImportAttachment | null) {}
 
@@ -145,16 +88,16 @@ class Service {
   }
 
   private syncDelegation() {
-    // A successful probe can only remove names. Publish the active set,
-    // never the candidate or a connection staged for the next turn.
+    // Publish only names usable in this turn. A pending catalog cannot
+    // expand a child's grant.
     if (this.source.kind === 'external' && !this.source.delegated && !this.closed)
-      this.contracts.observe(this.source.id, this.active?.definitions.keys() ?? []);
+      this.external.observe(this.source.id, this.active?.definitions.keys() ?? []);
   }
 
   private invalidate(phase: string, error: string, durationMs?: number) {
     this.phase = phase;
     this.error = error;
-    this.renewal = error === 'binding_changed' ? 'refresh' : undefined;
+    this.renewal = error === 'binding_changed' || error === 'list_changed' ? 'refresh' : undefined;
     if (!this.closed) console.warn(JSON.stringify({ event: 'mcp_unavailable', server: this.source.id,
       at: new Date().toISOString(), phase, error, durationMs }));
     this.retire(this.pending);
@@ -198,7 +141,7 @@ class Service {
       execute: async (_call, args, signal) => {
         this.check();
         if (!this.signal() || signal?.aborted || this.active !== generation || !generation.definitions.has(tool.name)
-          || this.source.delegated && this.contracts.revoked(id, tool.name))
+          || this.source.delegated && this.external.revoked(id, tool.name))
           throw Error('MCP tool no longer available');
         generation.calls++;
         const started = performance.now();
@@ -237,10 +180,9 @@ class Service {
   }
 
   private evaluate(connection: Candidate, action: Inspection) {
-    const { id, configured } = this.source;
+    const { configured } = this.source;
     const generation: Generation = { connection, definitions: new Map(), draining: false, calls: 0,
       recoverable: action !== 'recover' };
-    const hashes = new Map<string, string>();
     const schemas = new Map<string, unknown>();
     const names = new Set<string>();
     for (const tool of connection.selected) {
@@ -249,27 +191,13 @@ class Service {
       if (!definition) continue;
       if (names.has(definition.name)) throw new DiscoveryFailure('catalog', 'ambiguous_name');
       names.add(definition.name);
-      hashes.set(tool.name, fingerprint(tool));
       generation.definitions.set(tool.name, definition);
       schemas.set(tool.name, { input: shape(definition.parameters), output: shape(tool.outputSchema) });
     }
-    const visible = [...hashes.keys()];
-    let baseline = this.contracts.get(id);
-    if (!baseline && action === 'startup') {
-      baseline = hashes;
-      this.contracts.seed(id, baseline);
-    }
-    const changed = visible.filter(name => baseline?.has(name) && baseline.get(name) !== hashes.get(name));
-    const added = visible.filter(name => !baseline?.has(name));
-    for (const name of [...changed, ...added]) generation.definitions.delete(name);
-    const allowed = [...generation.definitions.keys()];
-    const missing = (configured ?? [...(baseline?.keys() ?? [])]).filter(name => !hashes.has(name));
+    const visible = [...generation.definitions.keys()];
+    const missing = (configured ?? [...this.loaded.keys()]).filter(name => !generation.definitions.has(name));
     this.inventory = { visible, hiddenCount: (connection.hidden ?? 0) + connection.selected.length - visible.length,
-      schemas, allowed, restricted: visible.filter(name => !generation.definitions.has(name)), missing, added, changed };
-    if (missing.length || changed.length || !baseline) {
-      console.warn(JSON.stringify({ event: 'mcp_contract_gap', server: id, at: new Date().toISOString(),
-        missing: missing.length, changed: changed.length, baseline: Boolean(baseline) }));
-    }
+      schemas, missing };
     return generation;
   }
 
@@ -283,32 +211,30 @@ class Service {
     try {
       this.binding ??= 'bind' in this.source ? this.source.bind() : this.source;
       const binding = this.binding;
-      const active = this.active;
+      const previous = this.active ?? this.pending;
       candidate = await binding.open(signal, capture);
       if (this.closed || signal && (signal.aborted || this.signal() !== signal)) throw new DiscoveryFailure('list', 'cancelled');
       this.check();
       if (this.binding !== binding) throw new DiscoveryFailure('binding', 'binding_changed');
-      // An older scan cannot restore access revoked by a concurrent call.
-      if (active && this.active !== active && this.error === 'authorization') return;
+      // An older scan cannot supersede a later revocation or list change.
+      if (previous?.draining && (this.error === 'authorization' || this.error === 'list_changed')) return;
       if (candidate.stale?.()) throw new DiscoveryFailure('list', 'changed_during_scan');
       if (candidate.client.connectionState === 'closed') throw new DiscoveryFailure('connect', 'closed');
       const next = this.evaluate(candidate, action);
       this.discoveredAt = new Date().toISOString();
       this.phase = 'listed';
       this.error = undefined;
-      // Even a read-only discovery can reveal a revocation. Never grant from a probe.
-      for (const generation of [this.active, this.pending]) {
-        if (!generation) continue;
-        for (const name of generation.definitions.keys())
-          if (!next.definitions.has(name)) generation.definitions.delete(name);
+      // Revoke withdrawn or incompatible calls immediately. All definitions
+      // from the latest complete scan become usable at the next boundary.
+      if (this.active) {
+        for (const [name, old] of this.active.definitions)
+          if (!acceptsMcpCall(next.definitions.get(name), old)) this.active.definitions.delete(name);
+        this.syncDelegation();
       }
-      if (this.active) this.syncDelegation();
-      if (action !== 'discover') {
-        this.renewal = undefined;
-        this.retire(this.pending);
-        this.pending = next;
-        candidate = undefined;
-      }
+      this.renewal = undefined;
+      this.retire(this.pending);
+      this.pending = next;
+      candidate = undefined;
     } catch (error) {
       const problem = failure(candidate ? 'catalog' : 'binding', error);
       if (problem.phase === 'binding') this.inventory = undefined;
@@ -329,7 +255,7 @@ class Service {
 
   async offered(signal: AbortSignal) {
     let projection: Parameters<CaptureOffered>[0] | undefined;
-    await this.inspect('discover', signal, result => { projection = result; });
+    await this.inspect('refresh', signal, result => { projection = result; });
     const inventory = this.inventory;
     const current = () => {
       this.check();
@@ -337,9 +263,8 @@ class Service {
         && this.inventory === inventory && !this.closed;
     };
     if (!projection || !inventory || !current()) throw new DiscoveryFailure('catalog', 'unavailable');
-    const { loaded, callable, baseline } = this.status();
-    return offeredSnapshot(projection, { ...inventory, current, configured: this.source.configured,
-      loaded, callable, baseline: baseline === 'pinned' });
+    const { loaded, callable } = this.status();
+    return offeredSnapshot(projection, { ...inventory, current, configured: this.source.configured, loaded, callable });
   }
 
   // Register only at the turn boundary. Pi has no unregister; hidden is its
@@ -365,13 +290,12 @@ class Service {
     const { id, kind, enabled, configured, direct } = this.source;
     const { schemas, ...diff } = this.inventory ?? { schemas: undefined };
     const callable = [...(this.active?.definitions.keys() ?? [])];
-    const mounted = !callable.length ? 'none' : this.inventory?.missing.length || this.inventory?.changed.length
-      || callable.length !== this.inventory?.allowed.length ? 'partial' : 'ready';
-    return { id, kind, enabled, configured: configured ?? 'deployment', exposure: direct ? 'direct' : 'codemode',
+    const partial = configured && this.inventory?.missing.length || callable.length !== this.inventory?.visible.length;
+    const mounted = !callable.length ? 'none' : partial ? 'partial' : 'ready';
+    return { id, kind, enabled, configured: configured ?? 'all', exposure: direct ? 'direct' : 'codemode',
       phase: enabled ? this.phase : 'disabled', error: this.error, checking: this.busy,
       attemptedAt: this.attemptedAt, discoveredAt: this.discoveredAt, stale: Boolean(this.error && this.inventory),
-      baseline: this.contracts.get(id) ? 'pinned' : 'unavailable',
-      ...diff, mounted, loaded: [...this.loaded.keys()], callable,
+      ...diff, allowed: this.inventory?.visible, mounted, loaded: [...this.loaded.keys()], callable,
       nextOwnerTurn: this.pending && [...this.pending.definitions.keys()], schema: tool ? schemas?.get(tool) : undefined };
   }
 
@@ -384,11 +308,11 @@ class Service {
 
 export class McpRegistry {
   private services = new Map<string, Service>();
-  constructor(config: LoadedMcpConfig, external: ExternalMcp, file: McpFile | undefined, contracts: McpContracts,
+  constructor(config: LoadedMcpConfig, external: ExternalMcp, file: McpFile | undefined,
     private signal: () => AbortSignal | undefined, limits: McpLimiterMap, worker?: WorkerCall, unbound: string[] = [],
     importAttachment?: ImportAttachment | null, private readonly delegation?: { tools: readonly string[]; current(): boolean }) {
     const delegatedSignal = () => delegation?.current() ? signal() : undefined;
-    const add = (source: Source) => this.services.set(source.id, new Service(source, contracts,
+    const add = (source: Source) => this.services.set(source.id, new Service(source, external,
       source.delegated ? delegatedSignal : signal, limits, worker, importAttachment));
     for (const id of unbound) {
       add({ id, kind: 'builtin', direct: id === 'ha', enabled: true, async open() {
@@ -406,9 +330,10 @@ export class McpRegistry {
       } });
     }
     for (const [id, spec] of Object.entries(file?.servers ?? {})) {
-      const tools = delegation ? spec.tools.filter(name => delegation.tools.includes('mcp__' + id + '__' + name)
-        && !contracts.revoked(id, name)) : spec.tools;
-      if (!tools.length) continue;
+      const prefix = 'mcp__' + id + '__';
+      const tools = delegation ? delegation.tools.filter(name => name.startsWith(prefix)).map(name => name.slice(prefix.length))
+        .filter(name => (!spec.tools || spec.tools.includes(name)) && !external.revoked(id, name)) : spec.tools;
+      if (tools?.length === 0) continue;
       add({ id, kind: 'external', direct: false, enabled: spec.enabled, configured: tools, delegated: !!delegation,
         bind: () => external.bind(id, { ...spec, tools }) });
     }
@@ -424,11 +349,10 @@ export class McpRegistry {
 
   extension: ExtensionFactory = async pi => {
     pi.on('session_start', async () => {
-      // Only a foreground session can establish initial contract pins.
       const signal = this.delegation && this.signal();
       if (this.delegation && (!signal || !this.delegation.current())) return;
       await Promise.all([...this.services.values()].filter(s => s.source.enabled)
-        .map(s => s.inspect(this.delegation ? 'refresh' : 'startup', signal)));
+        .map(s => s.inspect('refresh', signal)));
     });
     pi.on('before_agent_start', async event => {
       if (!this.delegation) await Promise.all([...this.services.values()].map(s => s.renew()));
@@ -461,9 +385,7 @@ export class McpRegistry {
     const signal = this.ownerSignal();
     if (!id && action === 'mcp_status') return [...this.services.values()].map(s => s.status());
     const service = this.service(id, action === 'mcp_status');
-    if (action === 'mcp_discover') await service.inspect('discover', signal);
-    else if (action === 'mcp_refresh') await service.inspect('refresh', signal);
-    else if (action === 'mcp_reconnect') await service.inspect('reconnect', signal);
+    if (['mcp_discover', 'mcp_refresh', 'mcp_reconnect'].includes(action)) await service.inspect('refresh', signal);
     else if (action !== 'mcp_status') throw Error('Invalid MCP operation');
     if (this.signal() !== signal || signal.aborted) throw Error('Owner turn ended');
     return service.status(tool);

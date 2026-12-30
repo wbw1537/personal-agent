@@ -46,6 +46,24 @@ event ID because separate alerts can have identical text. Keep notifications
 out of Pi's branch and A2UI replay. A background task can send an alert
 without opening an episode, and its private instructions must stay hidden.
 
+When a private review finishes, publish only the main Agent's committed
+`completed` or `decision_required` text. Store the assistant reply and
+its notification in the same transaction. Use the event ID for identity
+and bind the message to the principal and episode at publication time.
+A Worker can finish in a later episode. Its original receipt still identifies
+the assignment. A tool proposal alone may be cancelled before commit.
+Old alerts keep their original presentation.
+
+The Console reads these replies in episode history, including after the
+outbox rolls over. Its unfiltered `history=1` subscription skips the matching
+pushes. QQ and Android receive them on their existing subscriptions.
+Exploration findings and service alerts stay in the notification timeline.
+After a restart an HTTP error can leave the browser's event stream closed
+while ordinary chat works. [Reconnect](../web/src/events.ts) using the last
+received notification sequence, with backoff even if the login check also
+failed. Stop on confirmed logout or unmount. Returning to a suspended tab
+should recover a half-open connection without replaying any user request.
+
 For foreground turns completed outside the Console, compare the latest
 episode page's `historyVersion` with the `history` event sent on connection
 and on changes to Console subscribers (`history=1`). This also covers a
@@ -294,7 +312,7 @@ Only the default principal's admitted foreground execution gets the MCP
 management actions of `runtime`. At native dispatch, take the callable
 external names from [the registry](../src/mcp-registry.ts) and intersect
 them with the role and task restrictions. The child's own codemode session
-checks the contract, publication and credential generation again. A new
+checks the selected names, publication and credential generation again. A new
 publication requires a new delegation. Losing a grant blocks access even
 in a running child. Never copy a token into its receipt. An ordinary bearer,
 trigger, private review or verification task gains no external names from
@@ -312,7 +330,7 @@ for connection and six seconds for listing, 64 pages, 1 MB per message and
 1,024 tools. Reject duplicate cursors or names and incomplete scans. Never
 return raw exceptions, cursors, authorization data or server instructions.
 Ordinary management reports identifiers and structural schema fields. For
-external services it selects names from the published `mcp.json`. Hidden
+external services it applies any explicit selection in `mcp.json`. Hidden
 tools contribute only to a count. Treat all remote metadata
 as untrusted, including descriptions, annotations and schema fields.
 
@@ -321,9 +339,9 @@ and schemas. A direct `runtime` call with `action:"mcp_discover"`, a configured
 server and `view:"offered"` creates a [private projection](../src/mcp-offered.ts)
 from the same scan before applying the execution allowlists. It uses the
 existing destination and identity. Ordinary discovery and registration still
-consume only the selected tools. The projection cannot feed publication,
-baseline approval, installation or dispatch. The Email draft policy applies
-to both views.
+consume only the selected tools. The same scan can stage a fresh permitted
+catalog. Paging through the projection grants no additional access.
+The Email draft policy applies to both views.
 
 An external credential identifies a server, its exact HTTPS destination
 and its bearer. Binding a second list of tool names to the credential made
@@ -347,24 +365,19 @@ An incomplete wire scan fails without serving a previous private snapshot.
 Use fresh discovery after a new scan, binding or Runtime revision change,
 or a new foreground delivery. A script cannot initiate a private probe.
 
-Existing installations have no historical fingerprints. The first successful
-owner startup for each server establishes the baseline from the existing
-deployment policy and external allowlist. It cannot identify a change that
-predates that baseline. Runtime stores only names and canonical definition
-hashes in `runtime_mcp_contracts` in the existing SQLite database. This
-additive table survives session changes, restarts and unrelated publications.
-An old binary ignores it. Include the database and sidecars in the stopped
-writer snapshot. Restoring an older snapshot also rolls back its baselines.
+Trust belongs to the configured endpoint and its identity. A server can
+change its implementation while leaving a description intact. Conversely,
+changing a few words in a Worker description once disabled dispatch across
+restarts, even though the Agent supplied its own description. Accept current
+schemas and descriptions from a successful scan. An omitted `tools` field
+includes newly offered names. For a service restricted to `["search"]`,
+adding `publish` upstream must leave it unavailable. A missing tool drops
+out of the catalog. Keep task restrictions, input validation, and local
+rules such as draft-only email at execution time. A read-only hint never
+grants permission.
 
-Changing a schema, description, execution hint or other tool metadata
-blocks the affected name. Metadata cannot prove unchanged server behavior.
-A new name needs a separate authorized policy change. Publishing an explicit
-new external name pins its verified definition.
-There is no management action to accept same-name drift or expand a built-in
-baseline. Restore the pinned contract or arrange a separately reviewed
-migration. Never infer permission from a read-only hint. With no baseline
-after failed first startup, use discovery to diagnose the failure and allow
-a new owner session to establish the initial baseline after recovery.
+The runtime ignores old rows in `runtime_mcp_contracts`. Keep the old table
+for recovery. Returning to an older binary can restore its earlier checks.
 
 Each external service retains a private snapshot of the last attempted
 binding, even on failure. Every owner turn checks local bindings before
@@ -372,20 +385,21 @@ mounting tools. Changed credentials retire the old client and trigger one
 new scan for that service. The check before dispatch also blocks old calls
 mid-turn. A failed attempt can recover when the file is corrected. Checking
 an unchanged binding adds no network traffic. Publication rechecks every binding
-after verification so a concurrent rotation cannot pin stale definitions.
+after verification so a concurrent rotation cannot publish stale definitions.
 A changed Runtime publication replaces the registry on the next owner
 turn. Until then management reports `next_owner_turn_required`.
 
 A fresh connection isolates paging and negotiated header metadata from
 in-flight requests. Both refresh actions therefore rebuild the transport.
 A failed scan closes the candidate, blocks that service and marks historical
-inventory stale. A complete list missing one configured name keeps the other
-unchanged tools available. Successful probes can revoke access immediately.
-Refresh, reconnect and automatic rebinding stage replacement clients. Dispatch checks
-the active generation, owner, resource revision and external binding again
+inventory stale. If a service removes a tool, the other tools on its
+complete list stay available. Successful probes can revoke access immediately.
+Discovery, refresh, reconnect and automatic rebinding stage replacement
+clients. Dispatch checks the active generation, owner, resource revision and external binding again
 after waiting for a concurrency slot. Existing calls finish on the retiring
 connection. Received `notifications/tools/list_changed` invalidate the
-generation before another dispatch or status check. External GET streams
+generation before another dispatch or status check. The next eligible
+owner turn can load a fresh catalog. External GET streams
 stay disabled and stateless subscriptions are not opened. A server may send
 no notification, so explicit discovery remains available.
 
@@ -400,14 +414,14 @@ in flight. A later explicit refresh can verify access again.
 
 If the owner client closes, use the staged replacement when available.
 Otherwise the next authorized foreground turn gets one connection and catalog
-scan under the existing binding, allowlist and pinned contracts. A failed scan
+scan under the existing binding and tool selection. A failed scan
 stays blocked. A recovered connection must return a tool response before it
 can trigger another automatic recovery. Explicit refresh and credential
 rotation remain available. Neither recovery nor status runs a business call.
 
 Regression cases in [registry tests](../tests/mcp-registry.test.ts) and
 [Pi integration tests](../tests/agent.test.ts) exercise paged HTTP discovery,
-failed authorization and recovery, contract drift, restricted metadata,
+failed authorization and recovery, catalog changes, restricted metadata,
 draining connections, revocation, actual direct and codemode declarations,
 Worker correlation and owner-to-bearer isolation.
 
@@ -435,7 +449,7 @@ copies against the original and checks what reached the next model call.
 Email MCP combines reading and composing in `messages`. Omitting `draft` on
 `new`, `reply` or `forward` would attempt immediate delivery. Keep these actions
 available for drafts and leave delivery to the user's mail client. Apply the
-[email policy](../src/email-mcp.ts) before freezing tool descriptions so the
+[email policy](../src/email-mcp.ts) before registering tool descriptions so the
 initial catalog, live discovery and message help all describe the same behavior.
 Enforce it again on each call, including saved extensions that skip Pi discovery.
 For example, an old reply call with `draft: false` must reach the server once
@@ -813,8 +827,9 @@ the foreground inbox. A worker diagnosis cannot use the finding route.
 A burst of stock alerts must not displace a request for approval. Remove
 the shared hourly quota, retain source-specific cooldowns, deduplication
 and quiet hours. A single outbox entry targets QQ and Android by default.
-Honor explicit lists, including QQ-only alerts. The Console timeline
-retains all channels. The [Android client](android-client.md) keeps its
+Honor explicit lists, including QQ-only alerts. The Console timeline shows
+the main Agent's published replies in chat and keeps alerts from all channels.
+The [Android client](android-client.md) keeps its
 own replay cursor. Ordinary reply completion only reaches the initiating
 Console session, with no conversation text or durable notification entry.
 Test a reconnect, a second device, a superseded turn and logout in the

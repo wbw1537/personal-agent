@@ -120,7 +120,7 @@ async function fixture(t: TestContext) {
   });
   const address = server.address();
   assert(address && typeof address === 'object');
-  const publish = (names: string[]) => resources.submit('mcp.json', {
+  const publish = (names?: string[]) => resources.submit('mcp.json', {
     'mcp.json': JSON.stringify({ servers: { docs: { credential: 'docs', tools: names } } }),
   }, AbortSignal.timeout(2000));
   await publish(['read', 'write']);
@@ -201,12 +201,12 @@ test('only trusted native children can use current external tools, intersecting 
   assert.deepEqual((await f.dispatch({ allowedTools: [] })).received, []);
 });
 
-test('active children lose revoked bindings, changed contracts and removed Runtime tools', async t => {
+test('active children follow changed definitions but lose revoked bindings and removed Runtime tools', async t => {
   const f = await fixture(t);
   assert.deepEqual((await f.dispatch({}, false, f.rotate)).received, []);
   assert.deepEqual((await f.dispatch()).received, ['read', 'write']);
   f.upstream.changed = true;
-  assert.deepEqual((await f.dispatch()).received, ['write']); // Child scans must never pin drift.
+  assert.deepEqual((await f.dispatch()).received, ['read', 'write']);
   f.upstream.changed = false;
   const stale = await f.dispatch({}, false, async () => {
     f.upstream.names = ['write', 'private'];
@@ -214,7 +214,7 @@ test('active children lose revoked bindings, changed contracts and removed Runti
     assert.deepEqual(status.missing, ['read']);
     f.upstream.names = ['read', 'write', 'private'];
     const restored = await f.ask({ name: 'runtime', args: { action: 'mcp_discover', server: 'docs' } });
-    assert.deepEqual(restored.callable, ['write']); // A diagnostic scan cannot restore revoked access.
+    assert.deepEqual(restored.callable, ['write']); // A scan cannot restore access during the same turn.
   });
   assert.deepEqual(stale.received, ['write']);
   // The replacement version authorizes a previously hidden tool. An old
@@ -222,6 +222,18 @@ test('active children lose revoked bindings, changed contracts and removed Runti
   assert.deepEqual((await f.dispatch({}, false, async () => { await f.publish(['read', 'private']); })).received, []);
   await f.publish(['read']);
   assert.deepEqual((await f.dispatch()).received, ['read']);
+});
+
+test('server-level trust grants a child only the names available to the parent at dispatch', async t => {
+  const f = await fixture(t);
+  f.upstream.names = ['read', 'write'];
+  await f.publish();
+  const status = await f.ask({ name: 'runtime', args: { action: 'mcp_status', server: 'docs' } });
+  assert.equal(status.configured, 'all');
+  assert.deepEqual(status.callable, ['read', 'write']);
+  f.upstream.names.push('private');
+  assert.deepEqual((await f.dispatch({ allowedTools: ['mcp__docs__*'] })).received, ['read', 'write']);
+  assert.deepEqual((await f.dispatch({ allowedTools: [write] })).received, ['write']);
 });
 
 test('a saved grant cannot switch accounts or gain newly published tools when the child restarts', async t => {

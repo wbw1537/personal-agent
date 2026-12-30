@@ -45,7 +45,7 @@ export class Outcome {
     return blocked;
   }
 
-  async commit(signal: AbortSignal) {
+  async commit(signal: AbortSignal, episodeId?: string) {
     if (!this.report || this.blocked(this.report.reason)) return;
     const { reason, title, text } = this.report;
     const { workerDelivery, subagentReturn: child } = this.turn;
@@ -54,8 +54,11 @@ export class Outcome {
     const dedupeKey = reason === 'completed' ? 'completed:' + this.workId + (revision ? ':' + revision : '')
       : (reason === 'finding' ? 'explore:' : 'decision:') + deliveryId;
     await this.store.notify(this.principal, { text, title, urgency: reason === 'finding' ? 'low' : 'normal',
-      dedupeKey, dedupeWindowSeconds: 86400 }, signal, child?.subagentId,
-      reason === 'completed' && this.store.work.get(this.principal, this.workId) ? { workId: this.workId, revision } : undefined);
+      dedupeKey, dedupeWindowSeconds: 86400 }, signal, child?.subagentId, {
+      episodeId: reason === 'finding' ? undefined : episodeId,
+      completed: reason === 'completed' && this.store.work.get(this.principal, this.workId)
+        ? { workId: this.workId, revision } : undefined,
+    });
   }
 }
 

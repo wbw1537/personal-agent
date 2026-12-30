@@ -679,7 +679,7 @@ test('a foreground interrupt preempts a private review and resumes it without sp
 });
 
 test('one private inference claims simultaneous same-work results and reports one outcome', async t => {
-  const { run, store, returns } = await fixture(t, body => body.messages.at(-1)?.role === 'tool'
+  const { run, env, store, returns } = await fixture(t, body => body.messages.at(-1)?.role === 'tool'
     ? reply('verified') : reply(undefined, [report]));
   for (const id of ['left', 'right']) {
     store.start('owner', id, { ...origin, requestId: 'fanout' }, 'fixture', 'parent');
@@ -690,6 +690,18 @@ test('one private inference claims simultaneous same-work results and reports on
   assert.match(user(returns()[0]!), /proof-left[\s\S]*proof-right/);
   assert.equal(run.automation!.latestOutboxSeq('owner'), 1);
   for (const id of ['left', 'right']) assert.equal(job(store, id).callback.attempts, 1);
+  const page = await run.console!.episodes('owner', 1, null);
+  const publication = run.automation!.nextOutboxEvent('owner', 0)!;
+  assert.notEqual(page.episodes[0]!.episode_id, origin.episodeId);
+  assert.deepEqual(page.episodes[0]!.turns, [{ role: 'assistant', text: 'verified whole result',
+    id: publication.id, timestamp: Date.parse(publication.createdAt) }]);
+  // The new episode has no public user turn at all. It should still show
+  // the committed answer after restart, without replaying the private batch.
+  await run.close!();
+  const restarted = await piRunner(env);
+  t.after(() => restarted.close!());
+  assert.deepEqual((await restarted.console!.episodes('owner', 1, null)).episodes[0]!.turns, page.episodes[0]!.turns);
+  assert.equal(restarted.automation!.latestOutboxSeq('owner'), 1);
 });
 
 test('a full mailbox spends no attempts and eventually delivers after admission opens', async t => {

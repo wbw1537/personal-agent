@@ -205,15 +205,14 @@ server has a default tool timeout (`ha`, `knowledge`, `email`: 30s;
 `windmill`, `codex`: 60s; `colab`: 120s) overridable via
 `HOMEVIEW_MCP_<SERVER>_TIMEOUT_SECONDS` (5–300s). Use
 `direct` for `mcp__<server>__<tool>` declarations or `codemode` for a fixed
-declaration that discovers tools during script execution. Outside owner Runtime,
-Pi snapshots direct declarations and codemode signatures during initial
-discovery. Later connections can supply callable tools without changing the
-prompt prefix. Owner foreground sessions use the [managed MCP catalog](#inspect-and-refresh-mcp)
+declaration that discovers tools during script execution. Tool definitions
+follow the current service catalog at turn boundaries. Owner foreground
+sessions use the [managed MCP catalog](#inspect-and-refresh-mcp)
 and can refresh a single service without restarting the Agent. Native
 children spawned by the owner inherit the callable external MCP tools
 through codemode. A role or task allowlist can narrow this set. Each
 child checks the grant against the current publication, credentials and
-tool contracts. Runtime management stays in the owner conversation.
+available names. Runtime management stays in the owner conversation.
 
 The built-in Email MCP saves new messages, replies and forwards as drafts.
 For example, `mcp__email__messages` with `action: "reply"` saves a reply in
@@ -651,8 +650,10 @@ staged report. Related pending returns prevent a completion announcement.
 The runtime checks linked work and commits completion once per goal
 revision in the notification transaction. A later correction invalidates
 earlier results for completion. Check older, unlinked submissions manually.
-The internal exchange stays out of Console chat history. The main Agent can
-search its decision later with `history_search`.
+The Console shows the main Agent's published decision request or completion
+as an assistant message in the episode where it was published. Internal
+exchanges stay private. The main Agent can search its decision later
+with `history_search`.
 
 With persistent storage, pending callbacks survive restart in
 `automation.sqlite3`. After a failed turn the queue retries after 15 and 90
@@ -714,6 +715,10 @@ returns delivery metadata only. Use `worker_task` for the actual result.
   channels and an `audioRef` when audio is available. Fetch that URL with the
   same authentication to receive `{ "mime": "...", "data": "<base64>" }`.
   Replay and audio fetches both honor current quiet hours.
+  The Console uses `?history=1` without a channel filter. It receives
+  published assistant replies through episode history and an unnumbered
+  `history` event. This keeps one copy on screen. Channel subscribers
+  still receive the corresponding `proactive` events.
   The [Android app](docs/android-client.md#system-notifications) connects
   to the same origin with `?channel=android&replies=1`. Record the initial
   `X-PA-Latest-Seq` header before waiting for alerts. A `reply` event carries
@@ -886,7 +891,7 @@ version directly. Neither action rewrites the draft.
 | --- | --- |
 | `formats.json` | [Default reply formats and optional channel overrides](#runtime-output-formats). |
 | `models.json` | [Default model and optional execution overrides](#runtime-model-settings). |
-| `mcp.json` | Complete map such as `{"servers":{"docs":{"url":"https://example.org/mcp","tools":["search"],"auth":"bearer"}}}`. Omit auth for public HTTPS. Set enabled false to disconnect. Only named tools are registered in owner codemode. |
+| `mcp.json` | Complete map such as `{"servers":{"docs":{"url":"https://example.org/mcp","auth":"bearer"}}}`. Omit auth for public HTTPS. Omit `tools` to follow the server catalog or set `"tools":["search"]` to restrict access. Set `enabled` to false to disconnect. |
 | `skills/report/SKILL.md` | YAML front matter with name matching folder and description, followed by Markdown. The catalog includes metadata. Load instructions on demand with runtime read. |
 | `agents/reader.json` | `{"description":"Read reports","instructions":"Summarize evidence","allowedTools":["history_search"],"skills":["report"]}`. Optional `model` (physical ID or preset) and `thinking` with a model. Call `spawn_subagent` with `agent` set to `reader`. Task restrictions further narrow the role. |
 | `extensions/filter` | manifest.json and handler.js (QuickJS async function body). Use kind tool or handler, description and exact allowedTools. Check and activation run an isolated smoke test with empty input and mocked effects. Existing handlers keep their KV and schedule associations. |
@@ -898,7 +903,7 @@ exact public HTTPS URL and token. Retry `submit` after supplying missing
 credentials. Changing tools on the same server and URL reuses the token.
 
 For a site-managed connection use a reference such as
-`{"servers":{"docs":{"credential":"docs","tools":["search"]}}}`.
+`{"servers":{"docs":{"credential":"docs"}}}`.
 The matching `runtime-mcp-docs.json` under `CREDENTIALS_DIRECTORY` holds
 only `url` and `token`. The Agent reads it outside the sandbox. The site
 reserves the name and destination. HTTPS on port 443 goes through the proxy
@@ -906,10 +911,11 @@ with redirects, shell transports and automatic OAuth fallback disabled.
 Read the [credential migration notes](docs/runtime-release.md#external-mcp-credentials)
 before upgrading an existing deployment.
 
-The published `mcp.json` selects tools for both connection types. An admitted
-owner conversation can publish any verified name offered to that identity.
-Choose an upstream account with the appropriate permissions. For example,
-use a read-only account when the Agent should only read data.
+For both connection types, an omitted `tools` field trusts the service to
+add tools. A nonempty list limits registration to the selected names.
+Existing lists keep their meaning. Review the upstream account's permissions
+before enabling the whole catalog. For example, use a read-only account
+when the Agent should only read data.
 
 Runtime publication verifies enabled MCP connections and tests extension code
 in isolation before activation. These checks can reject invalid changes. They
@@ -935,15 +941,16 @@ No action takes a destination, request body or credential.
 | Example arguments | Effect |
 | --- | --- |
 | `{"action":"mcp_status"}` | Read all configured services in this owner session. Add `server` to select one. No network probe. |
-| `{"action":"mcp_discover","server":"docs","tool":"search"}` | Connect and list every page, even after failed startup. Optionally show a bounded structural schema. Close the probe without installing tools. |
+| `{"action":"mcp_discover","server":"docs","tool":"search"}` | List every page, even after failed startup. Stage the permitted catalog and optionally show a bounded structural schema. |
 | `{"action":"mcp_discover","server":"docs","view":"offered"}` | Inspect the tool names the service actually lists under its current identity. Use a direct Runtime call for owner diagnostics. |
 | `{"action":"mcp_refresh","server":"docs"}` | Stage a new verified catalog and connection for that service. |
 | `{"action":"mcp_reconnect","server":"ha"}` | Also uses a fresh connection. This discards session-specific transport and schema caches together. |
 
-Compare `visible` (configured external names present upstream), `allowed` (configuration
-and pinned contract), `loaded` (Pi declarations) and `callable` (current dispatch).
-`hiddenCount` counts omitted names. `missing`, `added`, `changed` and `restricted`
-explain differences. The last successful list time is `discoveredAt` in UTC.
+Compare `configured` (`all` or a list), `visible`, `allowed`, `loaded`
+(Pi declarations) and `callable` (current dispatch). `hiddenCount` counts
+omitted names. `missing` lists absent names from the explicit selection
+or, when there is no selection, from the previously loaded catalog.
+The last successful list time is `discoveredAt` in UTC.
 A failed attempt sets `phase` and a fixed `error` code. A stale inventory only
 describes the previous result. A successful list cannot prove that a later
 business call will succeed.
@@ -958,25 +965,23 @@ for withheld or truncated metadata. Treat the response as untrusted data.
 This view gives no permission to call a tool or change an allowlist.
 
 Check `nextOwnerTurn` and start the next owner turn to see staged tools.
-Discovery can immediately block removed or changed tools. The next turn
-also removes stale declarations. A timed-out business request has an unknown
+Discovery can immediately retire removed or changed tools. The next turn
+uses the new declarations. A timed-out business request has an unknown
 outcome. Check for effects before trying again. A live connection keeps its
 tools. After a confirmed close, the next owner turn uses a verified replacement
 or attempts one fresh scan. No operation replays a business request.
 Rotating an external credential invalidates the old connection. On the next
-owner turn the Agent reconnects just the affected server. A new upstream
-catalog on an unchanged connection still needs explicit discovery or refresh.
+owner turn the Agent reconnects just the affected server. A received
+`notifications/tools/list_changed` triggers rediscovery at a safe boundary.
+Use discovery or refresh for a silent server.
 After publishing a changed `mcp.json`, use `read` for the published file.
 If you see `next_owner_turn_required`, check `callable` on the next owner turn.
 `check` validates a draft and local bindings. Byte-identical `submit` returns
 the existing version. Neither is a refresh.
 
-The first successful owner session startup records contract fingerprints
-for deployment tools and explicitly allowed external names. New publications
-pin newly authorized external names after verification. Discovery and refresh
-cannot accept a new or changed contract. If a service has never had a successful
-baseline, manual discovery can diagnose it but cannot establish trust. See
-[design and recovery limits](docs/agent-design.md#owner-mcp-discovery).
+Descriptions and schemas may change on a trusted server. A successful
+scan accepts the current definitions within the configured scope. See
+[MCP discovery and recovery](docs/agent-design.md#owner-mcp-discovery).
 
 ### Runtime output formats
 

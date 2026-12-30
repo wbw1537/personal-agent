@@ -1,5 +1,6 @@
 import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
@@ -190,9 +191,8 @@ function formatServerInstructions(tools: readonly ToolMetadata[]): string | unde
     .join('\n\n');
 }
 
-// Pi 1.10 renders declarations in a per-turn section. Render the startup
-// snapshot once for our fixed tool prefix, keeping server instructions in
-// Pi's mcp_servers section and execution on the live registry.
+// Render the current session's indirect declarations at a turn boundary.
+// Server instructions stay in Pi's mcp_servers section.
 function describeCodemodeTools(catalog: readonly ToolMetadata[]) {
   const names = new Set(catalog.flatMap(tool => tool.namespace ? [tool.namespace.name] : []));
   return codemodeSection({
@@ -224,6 +224,12 @@ export function scopeMcpTool(server: string, definition: ToolDefinition) {
     };
   }
   return server === 'email' ? scopeEmailTool(definition) : definition;
+}
+
+// Queued calls have already been validated against the earlier declaration.
+export function acceptsMcpCall(current: ToolDefinition | undefined, previous: ToolDefinition): current is ToolDefinition {
+  return !!current && current.label === previous.label && current.exposure === previous.exposure
+    && isDeepStrictEqual(current.parameters, previous.parameters);
 }
 
 export function guardMcpTool(definition: ToolDefinition, activeSignal: () => AbortSignal | undefined,
@@ -268,14 +274,15 @@ export function homeviewMcpExtension(
     exposure: server.config.exposure,
     limit: limiters.get(server.name),
   }));
-  let startupTools: Map<string, ToolMetadata> | undefined = new Map();
-  let startup: Promise<void> | undefined;
-  let directCatalog: ToolMetadata[] = [];
-  let directInstructions: string | undefined;
-  let declarations: string | undefined;
-  let codemodeServerSection: string | null | undefined;
   return (activeSignal: () => AbortSignal | undefined,
     workerCall?: WorkerCall, importAttachment?: ImportAttachment | null): ExtensionFactory => async pi => {
+    const live = new Map<string, ToolDefinition>();
+    const direct = new Map<string, ToolDefinition>();
+    const starting = new Set(allowed.map(server => server.name));
+    let ready!: () => void;
+    const listed = new Promise<void>(resolve => { ready = resolve; });
+    let started = false;
+    let declarations: string | undefined;
     if (codemode) {
       await createCodemodeExtension({ mode: 'on', models: false, inlineBudget: 0 })({
         ...pi,
@@ -292,33 +299,15 @@ export function homeviewMcpExtension(
           });
         },
       });
-      // Let the MCP extension list all indirect servers, even if Pi marked
-      // them pending before our discovery window elapsed.
-      pi.on('before_agent_start', event => { delete event.systemPromptOptions.sections.codemode; });
-    }
-    function freezeCatalog() {
-      if (!startupTools) return;
-      const catalog = [...startupTools.values()].sort((a, b) => a.name.localeCompare(b.name));
-      startupTools = undefined;
-      directCatalog = catalog.filter(tool => tool.exposure === 'direct');
-      directInstructions = formatServerInstructions(directCatalog);
-      if (codemode) {
-        declarations = describeCodemodeTools(catalog.filter(tool => tool.exposure === 'codemode'));
-      }
-    }
-    // Pi's startup wait covers direct servers. Extend discovery to the codemode servers
-    // with a single window shared by all sessions in the runner.
-    if (codemode && allowed.length) {
-      pi.on('session_start', () => {
-        startup ??= delay(startupWaitMs, undefined, { ref: false }).then(freezeCatalog);
+      // Pi waits only for direct servers. Give both kinds one startup
+      // window per session, ending early when they have all registered.
+      pi.on('before_agent_start', async event => {
+        if (!started && starting.size) await Promise.race([listed, delay(startupWaitMs, undefined, { ref: false })]);
+        delete event.systemPromptOptions.sections.codemode;
       });
-      pi.on('before_agent_start', async () => { await startup; });
-    } else if (codemode) {
-      freezeCatalog();
     }
 
-    const nativeWaitMs = codemode && startupTools ? 0 : startupWaitMs;
-    const native = createMcpExtension({ loadConfig: () => config, startupWaitMs: nativeWaitMs,
+    const native = createMcpExtension({ loadConfig: () => config, startupWaitMs: codemode ? 0 : startupWaitMs,
       // These entries are the fixed HTTP bindings from loadMcpConfigFromEnv.
       createTransport: ({ name, config: spec }, _cwd, authProvider) => {
         if (spec.type !== 'http') throw Error('Unsupported built-in MCP transport');
@@ -326,50 +315,48 @@ export function homeviewMcpExtension(
           ...(name === 'email' && { fetch: emailFetch }) });
       },
       logPath: '/dev/null' });
-    const direct = new Map<string, ToolDefinition>();
-    let registered = false;
     await native({
       ...pi,
       registerTool(tool) {
         const server = allowed.find(server => tool.name.startsWith(server.prefix));
         if (!server) return;
+        if (starting.delete(server.name) && !starting.size) ready();
         // Erase SDK generics at the registry boundary. Pi validates against the declared schema.
         const definition = scopeMcpTool(server.name, tool as ToolDefinition);
         if (!definition) return;
-        const { execute, ...metadata } = definition;
-        if (tool.exposure === 'hidden') startupTools?.delete(tool.name);
-        // Use the site's exposure when building the snapshot, independent of Pi's discovery state.
-        else startupTools?.set(tool.name, { ...metadata, exposure: server.exposure });
-        const guarded = guardMcpTool(definition, activeSignal, server.limit, workerCall, importAttachment);
+        if (tool.exposure === 'hidden') live.delete(tool.name);
+        else live.set(tool.name, definition);
+        const guarded = guardMcpTool({
+          ...definition,
+          async execute(...args) {
+            // Recheck after the concurrency wait, including nested calls.
+            const current = live.get(definition.name);
+            if (!acceptsMcpCall(current, definition)) throw new Error('MCP tool no longer available');
+            return current.execute(...args);
+          },
+        }, activeSignal, server.limit, workerCall, importAttachment);
         if (server.exposure === 'codemode') {
           // Late discovery rebuilds Pi's registry and reactivates allowlisted
           // tools. Indirect tools must leave the current turn's scope intact.
-          const selected = registered ? pi.getActiveTools() : undefined;
+          const selected = started ? pi.getActiveTools() : undefined;
           pi.registerTool(guarded);
           if (selected) pi.setActiveTools(selected);
         }
-        else if (tool.exposure === 'direct') direct.set(tool.name, guarded);
-        else direct.delete(tool.name);
+        else direct.set(tool.name, guarded);
       },
     });
     pi.on('before_agent_start', event => {
-      if (!codemode) freezeCatalog();
-      if (!registered) {
-        registered = true;
-        for (const definition of directCatalog) pi.registerTool({
-          ...definition,
-          async execute(...args) {
-            const live = direct.get(definition.name);
-            if (!live || live.label !== definition.label) throw new Error('MCP tool unavailable');
-            return live.execute(...args);
-          },
-        });
-      }
-      const sections = event.systemPromptOptions.sections;
-      if (directInstructions) sections.mcp_instructions = directInstructions;
-      codemodeServerSection ??= sections.mcp_servers ?? null;
-      if (codemodeServerSection !== null) sections.mcp_servers = codemodeServerSection;
-      else delete sections.mcp_servers;
+      started = true;
+      const catalog = [...live.values()].sort((a, b) => a.name.localeCompare(b.name));
+      if (codemode) declarations = describeCodemodeTools(catalog.filter(tool => tool.exposure !== 'direct'));
+      // Keep direct declarations stable during inference. Pi re-registers
+      // withdrawn names as hidden on tools/list_changed.
+      for (const definition of [...direct.values()].sort((a, b) => a.name.localeCompare(b.name))) pi.registerTool(definition);
+      direct.clear();
+      if (codemode) pi.setActiveTools(pi.getActiveTools());
+      const instructions = formatServerInstructions(catalog.filter(tool => tool.exposure === 'direct'));
+      if (instructions) event.systemPromptOptions.sections.mcp_instructions = instructions;
+      else delete event.systemPromptOptions.sections.mcp_instructions;
     });
   };
 }

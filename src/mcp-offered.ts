@@ -98,8 +98,7 @@ function projectOffered(server: string, offered: readonly Tool[], secrets: strin
 }
 
 type Access = {
-  configured?: string[]; missing: string[]; changed: string[]; allowed: string[]; loaded: string[]; callable: string[];
-  baseline: boolean; current: () => boolean;
+  configured?: string[]; missing: string[]; loaded: string[]; callable: string[]; current: () => boolean;
 };
 
 export function offeredSnapshot(projection: Projection, access: Access) {
@@ -110,8 +109,7 @@ export function offeredSnapshot(projection: Projection, access: Access) {
     details.set(id, tool);
     const runtimeAllowed = !access.configured || access.configured.includes(name);
     const loaded = access.loaded.includes(name);
-    const blockedBy = !runtimeAllowed ? 'runtime' : !access.baseline ? 'no_baseline'
-      : access.changed.includes(name) ? 'contract_changed' : !access.allowed.includes(name) ? 'unapproved'
+    const blockedBy = !runtimeAllowed ? 'runtime'
       : !loaded ? 'not_loaded' : !access.callable.includes(name) ? 'inactive' : undefined;
     return { id, name, runtimeAllowed, loaded, callable: !blockedBy, blockedBy, partial };
   });

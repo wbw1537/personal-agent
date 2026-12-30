@@ -159,6 +159,7 @@ export type NotificationInput = {
   dedupeKey?: string; dedupeWindowSeconds?: number;
 };
 type NotificationReceipt = { seq: number; id: string; quietDowngraded: boolean; audio: boolean; deduped?: true };
+type OutboxListener = (event: ProactiveEvent, inHistory: boolean) => void;
 type OutboxRow = {
   seq: number; id: string; principal: string; urgency: Urgency; title: string | null; text: string;
   speech_text: string | null; audio_mime: string | null; audio_data: string | null;
@@ -279,7 +280,7 @@ export class AutomationStore {
   readonly subagents: SubagentStore;
   readonly work: WorkContexts;
   private readonly shutdown = new AbortController();
-  private readonly outboxListeners = new Set<(event: ProactiveEvent) => void>();
+  private readonly outboxListeners = new Set<OutboxListener>();
   private synthesize?: AudioProxy['synthesize'];
 
   private checkModel(model?: string | null) {
@@ -342,6 +343,13 @@ export class AutomationStore {
           channels_json TEXT NOT NULL, quiet_downgraded INTEGER NOT NULL CHECK(quiet_downgraded IN (0,1)), created_at_ms INTEGER NOT NULL
         ) STRICT;
         CREATE INDEX IF NOT EXISTS outbox_principal ON outbox_events(principal, seq);
+        -- The outbox is a rolling delivery queue. A published reply belongs to
+        -- the conversation even after the corresponding notification expires.
+        CREATE TABLE IF NOT EXISTS conversation_replies (
+          event_id TEXT PRIMARY KEY, principal TEXT NOT NULL, episode_id TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL, text TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS replies_by_episode ON conversation_replies(principal, episode_id, created_at_ms);
         CREATE TABLE IF NOT EXISTS automation_principals (principal TEXT PRIMARY KEY) STRICT;
       `);
       const columns = (table: string) => new Set(
@@ -440,7 +448,7 @@ export class AutomationStore {
     this.synthesize = synthesize;
   }
 
-  onOutbox(listener: (event: ProactiveEvent) => void) {
+  onOutbox(listener: OutboxListener) {
     this.outboxListeners.add(listener);
     return () => { this.outboxListeners.delete(listener); };
   }
@@ -771,7 +779,7 @@ export class AutomationStore {
   }
 
   async notify(principal: string, input: NotificationInput, parent: AbortSignal, subagentId?: string,
-    completed?: WorkLink): Promise<NotificationReceipt> {
+    outcome?: { completed?: WorkLink; episodeId?: string }): Promise<NotificationReceipt> {
     const signal = AbortSignal.any([parent, this.signal]);
     signal.throwIfAborted();
     const { urgency, title, text, dedupeKey, dedupeWindowSeconds = 21_600 } = input;
@@ -791,7 +799,7 @@ export class AutomationStore {
       if (duplicate) return { duplicate };
       const policy = this.getPolicy(principal);
       const quiet = startedQuiet || mustBeQuiet(urgency, policy, now);
-      if (completed) check(this.work.markReported(principal, completed), 'Work already reported or changed.');
+      if (outcome?.completed) check(this.work.markReported(principal, outcome.completed), 'Work already reported or changed.');
       if (subagentId) check(this.subagents.markNotified(principal, subagentId),
         'Notification unavailable or already sent for this subagent.');
       const speech = !quiet && (input.speakText !== undefined || policy.defaultSpeak) ? speechText : null;
@@ -801,6 +809,9 @@ export class AutomationStore {
       `).get(uuid(), principal, urgency, title ?? null, text, speech, speech && audio ? audio.mime : null,
         speech && audio ? audio.data : null,
         JSON.stringify(channels), Number(quiet), now, dedupeKey ?? null) as OutboxRow;
+      if (outcome?.episodeId) this.db.prepare(`
+        INSERT INTO conversation_replies (event_id, principal, episode_id, created_at_ms, text) VALUES (?, ?, ?, ?, ?)
+      `).run(row.id, principal, outcome.episodeId, now, text);
       this.db.prepare(`
         DELETE FROM outbox_events WHERE principal = ? AND seq <= (
           SELECT seq FROM outbox_events WHERE principal = ? ORDER BY seq DESC LIMIT 1 OFFSET 200
@@ -814,7 +825,7 @@ export class AutomationStore {
     if (result.duplicate) return result.duplicate;
     const { event } = result;
     for (const listener of this.outboxListeners) {
-      try { listener(event); } catch { /* Subscribers cannot undo committed delivery. */ }
+      try { listener(event, Boolean(outcome?.episodeId)); } catch { /* Subscribers cannot undo committed delivery. */ }
     }
     return { seq: event.seq, id: event.id, quietDowngraded: event.quietDowngraded, audio: event.audio !== undefined };
   }
@@ -832,9 +843,19 @@ export class AutomationStore {
     return row.seq ?? 0;
   }
 
-  nextOutboxEvent(principal: string, after: number) {
-    const row = this.db.prepare('SELECT * FROM outbox_events WHERE principal = ? AND seq > ? ORDER BY seq LIMIT 1')
-      .get(principal, after) as OutboxRow | undefined;
+  episodeReplies(principal: string, episodeId: string) {
+    return this.db.prepare(`
+      SELECT event_id AS id, created_at_ms AS timestamp, text FROM conversation_replies
+      WHERE principal = ? AND episode_id = ? ORDER BY created_at_ms, rowid
+    `).all(principal, episodeId) as { id: string; timestamp: number; text: string }[];
+  }
+
+  nextOutboxEvent(principal: string, after: number, excludeReplies = false) {
+    const row = this.db.prepare(`
+      SELECT * FROM outbox_events e WHERE principal = ? AND seq > ? AND (? = 0 OR NOT EXISTS (
+        SELECT 1 FROM conversation_replies WHERE event_id=e.id AND principal=e.principal
+      )) ORDER BY seq LIMIT 1
+    `).get(principal, after, Number(excludeReplies)) as OutboxRow | undefined;
     return row && outboxView(row);
   }
 
