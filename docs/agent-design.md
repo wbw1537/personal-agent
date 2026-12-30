@@ -290,11 +290,17 @@ There is currently no general allow-once or persistent consent prompt.
 
 ### Owner MCP discovery
 
-Only the default principal's admitted foreground execution gets
-[the registry](../src/mcp-registry.ts) and the MCP actions of `runtime`.
-An ordinary bearer, a trigger, a worker return or a child retains its existing
-native tool scope. The headless extension client also stays independent.
-Owner refresh cannot alter those connections. Both interactive paths share
+Only the default principal's admitted foreground execution gets the MCP
+management actions of `runtime`. At native dispatch, take the callable
+external names from [the registry](../src/mcp-registry.ts) and intersect
+them with the role and task restrictions. The child's own codemode session
+checks the contract, publication and credential generation again. A new
+publication requires a new delegation. Losing a grant blocks access even
+in a running child. Never copy a token into its receipt. An ordinary bearer,
+trigger, private review or verification task gains no external names from
+this path. The headless extension client stays independent. See the
+[delegation and revocation tests](../tests/subagent-mcp.test.ts).
+Both interactive paths share
 the concurrency limiters, Email restrictions and Worker origin capture.
 Hybrid keeps HA direct and the others in codemode. The managed session
 builds the Pi catalog from mounted definitions at each turn boundary.
@@ -497,12 +503,42 @@ discussion and supervision. Native children and Workers run in their own
 execution contexts. Dispatch returns an admission receipt and observation
 reads the latest facts. The main Agent can record a next check and end
 its turn immediately. A terminal result or question schedules a private
-review. Progress updates alone require no model call. No additional
-scheduler or model is needed for supervision.
+review. Progress updates alone require no model call.
+
+### Schedule background work with Pi Durable
+
+The [shared Harness](../src/durable-work.ts) runs one `personal.supervise`
+background task per active inbox. A principal has an inbox for private
+reviews and each native child has its own. A task drains one phase,
+continues when more work is ready, sleeps until a retry deadline or waits
+for an inbox signal. A new receipt can wake a delayed task early. Coalesce
+signals during an active step and check the inbox again before sleeping.
+Publish the next signal key before committing sleep. A callback can arrive
+on either side of that commit. The user never waits for a sleeping task.
+
+Keep interactive steering in Pi AgentSession and priority in the principal
+mailbox. The existing session supplies the tool policy, MCP registry,
+memory projections, streaming reply and compaction hooks. The Harness
+owns scheduling and restart recovery. Its only task inputs are addresses.
+The standalone fixture runs without Pi dependencies.
+
+The two SQLite files have independent commits. Commit the receipt or
+assignment first, then signal its task. On open, reconcile live Durable
+tasks with outstanding application rows in both directions. A missing
+wake must leave the assignment recoverable. A duplicate wake must be
+harmless after the receipt is closed. Capture interrupted Worker claims
+when the store opens. A child can claim a new ticket before HTTP starts.
+Treating that claim as interrupted at listener startup would schedule it
+twice. See the [process exit and signal tests](../tests/durable-work.test.ts)
+and [receipt recovery tests](../tests/worker-events.test.ts).
 
 A new message chooses the reply destination when Pi consumes it at a tool
-boundary. QQ and same-session Console text can steer again after that point.
-Files and images retain full-turn validation. Preserve earlier delegations
+boundary. Keep pending QQ and same-session Console text in arrival order
+through the current tool batch. Pi can read the entire burst together.
+Remove a cancelled message by identity, including among identical texts.
+On an early stop, give any unconsumed inputs a full turn in order. Files
+and images retain full-turn validation and their place in the chat. See
+[foreground steering](../tests/foreground-steering.test.ts). Preserve earlier delegations
 across a steering handoff or a foreground disconnect. Let the model resolve
 each intent. A message can withdraw permission to post entries, continue
 an attachment investigation and ask for design advice at the same time.
@@ -524,10 +560,22 @@ takes effect only when Pi consumes that exact message. A Worker steer
 acknowledges delivery and the main Agent must still verify the result.
 Check [cross-turn and restart cases](../tests/work-context.test.ts).
 
-The [shared queue](../src/private-returns.ts) claims receipts only on mailbox
-admission. Prefer interactive messages even after a review starts. Abort
-that review, let the runner unwind and release the claims without spending a
-retry. Preserve any side-effect fence. Combine up to four ready first
+The [shared queue](../src/private-returns.ts) reselects and claims receipts
+only on mailbox admission. User input comes first, then ready Worker questions,
+ordinary results from either source and exploration. Compare local receipt
+times within each class. A delayed retry yields to ready items. Keep the two
+durable stores as the sources of truth so a queued wake-up can become a no-op.
+This follows the separation between [user steering and pending mail in Codex](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/core/src/session/input_queue.rs#L576-L604).
+Codex can append mail to the same input batch. Personal Agent gives a
+private review its own delivery because private replies and user answers
+have different destinations and tool permissions.
+
+Prefer interactive messages even after a review starts. Follow the
+[tool boundary in Codex](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/core/src/session/turn.rs#L3470-L3518).
+Interrupt inference,
+stop starting tools and let in-flight calls finish recording their results.
+Release the claims before the foreground turn without spending a retry.
+Preserve any side-effect fence. Combine up to four ready first
 deliveries of one kind for the same work and revision. Keep questions,
 exploration, recovery and truncated Worker reports separate. A failed
 receipt write retries just the acknowledgement. A successful completion
@@ -538,19 +586,47 @@ silent even after ordinary notification deduplication expires.
 
 The main Agent owns the user request, including corrections made while a
 worker runs. On completion, failure, interruption or a request for input,
-enqueue a private `worker_return` in that principal's mailbox. Use the normal
-text route and the current conversation. Keep interactive work ahead of queued
-results. Neither an Inbox bootstrap nor a new user message is required.
+enqueue a receipt for its immediate supervisor. A main Agent review uses
+the normal text route and the current conversation. A child reviews its
+own Worker results in isolation. Keep interactive work ahead of queued
+results. A private return can wake an idle supervisor.
+
+For example, the user can stop a deployment while a question is under
+review. Preserve that question until the Agent denies the exact interaction
+or the task ends. Keep the revision at receipt in `receivedRevision` when
+known so the model can compare it to later instructions. A steer alone
+leaves the question open. A confirmed answer
+still applies after another question, a late webhook or a restart.
+
+If A, B and C return while the user adds a file for C, the foreground Agent
+can select C by `workId` and `receiptId`. In that delivery, inject the
+selected report as untrusted evidence. Multiple reads share the context
+budget. Reserve a status marker per receipt before expanding the bodies.
+Removing one selection leaves the others intact. A full read followed by a confirmed
+fresh resume of the matching work, environment, workspace and thread settles
+C. Match the verified task and complete body to the tool output in Pi's
+next model input. A CodeMode script can return only the status, lose the
+middle of a long result or submit C2 before the model sees C. Each case
+leaves C queued, as do a duplicate submission key and a fork. The
+Agent can also mark one fully addressed result `handled` explicitly. Keep A
+and B pending. Never accept a generic acknowledgement for an approval.
+See the [end-to-end scenarios](../tests/supervision.test.ts).
 
 The [MCP boundary](../src/mcp.ts) forces `wait_seconds=0` on Worker
 submission and task reads across direct, nested and headless calls. Strip
-the local `workId` before transport. For main Agent submissions, persist
+the local `workId` before transport. For main and supervised submissions, persist
 a request key, scoped work reference, episode ID and bounded request and
 mandate excerpts before sending. Keep uncertain submissions visible. Check
 the remote sessions before considering a retry. Confirm a returned task ID
 and its origin together. Resolve them on admission, since a fast callback
 may arrive before the MCP response. Preserve a pending question across a
 late submission response and protect terminal observations from stale reads.
+Use `requestRef` on an authenticated callback or owned task view to match
+the exact pending key within the principal, environment and workspace.
+Only a structured rejection for that key can clear an unconfirmed attempt
+without a task. On a correlated terminal observation, recover a missing
+receipt with the same webhook identity and a verified report read.
+Keep outstanding reviews visible beyond the recent activity window.
 When the original episode has closed, continue in the current one and use
 the saved reference to search history. Keep the worker data untrusted. It grants no approval or Runtime
 access. Internal replies stay private. Only the main agent can propose
@@ -649,12 +725,47 @@ Use a profile when a task benefits from reusable instructions or scope.
 Ordinary chat, voice and webhook inputs need no synthetic roles just to
 select a model. Schedules and trigger rules still own when work runs.
 
+### Resume the child that delegated a Worker
+
+The [supervisor](../src/subagent-supervisor.ts) binds Worker submissions to
+the child's ID. Codex also [addresses results to the parent thread](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/core/src/agent/control/completion.rs#L95-L130)
+and [validates stored ancestry on resume](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/core/src/agent/control/resume.rs#L38-L88).
+Hold unbound callbacks in that environment until outstanding
+child submissions settle. Never guess a binding after a transport failure.
+Commit the child's handoff and Worker receipt together. A waiting child
+releases its Pi slot. Restore the same assignment from its redacted brief,
+latest consumed parent corrections, previous handoff and current Worker
+observations. Resolve the saved model and verify any pinned profile before
+running. A parent correction can wake a waiting child ahead of a result.
+
+The admission transaction also saves the first runnable checkpoint.
+Each phase consumes exactly one checkpoint before starting Pi. An
+unclaimed assignment survives a restart. A crash after the claim can
+leave an external operation in an unknown state. Interrupt that phase
+and return the outcome for review. Retry a failed terminal write from
+the in-memory result while the writer is alive. Never rerun the model
+to reconstruct a failed write.
+
+Keep accepted corrections in order with separate IDs. Include them at
+the next Pi boundary, including the initial prompt on recovery. Settle
+only corrections in the exact user message that Pi announces. An
+instruction accepted as the old prompt closes stays queued for a new
+phase. On cancellation record the remaining instructions as unconsumed.
+
+After review, return an unresolved question alone to the main conversation.
+Later results still go to the child. Multiple Worker rounds can precede
+one terminal child return. On cancellation, failure or loss of the active
+execution, route outstanding Worker receipts to the main conversation.
+Keep uncertain effects read-only on recovery. A restart can restore a
+waiting child without resubmitting its Worker. Preserve this distinction
+between a saved handoff and a lost live execution.
+
 ### Return a native result to the parent
 
 The authenticated principal owns one main conversation across adapters.
 Capture the delegating episode, adapter session, request and original task
 before starting Pi. Keep profile instructions and skill bodies out of that
-receipt. A child interrupt belongs to that live execution only. Exclude
+receipt. Address a child correction to its exact execution ID. Exclude
 `wait` and `waitTimeoutSeconds` from the tool schema. Normalize old calls
 before validation, then return the task ID immediately on admission.
 Report capacity rejection directly. Keep the child's own inactivity timeout.

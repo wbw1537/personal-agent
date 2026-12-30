@@ -152,6 +152,24 @@ export class Resources {
     return this.active().map(resource);
   }
 
+  mcpScope(tools: readonly string[]) {
+    if (!tools.length) return;
+    const row = this.rows("path='mcp.json' AND state='active'")[0];
+    if (!row) return;
+    const file = resource(row);
+    if (file.kind !== 'mcp') return;
+    const identity = () => this.mcp.delegationVersion(row.id, file, tools);
+    const version = identity();
+    if (!version) return;
+    const active = this.db.prepare("SELECT 1 FROM runtime_versions WHERE id=? AND principal=? AND state='active'");
+    return { file, version, current: () => Boolean(active.get(row.id, this.owner)) && identity() === version };
+  }
+
+  mcpGrant(tools: string[]) {
+    const version = this.mcpScope(tools)?.version;
+    return { version: version ?? '', tools: version ? tools : [] };
+  }
+
   status() {
     return {
       active: this.active().map(brief),

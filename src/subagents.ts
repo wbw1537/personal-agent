@@ -1,21 +1,28 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { Turn, TurnUsage } from './contract.js';
+import type { SubagentRequest, Turn, TurnUsage } from './contract.js';
+import type { WorkerEvents, WorkerReceipt } from './worker-events.js';
 import type { PrincipalMailbox } from './mailbox.js';
 import { transaction } from './state-documents.js';
 import { returnEnvelopeData } from './turn.js';
-import { privateReturns } from './private-returns.js';
 
-export const subagentStatuses = ['running', 'cancel_requested', 'completed', 'failed', 'cancelled', 'interrupted'] as const;
+export const subagentStatuses = ['running', 'waiting_worker', 'cancel_requested', 'completed', 'failed', 'cancelled', 'interrupted'] as const;
 type Status = typeof subagentStatuses[number];
-type Terminal = Exclude<Status, 'running' | 'cancel_requested'>;
+type Terminal = Exclude<Status, 'running' | 'waiting_worker' | 'cancel_requested'>;
 export type SubagentUsage = TurnUsage & { cacheWrite: number; totalTokens: number };
 type Origin = {
   episodeId: string; sessionId: string;
   requestId?: string; workId?: string; revision?: number;
   steer?: { id: string; state: 'queued' | 'consumed' | 'unconsumed'; text: string; revision: number };
   verificationTools?: string[]; verificationOf?: string;
+  ownerMcp?: { version: string; tools: string[] };
   exploration?: boolean;
   request: string; task: string; requestTruncated?: boolean; taskTruncated?: boolean;
+};
+export type Direction = { id: string; text: string; revision: number };
+export type ChildCheckpoint = {
+  task: string; contextBrief?: string; timezone?: string; allowedTools?: SubagentRequest['allowedTools'];
+  thinkingLevel?: Turn['thinkingLevel']; profile?: { name: string; digest: string };
+  summary: string; summaryTruncated?: boolean; lastDirection?: string; direction?: string;
 };
 type Policy = 'parent' | 'silent' | 'notify';
 type Callback = 'waiting' | 'synchronous' | 'disabled' | 'pending' | 'delivering' | 'delivered' | 'failed';
@@ -27,7 +34,7 @@ type Row = {
   steer_id: string | null; event_seq: number; recent: string;
 };
 type Event =
-  | { type: 'started' | 'cancel_requested' | 'retry' }
+  | { type: 'started' | 'cancel_requested' | 'retry' | 'waiting_worker' | 'resumed' }
   | { type: 'tool_start'; tool: string }
   | { type: 'tool_end'; tool: string; durationMs: number; success: boolean }
   | { type: 'progress'; summary: string }
@@ -40,6 +47,7 @@ export type SubagentReturn = {
 };
 const maxAttempts = 3;
 const maxEvents = 128;
+const maxPendingDirections = 32;
 const retentionMs = 30 * 86_400_000;
 
 export function excerpt(text: string, bytes: number) {
@@ -66,7 +74,8 @@ function view(row: Row) {
 export class SubagentStore {
   wake?: (principal: string) => void;
 
-  constructor(private readonly db: DatabaseSync, private readonly now: () => number) {
+  constructor(private readonly db: DatabaseSync, private readonly now: () => number,
+    private readonly workers?: WorkerEvents) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS subagents (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, principal TEXT NOT NULL,
@@ -79,6 +88,24 @@ export class SubagentStore {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS subagent_owner ON subagents(principal,seq);
       CREATE INDEX IF NOT EXISTS subagent_pending ON subagents(principal,next_try) WHERE callback='pending';
+      CREATE TABLE IF NOT EXISTS subagent_waiting (
+        id TEXT PRIMARY KEY, checkpoint TEXT NOT NULL
+      ) STRICT;
+      CREATE TRIGGER IF NOT EXISTS prune_subagent_waiting AFTER DELETE ON subagents
+        BEGIN DELETE FROM subagent_waiting WHERE id=OLD.id; END;
+      CREATE TABLE IF NOT EXISTS subagent_directions (
+        child TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, revision INTEGER NOT NULL,
+        PRIMARY KEY(child,id)
+      ) STRICT;
+      CREATE TRIGGER IF NOT EXISTS prune_subagent_directions AFTER DELETE ON subagents
+        BEGIN DELETE FROM subagent_directions WHERE child=OLD.id; END;
+      -- A previous writer only had one pending correction. Preserve its full
+      -- waiting text across an upgrade and use the short receipt for lost runs.
+      INSERT OR IGNORE INTO subagent_directions SELECT s.id,s.steer_id,
+        coalesce(json_extract(w.checkpoint,'$.direction'),json_extract(s.origin,'$.steer.text'),''),
+        coalesce(json_extract(s.origin,'$.steer.revision'),0)
+        FROM subagents s LEFT JOIN subagent_waiting w USING(id)
+        WHERE s.steer_id IS NOT NULL AND s.ended IS NULL;
       CREATE TABLE IF NOT EXISTS subagent_events (
         id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL CHECK(length(CAST(data AS BLOB))<=768),
         PRIMARY KEY(id,seq)
@@ -104,7 +131,8 @@ export class SubagentStore {
       .get(principal, id);
   }
 
-  start(principal: string, id: string, origin: Origin, model: string, policy: Exclude<Policy, 'notify'>) {
+  start(principal: string, id: string, origin: Origin, model: string, policy: Exclude<Policy, 'notify'>,
+    checkpoint?: ChildCheckpoint) {
     return transaction(this.db, () => {
       this.prune(principal);
       if (origin.verificationOf && this.hasVerification(principal, origin.verificationOf)) return false;
@@ -113,6 +141,10 @@ export class SubagentStore {
       this.db.prepare(`INSERT INTO subagents(id,principal,origin,model,policy,started,updated,status,callback)
         VALUES(?,?,?,?,?,?,?,'running',?)`).run(id, principal, JSON.stringify(origin), model, policy, at, at,
           policy === 'parent' ? 'waiting' : 'disabled');
+      // Keep admission and the first runnable assignment in the same commit.
+      // No model or tool can execute until resume() consumes this record.
+      if (checkpoint) this.db.prepare('INSERT INTO subagent_waiting(id,checkpoint) VALUES (?,?)')
+        .run(id, JSON.stringify(checkpoint));
       this.append(id, { type: 'started' });
       return true;
     });
@@ -174,6 +206,10 @@ export class SubagentStore {
   }
 
   cancel(principal: string, id: string) {
+    if (this.db.prepare('SELECT 1 FROM subagents JOIN subagent_waiting USING(id) WHERE principal=? AND id=?').get(principal, id)) {
+      this.finish(principal, id, 'cancelled', '', 'cancelled');
+      return { status: 'cancelled', remote: 'Inspect outstanding Worker tasks and cancel separately if authorized.' };
+    }
     return transaction(this.db, () => {
       const row = this.row(principal, id);
       if (!row) return { error: 'not_found' };
@@ -186,45 +222,114 @@ export class SubagentStore {
     });
   }
 
-  queueSteer(principal: string, id: string, steerId: string, text = '', revision = 0) {
+  waiting(principal?: string, workId?: string) {
+    return this.db.prepare(`SELECT principal,id FROM subagents JOIN subagent_waiting USING(id) WHERE ended IS NULL
+      AND (? IS NULL OR principal=?) AND (? IS NULL OR json_extract(origin,'$.workId')=?)
+      ORDER BY updated,seq`).all(principal ?? null, principal ?? null, workId ?? null, workId ?? null) as
+      { principal: string; id: string }[];
+  }
+
+  // The checkpoint is a single-use claim. Losing a process after the
+  // claim can mean an external write happened. Never replay it on reopen.
+  resume(principal: string, id: string) {
+    const row = this.row(principal, id);
+    if (!row || row.ended !== null || !this.workers) return 'done' as const;
+    const initial = row.status === 'running';
+    const next = initial || row.steer_id ? undefined : this.workers.next(principal, id);
+    if (!initial && !row.steer_id && !next) return 'wait' as const;
+    if (next && next.wait > 0) return next.wait;
+    const receipt: WorkerReceipt | undefined = next && { delivery: next.delivery,
+      event: { ...next.event, origin: this.workers.origin(next.event) } };
     return transaction(this.db, () => {
-      const steer = JSON.stringify({ id: steerId, state: 'queued', text: excerpt(text, 512), revision });
-      const updated = this.db.prepare(`UPDATE subagents SET steer_id=?,origin=json_set(origin,'$.steer',json(?))
-        WHERE principal=? AND id=? AND status='running' AND steer_id IS NULL`).run(steerId, steer, principal, id);
-      if (updated.changes) this.append(id, { type: 'steer_queued', steerId });
-      return Boolean(updated.changes);
+      const saved = this.db.prepare('DELETE FROM subagent_waiting WHERE id=? RETURNING checkpoint').get(id);
+      if (!saved) throw Error('Missing subagent continuation');
+      if (!initial) {
+        this.db.prepare("UPDATE subagents SET status='running' WHERE id=?").run(id);
+        this.append(id, { type: 'resumed' });
+      }
+      if (receipt) this.workers!.start(receipt.delivery);
+      return { initial, origin: JSON.parse(row.origin) as Origin, model: row.model, receipt,
+        checkpoint: JSON.parse(String(saved.checkpoint)) as ChildCheckpoint };
     });
   }
 
-  settleSteer(id: string, steerId: string, consumed: boolean) {
+  directions(principal: string, id: string) {
+    return this.db.prepare(`SELECT d.id,d.text,d.revision FROM subagent_directions d
+      JOIN subagents s ON s.id=d.child WHERE s.principal=? AND d.child=? ORDER BY d.rowid`)
+      .all(principal, id) as Direction[];
+  }
+
+  queueSteer(principal: string, id: string, steerId: string, text = '', revision = 0) {
+    const queued = transaction(this.db, () => {
+      const steer = JSON.stringify({ id: steerId, state: 'queued', text: excerpt(text, 512), revision });
+      const updated = this.db.prepare(`UPDATE subagents SET steer_id=?,origin=json_set(origin,'$.steer',json(?))
+        WHERE principal=? AND id=? AND status IN ('running','waiting_worker')
+          AND NOT EXISTS (SELECT 1 FROM subagent_directions WHERE child=? LIMIT 1 OFFSET ?)`)
+        .run(steerId, steer, principal, id, id, maxPendingDirections - 1);
+      if (!updated.changes) return false;
+      this.db.prepare('INSERT INTO subagent_directions VALUES (?,?,?,?)').run(id, steerId, text, revision);
+      this.append(id, { type: 'steer_queued', steerId });
+      return true;
+    });
+    if (queued) this.workers?.wakeSupervisor?.(principal, id);
+    return queued;
+  }
+
+  settleDirections(id: string, items: Direction[], consumed: boolean) {
     const settle = () => {
-      const updated = this.db.prepare(`UPDATE subagents SET steer_id=NULL,
-        origin=json_set(origin,'$.steer.state',?,'$.revision',
-          coalesce(json_extract(origin,?),json_extract(origin,'$.revision'),0))
-        WHERE id=? AND steer_id=?`).run(consumed ? 'consumed' : 'unconsumed',
-          consumed ? '$.steer.revision' : '$.revision', id, steerId);
-      if (updated.changes) this.append(id, { type: consumed ? 'steer_consumed' : 'steer_unconsumed', steerId });
+      const remove = this.db.prepare('DELETE FROM subagent_directions WHERE child=? AND id=? RETURNING *');
+      let item: Direction | undefined;
+      let revision = 0;
+      for (const direction of items) {
+        const found = remove.get(id, direction.id) as Direction | undefined;
+        if (!found) continue;
+        item = found;
+        if (consumed) revision = Math.max(revision, found.revision);
+        this.append(id, { type: consumed ? 'steer_consumed' : 'steer_unconsumed', steerId: found.id });
+      }
+      if (!item) return;
+      const pending = this.db.prepare('SELECT * FROM subagent_directions WHERE child=? ORDER BY rowid DESC LIMIT 1')
+        .get(id) as Direction | undefined;
+      const last = pending ?? item;
+      const steer = JSON.stringify({ id: last.id, text: excerpt(last.text, 512), revision: last.revision,
+        state: pending ? 'queued' : consumed ? 'consumed' : 'unconsumed' });
+      this.db.prepare(`UPDATE subagents SET steer_id=?,origin=json_set(origin,'$.steer',json(?),'$.revision',
+        max(coalesce(json_extract(origin,'$.revision'),0),?)) WHERE id=?`)
+        .run(pending?.id ?? null, steer, revision, id);
     };
     if (this.db.isTransaction) settle();
     else transaction(this.db, settle);
   }
 
-  finish(principal: string, id: string, status: Terminal, result: string, error: string | null, truncated = false) {
+  finish(principal: string, id: string, status: Terminal, result: string, error: string | null, truncated = false,
+    supervisor?: { checkpoint: ChildCheckpoint; receipt?: WorkerReceipt }) {
     const saved = transaction(this.db, () => {
       const row = this.row(principal, id);
       if (!row || row.ended !== null) return;
-      if (row.steer_id) this.settleSteer(id, row.steer_id, false);
       if (row.status === 'cancel_requested' && status !== 'interrupted') {
         status = 'cancelled';
         result = '';
         error = 'cancelled';
       }
+      const waiting = this.workers?.settleSupervisor(principal, id, !!supervisor && status === 'completed', supervisor?.receipt);
+      // A steer accepted as the old prompt ended still needs a turn. A
+      // deliberate cancellation, unlike a late answer, withdraws every item.
+      if (supervisor && status === 'completed' && (waiting || row.steer_id)) {
+        this.db.prepare("UPDATE subagents SET status='waiting_worker',tool=NULL WHERE id=?").run(id);
+        this.db.prepare('INSERT INTO subagent_waiting(id,checkpoint) VALUES (?,?)')
+          .run(id, JSON.stringify(supervisor.checkpoint));
+        this.append(id, { type: 'waiting_worker' });
+        return this.row(principal, id)!;
+      }
+      if (row.steer_id) this.settleDirections(id, this.directions(principal, id), false);
+      this.db.prepare('DELETE FROM subagent_waiting WHERE id=?').run(id);
       const callback = row.policy === 'parent' ? 'pending' : 'disabled';
       this.db.prepare(`UPDATE subagents SET ended=?,status=?,tool=NULL,result=?,error=?,truncated=?,callback=?
         WHERE id=? AND ended IS NULL`).run(this.now(), status, result, error, Number(truncated), callback, id);
       this.append(id, { type: 'terminal', status });
       return this.row(principal, id)!;
     });
+    if (saved?.status === 'cancelled') this.workers?.wakeSupervisor?.(principal, id);
     if (saved?.callback === 'pending') this.wake?.(principal);
     return saved;
   }
@@ -274,7 +379,8 @@ export class SubagentStore {
   }
 
   recover() {
-    for (const row of this.db.prepare('SELECT * FROM subagents WHERE ended IS NULL').all() as Row[]) {
+    for (const row of this.db.prepare(`SELECT * FROM subagents WHERE ended IS NULL AND
+      NOT EXISTS (SELECT 1 FROM subagent_waiting w WHERE w.id=subagents.id)`).all() as Row[]) {
       this.finish(row.principal, row.id, 'interrupted', '', 'restart', false);
     }
     for (const row of this.db.prepare("SELECT id FROM subagents WHERE callback='delivering'").all() as { id: string }[]) {
@@ -285,20 +391,39 @@ export class SubagentStore {
   }
 
   next(principal: string) {
+    const now = this.now();
     const row = this.db.prepare(`SELECT * FROM subagents WHERE principal=? AND callback='pending'
-      ORDER BY next_try,seq LIMIT 1`).get(principal) as Row | undefined;
+      ORDER BY max(next_try,?), coalesce(json_extract(origin,'$.exploration'),0),ended,seq LIMIT 1`)
+      .get(principal, now) as Row | undefined;
     if (!row) return;
-    return { event: this.event(row), delay: row.next_try - this.now() };
+    return { event: this.event(row), delay: row.next_try - now, queuedAt: row.ended! };
   }
 
   private event(row: Row) {
-    const origin = JSON.parse(row.origin) as Origin;
+    const { ownerMcp, ...origin } = JSON.parse(row.origin) as Origin;
     const summary = origin.exploration ? row.result ?? '' : excerpt(row.result ?? '', 1024);
     const event: SubagentReturn = {
       subagentId: row.id, origin, status: row.status, error: row.error, summary,
       truncated: Boolean(row.truncated) || summary !== row.result, attempt: row.attempts + 1, notified: Boolean(row.notified),
     };
     return event;
+  }
+
+  queuedResult(principal: string, workId: string, id: string) {
+    const row = this.row(principal, id);
+    if (!row || row.callback !== 'pending') return;
+    const event = this.event(row);
+    if (event.origin.exploration || (event.origin.workId ?? event.origin.requestId) !== workId) return;
+    return { ...event, summary: row.result ?? '', truncated: !!row.truncated };
+  }
+
+  handled(principal: string, workId: string, id: string) {
+    return transaction(this.db, () => {
+      if (!this.queuedResult(principal, workId, id)) return false;
+      this.db.prepare("UPDATE subagents SET callback='delivered',next_try=0,last_error=NULL WHERE id=?").run(id);
+      this.append(id, { type: 'callback', state: 'delivered', attempt: this.row(principal, id)!.attempts });
+      return true;
+    });
   }
 
   // The saved envelope always carries the preview. Expand only this
@@ -387,14 +512,14 @@ export class SubagentStore {
 
 export function startSubagentReturns(store: SubagentStore, mailbox: PrincipalMailbox, signal: AbortSignal, timeoutMs: number) {
   const pending = store.recover();
-  store.wake = privateReturns(mailbox, signal, timeoutMs, principal => {
+  store.wake = mailbox.returns.register(signal, timeoutMs, principal => {
     const next = store.next(principal);
     if (!next) return;
     const turn: Turn = { version: 1, principalId: principal, sessionId: 'subagent-return',
       request: 'chat', state: {}, replyModes: ['text'], text: 'subagent_return', subagentReturn: next.event };
     let batch: SubagentReturn[];
     return {
-      turn, delay: next.delay,
+      turn, delay: next.delay, queuedAt: next.queuedAt, priority: next.event.origin.exploration ? 3 : 2,
       claim() { batch = store.claimReview(principal, turn); },
       finish(error) { store.finishReview(batch, error); },
     };

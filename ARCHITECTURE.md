@@ -116,6 +116,10 @@ sessions. The Agent owns principal resolution, admission, tool exposure and
 the application protocol. Native MCP declarations freeze after discovery.
 The [owner foreground registry](src/mcp-registry.ts) switches verified
 per-service connections and declarations at the next owner turn.
+Delegated native children can use the owner's callable external MCP names
+within their role and task restrictions. Each child revalidates the
+published bindings and contracts in its own session. Runtime management
+stays with the owner.
 Hybrid exposure keeps Home Assistant direct and exposes configured Windmill,
 worker, Colab, Knowledge and Email tools through codemode.
 The tool guard applies to direct and nested calls. Tool results and provider
@@ -135,17 +139,31 @@ delivery. [Runtime](src/memory-maintenance.ts) schedules incremental
 [Dreaming](src/dreaming.ts) through the principal mailbox. Both use the
 [scoped adapters](src/memory-sources.ts) for sandbox and graph access.
 
-[Worker callbacks](src/worker-events.ts) queue a private turn in the
-principal's main conversation. The MCP registry records the delegation context
-for both direct and codemode calls. The legacy trigger URL also routes worker
-tickets to this queue. Only the main conversation decides whether to notify.
+[Pi Durable](src/durable-work.ts) schedules background work for each native
+assignment and each principal's private reviews. Its Harness owns the task
+lifecycle, signals and retry deadlines in `pi-durable.sqlite3`. The
+principal mailbox controls access to the conversation. Pi AgentSession
+continues to own streaming, tools and the model loop. The automation store
+owns the authorized work, its single-use claims and delivery receipts.
+Opening both databases and reconciling outstanding claims recovers a
+missed signal without replaying an uncertain external write.
+
+[Worker callbacks](src/worker-events.ts) queue a private receipt for the
+immediate supervisor. [Worker calls](src/worker-calls.ts) record the same
+delegation context across direct calls, codemode and saved extensions.
+The legacy trigger URL also routes Worker tickets to this queue.
+[Native supervisors](src/subagent-supervisor.ts) release their Pi slot
+while waiting for a Worker. A callback or parent correction resumes the
+same assignment from a checkpoint. Only the main Agent can report a
+delegated outcome to the user.
 
 [Native subagent receipts](src/subagents.ts) use the same private SQLite
 connection and principal mailbox. Each job commits its result and private
 return decision together. Pi owns live abort and steering capabilities.
 The [parent tools](src/subagent-tools.ts) check the active delivery and
 principal before reading or controlling work. The [private return queue](src/private-returns.ts)
-lets interactive turns preempt reviews. [Work contexts](src/work-context.ts)
+selects after interactive turns and lets new input preempt a review at a
+safe tool boundary. [Work contexts](src/work-context.ts)
 link existing receipts across messages and project observations into the
 current model input. The original stores own execution and recovery. See the
 [delivery rules and recovery limits](README.md#native-subagent-returns).

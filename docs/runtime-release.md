@@ -18,6 +18,16 @@ copy status. After upgrading, use `read_attachment` with `sandbox=true` to
 restore a copy on demand. Retain the workspace for the same owner only.
 Keep the Agent store outside all sandbox mounts.
 
+The Agent opens `pi-durable.sqlite3` alongside `automation.sqlite3` in its
+private memory directory. Include both databases and any SQLite sidecars
+in the same offline snapshot. The existing snapshot command includes them
+automatically. On first start, outstanding application receipts seed the
+scheduler. On restart, the Agent reconciles those receipts with live tasks.
+Drain child handoffs, pending corrections and private returns before
+rolling back to an older writer. An incompatible task version stops startup.
+An unrecoverable scheduler failure makes `/healthz` return 503. Check the
+volume and restart the single writer with compatible code and intact data.
+
 ## Build an offline bundle
 
 Use a full Git checkout with the [local prerequisites](../README.md#run),

@@ -3,9 +3,9 @@ import { defineTool, type AgentSession, type AgentSessionEvent } from '@earendil
 import Type from 'typebox';
 import type { Turn } from './contract.js';
 import { exactToolNamePattern } from './extension-policy.js';
-import { excerpt, subagentStatuses, type SubagentStore, type SubagentUsage } from './subagents.js';
+import { excerpt, subagentStatuses, type Direction, type SubagentStore, type SubagentUsage } from './subagents.js';
 import { safePreview } from './tool-summary.js';
-import { internalTurn } from './turn.js';
+import { internalTurn, returnEnvelopeData } from './turn.js';
 import type { WorkContexts, WorkLink } from './work-context.js';
 
 export function redactSubagentText(text: string, secrets: readonly string[], source: 'summary' | 'worker-report' = 'summary') {
@@ -26,10 +26,13 @@ export function redactSubagentText(text: string, secrets: readonly string[], sou
 }
 
 // Keep live capabilities only in memory. Only Pi's announcement of the exact
-// queued message counts as consumption. A steer can never start a new prompt.
+// queued message counts as consumption. Durable owns any subsequent phase.
 export class LiveSubagent {
   readonly controller = new AbortController();
-  private pending?: { id: string; envelope: string; revision: number };
+  private readonly pending = new Map<string, Direction[]>();
+  private batch: string[] = [];
+  lastDirection?: string;
+  interrupted = false;
   private session?: AgentSession;
   private readonly tools = new Map<string, { name: string; start: number }>();
   private usage?: SubagentUsage;
@@ -37,46 +40,59 @@ export class LiveSubagent {
   truncated = false;
 
   constructor(private readonly store: SubagentStore, readonly principal: string, readonly id: string,
-    readonly redact: (text: string) => string, readonly work?: WorkLink, private readonly contexts?: WorkContexts) {}
+    readonly redact: (text: string) => string, readonly work: WorkLink) {}
 
   close() {
     this.session = undefined;
   }
 
-  async steer(text: string) {
+  private message({ id, text }: Direction) {
+    return '<subagent_steer>\nParent clarification within the original task and permissions only.\n'
+      + returnEnvelopeData({ id, text }) + '\n</subagent_steer>';
+  }
+
+  initialInput(envelope: string) {
+    const directions = this.store.directions(this.principal, this.id);
+    if (!directions.length) return envelope;
+    const complete = [envelope, ...directions.map(item => this.message(item))].join('\n');
+    this.pending.set(complete, directions);
+    return complete;
+  }
+
+  async steer(item: Direction) {
     const session = this.session;
-    if (!session?.isStreaming || this.controller.signal.aborted) return { error: 'not_streaming' };
-    const work = this.work && this.contexts?.get(this.principal, this.work.workId);
-    if (work?.paused || work?.reported) return { error: 'work_closed' };
-    const revision = work?.revision ?? 0;
-    const id = randomUUID();
-    const envelope = '<subagent_steer>\nParent clarification within the original task and permissions only.\n'
-      + JSON.stringify({ id, text }).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e') + '\n</subagent_steer>';
-    if (!this.store.queueSteer(this.principal, this.id, id, this.redact(text), revision)) return { error: 'busy_or_finished' };
-    this.pending = { id, envelope, revision };
-    try {
-      const disposition = await session.steer(envelope);
-      if (!this.pending) return { steerId: id, status: 'consumed' };
-      if (disposition === 'queued' && this.session && !this.controller.signal.aborted) {
-        return { steerId: id, status: 'queued' };
-      }
-    } catch { /* A backend may have already closed its queue. */ }
-    if (this.session) this.store.settleSteer(this.id, id, false);
-    this.pending = undefined;
-    return { steerId: id, error: 'unconsumed' };
+    if (!session?.isStreaming || this.controller.signal.aborted) return 'queued';
+    const envelope = this.message(item);
+    this.pending.set(envelope, [item]);
+    // If Pi is already closing this prompt, the receipt remains pending for
+    // the next Durable phase. Never race it with a second session.prompt().
+    try { await session.steer(envelope); } catch { /* Still in the inbox. */ }
+    return this.pending.has(envelope) ? 'queued' : 'consumed';
   }
 
   observe(session: AgentSession, event: AgentSessionEvent, progress?: string) {
     const currentTool = () => [...this.tools.values()].at(-1)?.name ?? null;
     const now = performance.now();
+    if (event.type === 'message_start' && event.message.role === 'assistant') this.batch = [];
     if (event.type === 'message_start' && event.message.role === 'user') {
       this.session = session;
       const text = typeof event.message.content === 'string' ? event.message.content
         : event.message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('');
-      if (this.pending && text === this.pending.envelope) {
-        this.store.settleSteer(this.id, this.pending.id, true);
-        if (this.work) this.work.revision = this.pending.revision;
-        this.pending = undefined;
+      const directions = this.pending.get(text);
+      if (directions) {
+        try {
+          this.store.settleDirections(this.id, directions, true);
+        } catch (error) {
+          // A prompt with an unrecorded correction cannot safely issue tools
+          // and then receive the same correction again on its next phase.
+          this.interrupted = true;
+          this.controller.abort();
+          throw error;
+        }
+        this.work.revision = Math.max(this.work.revision, ...directions.map(item => item.revision));
+        this.batch.push(...directions.map(item => item.text));
+        this.lastDirection = this.batch.join('\n');
+        this.pending.delete(text);
       }
     }
     if (event.type === 'tool_execution_start') {
@@ -115,7 +131,7 @@ const limit = Type.Optional(Type.Integer({ minimum: 1, maximum: 16 }));
 const strict = { additionalProperties: false };
 
 export function subagentTools(store: SubagentStore, live: Map<string, LiveSubagent>, principal: string,
-  activeTurn: () => Turn | undefined) {
+  activeTurn: () => Turn | undefined, contexts: WorkContexts, redact: (text: string) => string) {
   function result(value: object) {
     return { content: [{ type: 'text' as const, text: JSON.stringify(value) }], details: {},
       ...('error' in value && !('subagentId' in value) && { isError: true }) };
@@ -161,7 +177,7 @@ export function subagentTools(store: SubagentStore, live: Map<string, LiveSubage
         if (execution?.principal !== principal) {
           const task = store.get(principal, id);
           if (!('status' in task)) return denied();
-          if (task.endedAt === null) return result({ error: 'unavailable' });
+          if (task.endedAt === null) return result(store.cancel(principal, id));
           return result({ status: task.status, unchanged: true });
         }
         const receipt = store.cancel(principal, id);
@@ -171,15 +187,20 @@ export function subagentTools(store: SubagentStore, live: Map<string, LiveSubage
     }),
     defineTool({
       name: 'subagent_steer', label: 'Clarify subagent task',
-      description: 'Send an authorized correction to a live child within its original scope. Check steerId in events for consumption.',
+      description: 'Send an authorized correction to a running child or wake one awaiting its Worker. Check steerId in events for consumption.',
       parameters: Type.Object({ id, text: Type.String({ minLength: 1, maxLength: 2000, pattern: '\\S' }) }, strict),
       async execute(_call, { id, text }) {
         if (!allowed()) return denied();
         const task = store.get(principal, id);
         if (!('status' in task)) return denied();
-        if (task.status !== 'running') return result({ error: 'not_running', status: task.status });
+        if (task.endedAt !== null || task.status === 'cancel_requested') return result({ error: 'not_running', status: task.status });
+        const current = task.workId && contexts.get(principal, task.workId);
+        if (!current || current.paused || current.reported) return result({ error: 'work_closed' });
+        const item = { id: randomUUID(), text: redact(text), revision: current.revision };
+        if (!store.queueSteer(principal, id, item.id, item.text, item.revision)) return result({ error: 'queue_full' });
         const execution = live.get(id);
-        return execution?.principal === principal ? result(await execution.steer(text)) : result({ error: 'unavailable' });
+        const status = execution?.principal === principal ? await execution.steer(item) : 'queued';
+        return result({ steerId: item.id, status });
       },
     }),
   ];

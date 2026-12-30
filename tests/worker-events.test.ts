@@ -80,6 +80,19 @@ test('a potential side effect fences every later attempt and manual re-delivery 
   assert.equal(receive(event).decision, 'deduped');
 });
 
+test('binding the HTTP listener after a live supervisor claim leaves that claim intact', async t => {
+  const { store, start } = fixture(t);
+  store.remember('owner', 'dev', 'job', { episodeId: 'ep', request: 'review', mandate: 'check', supervisorId: 'child' });
+  store.accept(event);
+  const selected = store.next('owner', 'child')!;
+  store.start(selected.delivery);
+  start(async () => { throw Error('A live supervisor still owns this delivery'); });
+  assert.equal(store.receipts('owner', 'job')[0]?.lastError, null);
+  assert.equal(store.next('owner', 'child'), undefined);
+  store.settleSupervisor('owner', 'child', true, selected);
+  assert.equal(store.pending().length, 0);
+});
+
 test('restart recovers an interrupted receipt once in read-only mode and respects backoff', async t => {
   const { store, db, controller } = fixture(t);
   store.accept(event);
@@ -171,4 +184,61 @@ test('same-work terminal callbacks share a review but keep distinct durable rece
   assert.match(formatTurnEnvelope(calls[0]!, 'owner'), /"taskId":"job"[\s\S]*"taskId":"second"/);
   assert.equal(store.receipts('owner', 'second')[0]?.deliveryStatus, 'completed');
   assert.equal(receive(another).decision, 'deduped');
+});
+
+test('the mailbox selects again at admission, prioritizing user then late questions across both return stores', async t => {
+  const { AutomationStore } = await import('../src/automation.js');
+  const { startSubagentReturns } = await import('../src/subagents.js');
+  let now = 100;
+  const store = new AutomationStore(undefined, () => ++now);
+  t.after(() => store.close());
+  const release = Promise.withResolvers<void>();
+  const sequence: string[] = [];
+  const mailbox = new PrincipalMailbox(async turn => {
+    sequence.push(turn.worker?.payload.interactionId ?? turn.worker?.payload.taskId ?? turn.subagentReturn?.subagentId ?? turn.text);
+    if (turn.text === 'busy') await release.promise;
+    return output;
+  });
+  const primary: Turn = { version: 1, principalId: 'owner', sessionId: 'chat', request: 'chat', text: 'busy', state: {} };
+  const busy = mailbox.submit(primary, store.signal);
+  startSubagentReturns(store.subagents, mailbox, store.signal, 2000);
+  const receive = startWorkerReturns(store.workers, mailbox, store.signal, 2000);
+  const native = { episodeId: 'ep', sessionId: 'chat', request: 'check', task: 'draft' };
+  store.subagents.reviewExploration('owner', 'finding', 'default', 'new candidate');
+  store.subagents.start('owner', 'native', native, 'default', 'parent');
+  store.subagents.finish('owner', 'native', 'completed', 'private', null);
+  receive(event);
+  await new Promise(resolve => setImmediate(resolve));
+  receive({ ...event, kind: 'ticket.interaction_required', payload: { env: 'dev', taskId: 'a', interactionId: 'q1' } });
+  receive({ ...event, kind: 'ticket.interaction_required', payload: { env: 'dev', taskId: 'b', interactionId: 'q2' } });
+  const user = mailbox.submit({ ...primary, text: 'user' }, store.signal);
+  release.resolve();
+  await Promise.all([busy, user]);
+  await until(() => sequence.length === 7);
+  assert.deepEqual(sequence, ['busy', 'user', 'q1', 'q2', 'native', 'job', 'finding']);
+});
+
+test('one answered interaction cannot erase a sibling or return after steering, retry or a late delivery', t => {
+  const { db, store } = fixture(t);
+  const question = (interactionId: string) => ({ ...event, kind: 'ticket.interaction_required' as const,
+    payload: { env: 'dev', taskId: 'job', interactionId } });
+  store.remember('owner', 'dev', 'job', { episodeId: 'ep', request: 'check', mandate: 'inspect' });
+  const first = store.accept(question('first'));
+  const second = store.accept(question('second'));
+  const current = store.next('owner')!;
+  store.start(current.delivery);
+  store.observe('owner', 'dev', 'job', { status: 'running' }, 'respond', undefined, 'first');
+  store.observe('owner', 'dev', 'job', { status: 'running' }, 'steer');
+  store.finish(first.eventId, 'model_error', [1000]);
+  const reopened = new WorkerEvents(db);
+  assert.equal(reopened.next('owner')!.delivery.id, second.eventId);
+  assert.equal(reopened.superseded(question('first')), true);
+  assert.equal(reopened.superseded(question('second')), false);
+  assert.equal(reopened.lookup('owner', 'dev', 'job')!.interactionId, 'second');
+  assert.equal(reopened.accept(question('first')).decision, 'deduped');
+  reopened.accept(event);
+  assert.equal(reopened.next('owner')!.event.kind, 'ticket.completed');
+  reopened.accept(question('after-terminal'));
+  reopened.finish(reopened.next('owner')!.delivery.id);
+  assert.equal(reopened.next('owner'), undefined);
 });

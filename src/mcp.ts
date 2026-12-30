@@ -133,7 +133,7 @@ const readWorker = 'mcp__codex__worker_task';
 
 type WorkerAction = 'submit' | 'task' | 'respond' | 'cancel' | 'steer';
 export type WorkerCall = (action: WorkerAction, args: Record<string, unknown>, workId?: string) =>
-  { check?(): void; observe(task: Record<string, unknown>): void } | undefined;
+  { check?(): void; observe(task: Record<string, unknown>): void; rejected?(details: unknown): void; finish?(): void } | undefined;
 
 function prepareMcpCall(name: string, input: unknown, worker?: WorkerCall) {
   const args = (input && typeof input === 'object' && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
@@ -157,7 +157,10 @@ function observeWorker(hook: ReturnType<WorkerCall>, result: unknown) {
     type Reply = { isError?: boolean; content?: { type: string; text?: string }[]; structuredContent?: unknown };
     const raw = result as Reply;
     const structured = raw.structuredContent as (Reply & Record<string, unknown>) | undefined;
-    if (raw.isError || structured?.isError) return;
+    if (raw.isError || structured?.isError) {
+      hook.rejected?.(structured?.structuredContent ?? structured);
+      return;
+    }
     // The Pi registries keep the full MCP reply inside structuredContent.
     // Prefer it to the model's possibly shortened text representation.
     const task = structured?.structuredContent ?? (structured?.id || structured?.taskId ? structured
@@ -244,9 +247,11 @@ export function guardMcpTool(definition: ToolDefinition, activeSignal: () => Abo
         });
       return { content: saved.content, details: {}, structuredContent: saved };
     };
-    const result = await (limit ? limit(combined, execute) : execute());
-    observeWorker(hook, result);
-    return result;
+    try {
+      const result = await (limit ? limit(combined, execute) : execute());
+      observeWorker(hook, result);
+      return result;
+    } finally { hook?.finish?.(); }
   } };
 }
 
@@ -487,7 +492,8 @@ export class McpInvoker {
     };
     const execute = isEmailDownload(toolName, call.args)
       ? () => downloadEmailAttachment(call.args, importAttachment, callSignal, runOnce) : runOnce;
-    return spec.limit ? spec.limit(callSignal, execute) : execute();
+    try { return await (spec.limit ? spec.limit(callSignal, execute) : execute()); }
+    finally { if ('hook' in call) call.hook?.finish?.(); }
   }
 
   async close() {

@@ -118,9 +118,11 @@ export class WorkContexts {
     const rows = this.db.prepare(`SELECT * FROM (
       SELECT coalesce(json_extract(origin,'$.workId'),json_extract(origin,'$.requestId')) AS workId,
        coalesce(json_extract(origin,'$.revision'),0) AS revision,'native' AS executor,id,
-       updated AS at,status, (ended IS NULL OR callback IN ('pending','delivering')) AS active,
+       updated AS at,status, (ended IS NULL OR callback IN ('pending','delivering','failed')
+         OR (policy='parent' AND json_extract(origin,'$.steer.state')='unconsumed')) AS active,
        json_extract(origin,'$.task') AS task,
        json_object('tool',tool,'callback',callback,'error',error,'pendingSteer',steer_id,
+         'receiptId',CASE WHEN callback='pending' THEN id END,
          'steer',json_extract(origin,'$.steer'),'latest',json(recent)) AS detail
       FROM subagents WHERE principal=? AND json_extract(origin,'$.exploration') IS NULL
       UNION ALL
@@ -128,16 +130,30 @@ export class WorkContexts {
        coalesce(json_extract(context,'$.revision'),0),'worker',task_id,
        coalesce(json_extract(context,'$.observedAt'),0),
        coalesce(json_extract(context,'$.status'),'submitted'),
-       coalesce(json_extract(context,'$.terminal'),0)=0,
+       (coalesce(json_extract(context,'$.terminal'),0)=0 OR review IS NOT 'completed'),
        json_extract(context,'$.mandate'),
        json_object('env',env,'threadId',json_extract(context,'$.threadId'),
          'workspace',json_extract(context,'$.workspace'),'interactionId',json_extract(context,'$.interactionId'),
-         'action',json_extract(context,'$.action'),'steerSent',json_extract(context,'$.steer'))
-      FROM worker_origins WHERE principal=? AND json_extract(context,'$.observedAt') IS NOT NULL
+         'action',json_extract(context,'$.action'),'steerSent',json_extract(context,'$.steer'),
+         'supervisorId',json_extract(context,'$.supervisorId'),'receiptId',receipt,
+         'review',CASE WHEN json_extract(context,'$.terminal') THEN coalesce(review,'awaiting_receipt') END)
+      FROM (SELECT o.*,
+        CASE WHEN json_extract(context,'$.reviewed') THEN 'completed' ELSE
+          (SELECT status FROM worker_events w WHERE w.principal=o.principal
+            AND json_extract(w.identity,'$[2]')=o.env AND json_extract(w.identity,'$[3]')=o.task_id
+            AND json_extract(w.identity,'$[4]')='ticket.' || json_extract(o.context,'$.status') LIMIT 1)
+        END AS review,
+        (SELECT w.id FROM worker_events w JOIN worker_delivery d USING(id)
+          WHERE w.principal=o.principal AND w.status='pending' AND d.running=0
+          AND json_extract(o.context,'$.supervisorId') IS NULL
+          AND json_extract(w.identity,'$[2]')=o.env AND json_extract(w.identity,'$[3]')=o.task_id
+          AND json_extract(w.identity,'$[4]')!='ticket.interaction_required' LIMIT 1) AS receipt
+        FROM worker_origins o WHERE principal=? AND json_extract(context,'$.observedAt') IS NOT NULL)
       UNION ALL
       SELECT json_extract(context,'$.workId'),json_extract(context,'$.revision'),'submission',request_key,
        json_extract(context,'$.observedAt'),'unconfirmed',1,json_extract(context,'$.mandate'),
-       json_object('env',env,'workspace',json_extract(context,'$.workspace'))
+       json_object('env',env,'workspace',json_extract(context,'$.workspace'),
+         'supervisorId',json_extract(context,'$.supervisorId'))
       FROM worker_submissions WHERE principal=?
     ) WHERE workId IS NOT NULL AND (? IS NULL OR workId=?) AND (? IS NOT NULL OR active OR at>=?)
       ORDER BY active DESC,at DESC,executor,workId,id LIMIT ? OFFSET ?`)

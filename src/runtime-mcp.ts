@@ -2,6 +2,7 @@ import { DiscoveryFailure, scan } from './mcp-discovery.js';
 import { captureOffered, type CaptureOffered } from './mcp-offered.js';
 import { ProxyAgent, fetch as proxyFetch } from 'undici';
 import { createHash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -75,6 +76,26 @@ export class ExternalMcp {
     const key = createHash('sha256').update(JSON.stringify([id, endpoint])).digest('hex');
     return join(this.privateDir, 'mcp-' + key + '.secret');
   }
+  private sitePath(id: string) {
+    return join(this.directory, 'runtime-mcp-' + id + '.json');
+  }
+
+  // A sleeping task must not silently switch accounts. Bind its original
+  // publication to file generations, without recording tokens or token hashes.
+  delegationVersion(publication: string, file: McpFile, names: readonly string[]) {
+    const version = createHash('sha256').update(publication);
+    for (const [id, spec] of Object.entries(file.servers)) {
+      if (!names.some(name => name.startsWith('mcp__' + id + '__'))) continue;
+      if (!spec.credential && !spec.auth) continue;
+      try {
+        const path = spec.credential ? this.sitePath(id) : this.secretPath(id, spec.url!);
+        const info = lstatSync(path, { bigint: true });
+        if (!info.isFile()) return;
+        version.update([id, info.dev, info.ino, info.ctimeNs].join('/'));
+      } catch { return; }
+    }
+    return version.digest('hex');
+  }
   needsCredential(file: McpFile) {
     return Object.entries(file.servers).some(([id, s]) => s.enabled && s.auth && !this.resolve(id, s).token);
   }
@@ -87,8 +108,7 @@ export class ExternalMcp {
   // A draft may name a binding, never supply both a credential and a destination.
   resolve(id: string, spec: Pick<Spec, 'credential' | 'url' | 'auth'>) {
     name.parse(id);
-    const path = join(this.directory, 'runtime-mcp-' + id + '.json');
-    const raw = readPrivateDocument(path, 8192, true);
+    const raw = readPrivateDocument(this.sitePath(id), 8192, true);
     if (spec.credential) {
       if (spec.credential !== id || !raw || spec.url) throw Error('Missing or mismatched credential binding');
       return binding.parse(JSON.parse(raw));

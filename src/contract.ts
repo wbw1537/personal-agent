@@ -159,6 +159,7 @@ export type Turn = z.infer<typeof turnInput> & {
   attachmentAccess?: boolean;
   worker?: import('./worker-events.js').WorkerReturn;
   workerDelivery?: import('./worker-events.js').WorkerDelivery;
+  reviewBoundary?: import('./private-returns.js').ReviewBoundary;
   subagentReturn?: import('./subagents.js').SubagentReturn;
   // Additional same-work receipts claimed atomically with the first return.
   subagentBatch?: import('./subagents.js').SubagentReturn[];
@@ -319,6 +320,7 @@ export type Runner = ((turn: Turn, signal: AbortSignal, onEvent?: TurnEventListe
   principalId?: (turn: Turn) => string;
   validateTurn?: (turn: Turn) => void | Promise<void>;
   busy?: () => boolean;
+  ready?: () => boolean;
   bindMailbox?: (mailbox: import('./mailbox.js').PrincipalMailbox) => void;
   steer?: (turn: Turn, signal: AbortSignal, onEvent?: TurnEventListener) => Promise<Output> | undefined;
   compact?: (request: CompactRequest, signal: AbortSignal) => Promise<CompactResult>;

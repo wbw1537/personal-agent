@@ -83,22 +83,37 @@ async function fetchReport(event: WorkerReturn, reader: Reader, signal: AbortSig
   return { status: 'incomplete' };
 }
 
-// Cache only within this delivery. Pi receives the expanded copy in its context
-// hook. The original, bounded envelope is still used for history and retries.
-export function workerReport(turn: Turn, principal: string, reader: Reader, signal: AbortSignal,
+// Cache only inside the delivery that selected this result.
+export function reportReader(event: WorkerReturn, reader: Reader, signal: AbortSignal, redact: (text: string) => string) {
+  const preview = returnEnvelopeData(event);
+  let pending: Promise<Report> | undefined;
+  return async (budget: number) => {
+    if (!event.payload.finalTextTruncated && !event.payload.payloadTruncated) {
+      const { finalText, finalTextBytes } = event.payload;
+      if (typeof finalText !== 'string' || !finalText || Buffer.byteLength(finalText) !== finalTextBytes)
+        return { status: 'incomplete', data: preview } as const;
+      return { status: 'included', data: preview } as const;
+    }
+    pending ??= fetchReport(event, reader, signal, Math.max(0, budget - Buffer.byteLength(preview)), redact);
+    const report = await pending;
+    if (report.status === 'included' && Buffer.byteLength(report.data) > budget)
+      return { status: 'context_limit' } as const;
+    return report;
+  };
+}
+
+// Pi receives the expanded copy in its context hook. The original, bounded
+// envelope is still used for history and retries.
+export function workerReport(turn: Pick<Turn, 'worker' | 'workerDelivery'>, principal: string, reader: Reader, signal: AbortSignal,
   redact: (text: string) => string) {
   const event = turn.worker;
   if (!event || !turn.workerDelivery || event.principal !== principal || event.kind === 'ticket.interaction_required'
     || (event.payload.finalTextTruncated !== true && event.payload.payloadTruncated !== true)) return;
   const original = returnEnvelopeData(event);
-  let pending: Promise<Report> | undefined;
+  const read = reportReader(event, reader, signal, redact);
   return async (envelope: string, budget: number) => {
-    pending ??= fetchReport(event, reader, signal, budget, redact);
-    const report = await pending;
-    // Recheck the escaped text after redaction and on each subsequent tool step.
-    const fits = report.status === 'included' && Buffer.byteLength(report.data) - Buffer.byteLength(original) <= budget;
-    const status = report.status === 'included' && !fits ? 'context_limit' : report.status;
-    const marked = envelope.replace('\n</turn_meta>', '\nworker_report: ' + status + '\n</turn_meta>');
-    return fits ? marked.replace(original, () => report.data) : marked;
+    const report = await read(budget + Buffer.byteLength(original));
+    const marked = envelope.replace('\n</turn_meta>', '\nworker_report: ' + report.status + '\n</turn_meta>');
+    return report.status === 'included' ? marked.replace(original, () => report.data) : marked;
   };
 }

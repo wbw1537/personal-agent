@@ -1,4 +1,5 @@
 import type { Output, Runner, Turn, TurnEventListener } from './contract.js';
+import { PrivateReturns } from './private-returns.js';
 import { abortError, AgentTurnError, resolvePrincipalId } from './turn.js';
 
 type Priority = 'interactive' | 'background';
@@ -10,10 +11,13 @@ type Job = {
   reject: (error: unknown) => void;
   onAbort: () => void;
   onPreempt?: () => void;
+  sessionId?: string;
 };
 type Lane = { active?: Job; queue: Job[] };
 
 export class PrincipalMailbox {
+  readonly returns = new PrivateReturns((principal, signal, execute, preempt) =>
+    this.runExclusive(principal, signal, () => execute(this.run), 'background', preempt));
   private readonly lanes = new Map<string, Lane>();
   private running = 0;
   private pausedUntil = 0;
@@ -102,7 +106,8 @@ export class PrincipalMailbox {
         onStart?.();
         return this.run(turn, signal, onEvent);
       };
-      const job: Job = { execute, signal, priority, resolve: resolve as (output: unknown) => void, reject, onAbort: () => {
+      const job: Job = { execute, signal, priority, sessionId: turn.sessionId,
+        resolve: resolve as (output: unknown) => void, reject, onAbort: () => {
         const index = current.queue.indexOf(job);
         // Never release a durable receipt while its runner can still execute tools.
         if (index < 0 && job.onPreempt) return;
@@ -110,7 +115,10 @@ export class PrincipalMailbox {
         if (!current.active && !current.queue.length) this.lanes.delete(principal);
         reject(abortError(signal));
       } };
-      if (current.active?.priority === 'interactive' && priority === 'interactive' && turn.interrupt) {
+      // A file upload or another non-steerable message in this chat is a
+      // FIFO boundary. A separate chat can still wait for its own reply.
+      if (current.active?.priority === 'interactive' && priority === 'interactive' && turn.interrupt
+        && !current.queue.some(item => item.priority === 'interactive' && item.sessionId === turn.sessionId)) {
         const steered = this.run.steer?.(turn, signal, onEvent);
         if (steered) {
           signal.addEventListener('abort', job.onAbort, { once: true });

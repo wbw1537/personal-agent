@@ -21,11 +21,10 @@ export function intersectAllowedTools(
   if (!outer && !inner) return undefined;
   if (!outer) return [...new Set(inner)];
   if (!inner) return [...new Set(outer)];
-  return [...new Set(inner.filter(tool => {
-    if (tool.endsWith('*')) {
-      const prefix = tool.slice(0, -1);
-      return outer.some(o => o.endsWith('*') && prefix.startsWith(o.slice(0, -1)));
-    }
-    return isToolAllowed(tool, outer);
-  }))];
+  // With exact names and trailing wildcards, a nonempty intersection
+  // always contains the more specific pattern, whichever side supplied it.
+  return [...new Set([
+    ...inner.filter(pattern => isToolAllowed(pattern, outer)),
+    ...outer.filter(pattern => isToolAllowed(pattern, inner)),
+  ])];
 }

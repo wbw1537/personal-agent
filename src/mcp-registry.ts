@@ -11,6 +11,7 @@ import { captureOffered, offeredSnapshot, type CaptureOffered } from './mcp-offe
 import type { ExternalMcp, McpFile } from './runtime-mcp.js';
 import type { ImportAttachment } from './attachments.js';
 import { emailFetch, emailTransferError } from './email-download.js';
+import { isToolAllowed } from './extension-policy.js';
 
 type Candidate = {
   client: McpClient;
@@ -28,6 +29,7 @@ type Source = {
   direct: boolean;
   enabled: boolean;
   configured?: string[];
+  delegated?: boolean;
 } & (Binding | { bind(): Binding });
 type Inspection = 'startup' | 'discover' | 'refresh' | 'reconnect' | 'recover';
 type Generation = {
@@ -57,6 +59,18 @@ function fingerprint(value: unknown): string {
 // This table is deliberately independent of the mutable draft and of session
 // lifetime. Never let a refresh, a restart or an unrelated submit re-pin drift.
 export class McpContracts {
+  // Owner discovery can revoke a running child's independent connection.
+  // A new process has no observations yet and still checks the saved pins.
+  private readonly observed = new Map<string, Set<string>>();
+
+  observe(id: string, names: Iterable<string>) {
+    this.observed.set(id, new Set(names));
+  }
+
+  revoked(id: string, name: string) {
+    return this.observed.get(id)?.has(name) === false;
+  }
+
   constructor(private db: DatabaseSync, private owner: string) {
     db.exec(`CREATE TABLE IF NOT EXISTS runtime_mcp_contracts (
       principal TEXT NOT NULL, server TEXT NOT NULL, contracts TEXT NOT NULL,
@@ -130,6 +144,13 @@ class Service {
     this.closing.add(done);
   }
 
+  private syncDelegation() {
+    // A successful probe can only remove names. Publish the active set,
+    // never the candidate or a connection staged for the next turn.
+    if (this.source.kind === 'external' && !this.source.delegated && !this.closed)
+      this.contracts.observe(this.source.id, this.active?.definitions.keys() ?? []);
+  }
+
   private invalidate(phase: string, error: string, durationMs?: number) {
     this.phase = phase;
     this.error = error;
@@ -139,6 +160,7 @@ class Service {
     this.retire(this.pending);
     this.retire(this.active);
     this.active = this.pending = undefined;
+    this.syncDelegation();
   }
 
   private disconnected(generation: Generation) {
@@ -146,7 +168,7 @@ class Service {
     if (this.active === generation) this.active = undefined;
     if (this.pending === generation) this.pending = undefined;
     this.retire(generation);
-    if (this.active || this.pending) return;
+    if (this.active || this.pending) return this.syncDelegation();
     this.invalidate('connect', 'closed');
     if (generation.recoverable) this.renewal = 'recover';
   }
@@ -175,7 +197,8 @@ class Service {
       ...(kind === 'builtin' && { outputSchema: createMcpResultSchema(tool.outputSchema) }),
       execute: async (_call, args, signal) => {
         this.check();
-        if (!this.signal() || signal?.aborted || this.active !== generation || !generation.definitions.has(tool.name))
+        if (!this.signal() || signal?.aborted || this.active !== generation || !generation.definitions.has(tool.name)
+          || this.source.delegated && this.contracts.revoked(id, tool.name))
           throw Error('MCP tool no longer available');
         generation.calls++;
         const started = performance.now();
@@ -279,6 +302,7 @@ class Service {
         for (const name of generation.definitions.keys())
           if (!next.definitions.has(name)) generation.definitions.delete(name);
       }
+      if (this.active) this.syncDelegation();
       if (action !== 'discover') {
         this.renewal = undefined;
         this.retire(this.pending);
@@ -326,6 +350,7 @@ class Service {
       this.retire(this.active);
       this.active = this.pending;
       this.pending = undefined;
+      this.syncDelegation();
     }
     const current = this.active?.definitions ?? new Map<string, ToolDefinition>();
     for (const [name, definition] of this.loaded)
@@ -361,8 +386,10 @@ export class McpRegistry {
   private services = new Map<string, Service>();
   constructor(config: LoadedMcpConfig, external: ExternalMcp, file: McpFile | undefined, contracts: McpContracts,
     private signal: () => AbortSignal | undefined, limits: McpLimiterMap, worker?: WorkerCall, unbound: string[] = [],
-    importAttachment?: ImportAttachment | null) {
-    const add = (source: Source) => this.services.set(source.id, new Service(source, contracts, signal, limits, worker, importAttachment));
+    importAttachment?: ImportAttachment | null, private readonly delegation?: { tools: readonly string[]; current(): boolean }) {
+    const delegatedSignal = () => delegation?.current() ? signal() : undefined;
+    const add = (source: Source) => this.services.set(source.id, new Service(source, contracts,
+      source.delegated ? delegatedSignal : signal, limits, worker, importAttachment));
     for (const id of unbound) {
       add({ id, kind: 'builtin', direct: id === 'ha', enabled: true, async open() {
         throw new DiscoveryFailure('binding', 'missing_credential');
@@ -379,17 +406,32 @@ export class McpRegistry {
       } });
     }
     for (const [id, spec] of Object.entries(file?.servers ?? {})) {
-      add({ id, kind: 'external', direct: false, enabled: spec.enabled, configured: spec.tools,
-        bind: () => external.bind(id, spec) });
+      const tools = delegation ? spec.tools.filter(name => delegation.tools.includes('mcp__' + id + '__' + name)
+        && !contracts.revoked(id, name)) : spec.tools;
+      if (!tools.length) continue;
+      add({ id, kind: 'external', direct: false, enabled: spec.enabled, configured: tools, delegated: !!delegation,
+        bind: () => external.bind(id, { ...spec, tools }) });
     }
+  }
+
+  delegatedTools(allowed?: readonly string[]) {
+    const signal = this.signal();
+    if (!signal || signal.aborted || this.delegation) return [];
+    return [...this.services.values()].filter(service => service.source.kind === 'external')
+      .flatMap(service => service.status().callable.map(name => 'mcp__' + service.source.id + '__' + name))
+      .filter(name => !allowed || isToolAllowed(name, allowed));
   }
 
   extension: ExtensionFactory = async pi => {
     pi.on('session_start', async () => {
-      await Promise.all([...this.services.values()].filter(s => s.source.enabled).map(s => s.inspect('startup')));
+      // Only a foreground session can establish initial contract pins.
+      const signal = this.delegation && this.signal();
+      if (this.delegation && (!signal || !this.delegation.current())) return;
+      await Promise.all([...this.services.values()].filter(s => s.source.enabled)
+        .map(s => s.inspect(this.delegation ? 'refresh' : 'startup', signal)));
     });
     pi.on('before_agent_start', async event => {
-      await Promise.all([...this.services.values()].map(s => s.renew()));
+      if (!this.delegation) await Promise.all([...this.services.values()].map(s => s.renew()));
       for (const service of this.services.values()) service.mount(definition => pi.registerTool(definition));
       event.systemPromptOptions.selectedTools = pi.getActiveTools();
     });
@@ -399,7 +441,7 @@ export class McpRegistry {
 
   private ownerSignal() {
     const signal = this.signal();
-    if (!signal || signal.aborted) throw new DiscoveryFailure('catalog', 'next_owner_turn_required');
+    if (!signal || signal.aborted || this.delegation) throw new DiscoveryFailure('catalog', 'next_owner_turn_required');
     return signal;
   }
 

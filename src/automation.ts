@@ -425,7 +425,7 @@ export class AutomationStore {
         });
       }
       this.workers = new WorkerEvents(this.db, now);
-      this.subagents = new SubagentStore(this.db, now);
+      this.subagents = new SubagentStore(this.db, now, this.workers);
       this.work = new WorkContexts(this.db, now);
       this.pruneExpiredAudio();
     } catch (error) {

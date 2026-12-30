@@ -128,8 +128,28 @@ whiteboard. The note remains searchable without a permanent core entry.
   the current delivery is temporary, including on read-only recovery. The
   Worker owns that report. Keep a task reference and a decision when needed.
   The same input-only expansion applies to claimed native results from the
-  receipt store. Explicit page reads and the model's own response can still
-  become searchable history.
+  receipt store. Multiple foreground `work_context read` calls can select
+  different receipts for one delivery. They share the input budget and
+  keep separate status markers. The tool record holds the selection ID.
+  Explicit page reads and the model's own response can still become
+  searchable history.
+- [Pi Durable](../src/durable-work.ts) stores task and inbox identifiers,
+  phases, wake signals and deadlines in the private `pi-durable.sqlite3`.
+  Keep the database with the Agent state and outside sandbox mounts.
+  Its task input contains only the principal and optional child ID. Never
+  put model messages, Worker payloads, filenames or credentials there.
+  The scheduler has no authority to authorize a tool call or delivery.
+- [Native supervision](../src/subagent-supervisor.ts) keeps an admitted or
+  waiting child's redacted assignment, brief, pending corrections, last
+  consumed direction and handoff in `automation.sqlite3`. Preserve the model
+  choice and tool scope there.
+  Resolve role and skill contents again and check their digest on resume.
+  Credentials stay in the service bindings. A running child's conversation
+  lives in memory. Claiming a phase consumes the checkpoint in a transaction.
+  A restart can restore an unclaimed admission or a committed handoff.
+  A lost running step becomes interrupted. Only terminal child outcomes
+  are indexed into searchable history. Keep checkpoints outside the main
+  episode, state documents, Notes and Knowledge Graph.
 - [Reflection](../src/reflection.ts) runs on substantive episode close and
   proposes a summary and optional document changes. [Compaction](../src/compaction.ts)
   summarizes a long context and can propose working state when available.

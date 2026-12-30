@@ -84,7 +84,8 @@ and pass the same secret to the Surface Runtime. The Agent serves
   and `HOMEVIEW_PI_BASE_URL` to its HTTPS API base or a loopback HTTP base.
 - `HOMEVIEW_PI_SESSION_DIR` enables restart-safe Pi transcripts in a private,
   absolute directory owned by the service. Pi 1.10.0 includes
-  `deepseek` / `deepseek-flash` in its catalog.
+  `deepseek` / `deepseek-flash` in its catalog. The Agent pins Pi Durable
+  to the same version for background delegation and callback scheduling.
 - For per-turn model routing, configure
   `HOMEVIEW_PI_MODELS` (JSON) or `HOMEVIEW_PI_MODELS_FILE` (JSON file path)
   with optional top-level `contextWindow` (or `HOMEVIEW_PI_CONTEXT_WINDOW` to
@@ -101,7 +102,7 @@ and pass the same secret to the Surface Runtime. The Agent serves
   the mailbox, accepting optional `principalId`, `sessionId`, `instructions`,
   `model`, and `keepRecentTokens`) and via the `compact_context` tool (which
   schedules post-turn compaction on the active working model).
-- [Worker returns](#worker-returns) resume the main conversation.
+- [Worker returns](#worker-returns) resume the Agent that delegated the task.
 - Other background triggers (`POST /internal/v1/triggers`, accepting any validated
   source matching `^[a-z][a-z0-9_-]{0,31}$` except reserved `schedule`) and
   `spawn_subagent` run in isolated in-memory subagents. Each accepted
@@ -208,7 +209,11 @@ declaration that discovers tools during script execution. Outside owner Runtime,
 Pi snapshots direct declarations and codemode signatures during initial
 discovery. Later connections can supply callable tools without changing the
 prompt prefix. Owner foreground sessions use the [managed MCP catalog](#inspect-and-refresh-mcp)
-and can refresh a single service without restarting the Agent.
+and can refresh a single service without restarting the Agent. Native
+children spawned by the owner inherit the callable external MCP tools
+through codemode. A role or task allowlist can narrow this set. Each
+child checks the grant against the current publication, credentials and
+tool contracts. Runtime management stays in the owner conversation.
 
 The built-in Email MCP saves new messages, replies and forwards as drafts.
 For example, `mcp__email__messages` with `action: "reply"` saves a reply in
@@ -294,8 +299,9 @@ The original caller receives its accumulated output, or
 `Turn superseded by a newer request.` if it had none. A replaced QQ follow-up settles at its next handoff. When Pi accepts an interrupt, it cancels pending
 speech for the original SSE stream and sends its `done` with `superseded: true`
 when the steering message takes effect. Interrupts that arrive before Pi can
-steer use the queue. QQ and same-session Console text can steer again
-after each applied correction. Files and images take a full turn. Other
+steer use the queue. QQ and same-session Console text can accumulate
+in order while a tool batch runs. Pi can read the entire burst together.
+Files and images take a full turn ahead of later text in the same chat. Other
 clients can steer once per run. A new reply destination leaves accepted
 delegations running. A foreground message takes priority over private reviews
 even when the client omits `interrupt`.
@@ -457,6 +463,8 @@ first explicit continuation imports its original goal.
 | Action | Use |
 | --- | --- |
 | `inspect` | Read current and recent observations. Supply a `workId` for one goal and follow `nextCursor` with `cursor` for more. |
+| `read` | Select a queued terminal result by `workId` and `receiptId`. Multiple selections share the current delivery's context budget. Each gets an `<untrusted_result>` with the report or a reason for a limited view. Reading leaves the receipt queued. |
+| `handled` | Retire just that result after fully addressing it. Requires both IDs. Answer Worker questions separately with the exact interaction ID. |
 | `open` | Give a separate goal in `text` for independent work in the same message. Use the returned `workId` when delegating. |
 | `plan` | Save the next check or completion condition in `next` and end the turn. The private returns will wake the main Agent. |
 | `revise` | Replace the constraints with the full direction in `text`. Send the clarification to the affected executors. |
@@ -465,13 +473,24 @@ first explicit continuation imports its original goal.
 
 Before each inference, the main Agent gets a bounded, temporary
 `<untrusted_work>` view of current executions and the last 30 minutes of
-activity. It includes IDs, observations with timestamps and the latest
+activity. Pending reviews stay visible beyond this window. A terminal
+Worker marked `awaiting_receipt` still needs its result reviewed. The
+snapshot includes IDs, observations with timestamps and the latest
 direction. A `more` flag indicates a partial view. A private review sees
 only its own goal here. Children and scheduled triggers receive no snapshot.
 Read execution records for evidence. A heartbeat alone cannot confirm progress.
 
-A foreground message can interrupt an active private review. Once the runner
-unwinds, its receipt returns to the queue without using a retry. Compatible
+After a full read, a confirmed fresh continuation of the matching Worker
+thread can retire the old result. A CodeMode script that only returns a
+status, clips the report or immediately submits a new job keeps the old
+receipt queued. Use `work_context read` for full reports in the current
+delivery. A `context_limit` marker identifies insufficient input space.
+
+The mailbox checks for user messages first. It then selects ready Worker
+questions, ordinary results and exploration in that order. A foreground
+message can interrupt an active private review. In-flight tools can finish
+recording their results. Unresolved receipts return to the queue before
+the foreground turn without using a retry. Compatible
 first deliveries for the same goal, revision and source queue can share a
 review in groups of up to four. Questions, long Worker reports, recovery
 and exploration keep separate reviews. Each delivery retains its own receipt.
@@ -520,16 +539,29 @@ the full searchable history.
 
 | Tool | Meaning |
 | --- | --- |
-| `subagent_list(status?,limit?,cursor?)` | Newest first. Continue with `nextCursor`. Filter by `running`, `cancel_requested`, `completed`, `failed`, `cancelled` or `interrupted`. |
+| `subagent_list(status?,limit?,cursor?)` | Newest first. Continue with `nextCursor`. Filter by `running`, `waiting_worker`, `cancel_requested`, `completed`, `failed`, `cancelled` or `interrupted`. |
 | `subagent_get(id,offset?)` | Inspect activity, usage, outcome and callback attempts. Follow `nextOffset` for more result text. |
 | `subagent_events(id,after?,limit?)` | Read events after an exclusive cursor. Use `nextCursor` while `hasMore`. An expired cursor returns `expired:true` and the oldest retained events. Both list and event limits are 1–16. |
 | `subagent_cancel(id)` | Request cooperative abort. Repeating it returns current status. Effects already executed remain. |
-| `subagent_steer(id,text)` | Clarify a streaming task within its original authority. One outstanding correction, up to 2,000 characters. Match `steerId` to `steer_consumed` or `steer_unconsumed`. Consumption means Pi added it to the live conversation. |
+| `subagent_steer(id,text)` | Clarify an admitted task or wake a child waiting for its Worker. Queue up to 32 outstanding corrections of up to 2,000 characters each. Match each `steerId` to `steer_consumed` or `steer_unconsumed`. Consumption means Pi added it to the live conversation. |
+
+When a child submits a Worker task, `supervisorId` identifies that child.
+It can finish its current step, release its Pi slot and enter `waiting_worker`.
+A parent correction or a Worker callback resumes it with the original
+assignment, redacted brief, latest consumed direction and previous handoff.
+It can continue its own Worker thread across multiple rounds. An unresolved
+approval goes to the main conversation while the child retains later results.
+The child's terminal result follows its original return policy. Stopping a
+child leaves remote cancellation to the parent.
 
 Use the existing single writer and private `HOMEVIEW_MEMORY_DIR` or
 `HOMEVIEW_PI_SESSION_DIR` for restart durability. Without either, storage is
-in memory. The automation database holds `work_context`, `subagents` and
-`subagent_events`.
+in memory. [Pi Durable](docs/agent-design.md#schedule-background-work-with-pi-durable)
+stores background task addresses, checkpoints, signals and retry deadlines in
+`pi-durable.sqlite3`. The automation database holds `work_context`, `subagents`,
+`subagent_events`, `subagent_waiting` and `subagent_directions`. Pending
+corrections survive a restart and are delivered in order. A waiting task
+holds no live Pi session or model slot.
 The main mailbox prioritizes queued user turns. The private return includes
 the original request and task as excerpts of up to 2,048 and 1,024 UTF-8
 bytes. Check `origin.requestTruncated` and `origin.taskTruncated`, then
@@ -548,20 +580,21 @@ uses `subagent:<id>` and follows normal history retention.
 One receipt per task records the terminal outcome and return decision
 atomically. A queued turn spends no attempts. A started return has up to
 three attempts with 1s and 2s backoffs. Inspect `callback.status` and
-`callback.error` for exhausted deliveries. Restart interrupts orphaned
-children without running their tools again. A crash after the parent acts
+`callback.error` for exhausted deliveries. Restart restores unclaimed
+admissions and waiting checkpoints. It interrupts orphaned live children without running their
+tools again. A crash after the parent acts
 but before acknowledgement can replay that private turn. The notification
 outbox guards repeat sends for that task. External effects have no
 exactly-once guarantee. Retrieve the saved result by ID.
-Persistent storage failure can prevent a terminal commit. After two
-short retries the writer logs `subagent_terminal_write_failed` and leaves
-the last durable record for restart reconciliation. A task still marked
-live then becomes `interrupted`. Its final model output may be lost.
+If a terminal write fails, the scheduler retries the write from the
+in-memory result. A process exit before commit can lose that output.
+The next writer marks the claimed phase `interrupted`. An unrecoverable
+Harness failure stops new child admissions and returns 503 on `/healthz`.
 
 Before upgrading, drain old in-memory children. Historical inbox entries
-are not replayed as callbacks. For rollback, drain pending returns first,
-keep a consistent private backup and revert the code. Older versions ignore
-the added tables. Re-upgrading resumes outstanding receipts.
+are not replayed as callbacks. Before rollback, drain waiting children and
+pending returns, keep a consistent private backup and revert the code.
+Older versions cannot resume a child from its waiting checkpoint.
 
 ## Worker returns
 
@@ -584,10 +617,24 @@ The Agent accepts `ticket.completed`, `ticket.failed`, `ticket.interrupted` and
 `payload.env`, `payload.taskId` and, for an interaction, `payload.interactionId`.
 The final segment of the worker actor must match the delegating principal.
 An omitted principal uses the configured default. The response reports
-`queued_main` or `deduped` and a receipt ID. There is no worker cooldown.
+`queued_main` or `deduped` and a receipt ID. The legacy name `queued_main`
+acknowledges local admission. The delegation record selects the supervisor.
+There is no worker cooldown.
 Existing worker ticket rules stay on disk for rollback and are inactive.
 
-The main conversation reviews pending results after foreground work.
+The main conversation reviews its pending results after foreground work.
+If the submit reply is lost, the Agent can match a later authenticated
+callback or owned task view by `requestRef`, principal, environment and
+workspace. The Worker can also explicitly reject a key that has no task.
+A timeout alone leaves it unconfirmed. A verified terminal task read can
+queue a missed return once. These recovery paths require a Worker version
+that includes `requestRef` and `webhookSource` in task views.
+
+An authorized foreground continuation can read one queued result early.
+After a complete read, a fresh confirmed resume in the same work, environment,
+workspace and thread retires only that prior result. A status check, partial
+read or duplicate submission key leaves it queued. A Worker steer leaves
+an open question pending until the interaction is answered or the task ends.
 When a terminal callback contains a truncated report for a known submission,
 the Agent retrieves the final answer directly from the Worker. If it fits,
 the current model input gets the verified, redacted answer with

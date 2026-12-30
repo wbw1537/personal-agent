@@ -44,6 +44,14 @@ async function listen(server: ReturnType<typeof createServer>, port = 0) {
   assert(address && typeof address !== 'string');
   return address.port;
 }
+test('health endpoint exposes a failed background runtime without leaking details', async t => {
+  const server = agentServer(Object.assign(async () => ({ version: 1 as const, text: '' }), { ready: () => false }), token);
+  const port = await listen(server);
+  t.after(() => server.close());
+  const response = await fetch('http://127.0.0.1:' + port + '/healthz');
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { status: 'unavailable' });
+});
 test('validates bearer and input, then returns the fixture A2UI', async t => {
   const server = agentServer(fixtureRunner, token);
   const port = await listen(server);

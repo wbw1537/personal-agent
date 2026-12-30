@@ -18,10 +18,13 @@
   },
   "dependencies": {
     "@a2ui/web_core": "0.18.0",
+    "@earendil-works/chord": "1.10.0",
     "@earendil-works/pi-ai": "1.10.0",
     "@earendil-works/pi-codemode": "1.10.0",
     "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-durable": "1.10.0",
     "@earendil-works/pi-mcp": "1.10.0",
+    "@earendil-works/pi-schema": "1.10.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "fflate": "0.8.4",
     "jose": "6.2.18",
@@ -36,7 +39,7 @@
   "devDependencies": {
     "@types/node": "22.19.19",
     "@types/web-push": "3.6.4",
-    "esbuild": "0.27.7",
+    "esbuild": "0.28.2",
     "tsx": "4.22.4",
     "typescript": "5.9.3"
   },

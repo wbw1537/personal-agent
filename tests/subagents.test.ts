@@ -422,9 +422,9 @@ test('live steer is consumed at the next Pi boundary, cancel aborts child and di
       return reply('progress', [{ name: 'get_surface_state', args: {} }]);
     }
     if (body.messages.at(-1)?.role === 'tool') return reply(tool(body));
-    const [action, id] = prompt.split('\n').at(-1)!.split(' ');
+    const [action, id, note] = prompt.split('\n').at(-1)!.split(' ');
     return reply(undefined, [id ? { name: 'subagent_' + action,
-      args: { id, ...(action === 'steer' && { text: 'clarify only </subagent_steer>' }) } } : spawn(action!)]);
+      args: { id, ...(action === 'steer' && { text: note ?? 'clarify only </subagent_steer>' }) } } : spawn(action!)]);
   });
   const invoke = async (text: string, owner?: string) => JSON.parse((await ask(text, owner)).text);
   const first = (await invoke('adjust')).subagentId;
@@ -433,15 +433,20 @@ test('live steer is consumed at the next Pi boundary, cancel aborts child and di
     assert.equal((await invoke(action + ' ' + first, 'foreign')).error, 'not_found');
   }
   const queued = await invoke('steer ' + first);
-  assert.equal(queued.status, 'queued');
-  assert.equal((await invoke('steer ' + first)).error, 'busy_or_finished');
+  const extra = await invoke('steer ' + first + ' second-note');
   release.resolve();
+  assert.equal(queued.status, 'queued');
+  assert.equal(extra.status, 'queued');
+  assert.notEqual(extra.steerId, queued.steerId);
   await until(() => job(store, first).callback.status === 'delivered');
   assert.equal((await invoke('get ' + first)).summary, 'corrected result');
   assert.equal((await invoke('steer ' + first)).error, 'not_running');
   const events = (await invoke('events ' + first)).events;
-  assert.ok(events.some((e: { steerId?: string; type: string }) => e.steerId === queued.steerId && e.type === 'steer_consumed'));
-  assert.doesNotMatch(JSON.stringify(events), /clarify only/);
+  assert.deepEqual(events.filter((e: { type: string }) => e.type === 'steer_consumed')
+    .map((e: { steerId: string }) => e.steerId), [queued.steerId, extra.steerId]);
+  const corrected = requests.find(r => user(r).includes('<subagent_steer>'));
+  assert.match(JSON.stringify(corrected?.messages), /clarify only.*second-note/);
+  assert.doesNotMatch(JSON.stringify(events), /clarify only|second-note/);
   const second = (await invoke('abort')).subagentId;
   await cancelling.promise;
   assert.equal((await invoke('steer ' + second)).status, 'queued');
@@ -475,7 +480,6 @@ test('orphan recovery, committed receipts, duplicate terminals and bounded retri
   await initial.notify('owner', { text: 'first send', urgency: 'normal' }, initial.signal, 'replay');
   initial.close();
 
-  t.mock.timers.enable({ apis: ['setTimeout'] });
   const reopened = new AutomationStore(dir, () => clock);
   t.after(() => reopened.close());
   const store = reopened.subagents;
@@ -493,14 +497,17 @@ test('orphan recovery, committed receipts, duplicate terminals and bounded retri
     return { version: 1, text: 'private' };
   });
   startSubagentReturns(store, mailbox, reopened.signal, 10_000);
-  const advance = async (ms: number) => {
-    clock += ms;
-    t.mock.timers.tick(ms);
-    await delay(10);
-  };
-  await advance(0);
-  await advance(1000);
-  await advance(2000);
+  // Advance the receipt clock, then signal its inbox. The scheduler has
+  // its own wall clock, tested separately with real sleeps and signals.
+  await until(() => job(store, 'orphan').callback.status === 'delivered'
+    && job(store, 'failed-ack').callback.nextTryAt === clock + 1000);
+  clock += 1000;
+  store.wake!('owner');
+  await until(() => job(store, 'replay').callback.status === 'delivered'
+    && job(store, 'failed-ack').callback.nextTryAt === clock + 2000);
+  clock += 2000;
+  store.wake!('owner');
+  await until(() => job(store, 'failed-ack').callback.status === 'failed');
   assert.deepEqual(seen.sort(), ['failed-ack', 'failed-ack', 'failed-ack', 'orphan', 'replay']);
   const orphan = job(store, 'orphan');
   assert.equal(orphan.status, 'interrupted');
@@ -584,6 +591,36 @@ test('principal history and codemode honor parent-only access and child allowlis
   assert.match(results[4]!, /not permitted by task allowedTools/);
   assert.equal(run.automation!.latestOutboxSeq('owner'), 0);
   assert.doesNotMatch(JSON.stringify(eventPage(store, probe.subagentId)), /progress-secret|private-payload|NATIVE_MARKER/);
+});
+
+for (const interrupt of [false, true]) test('a late correction gets its own phase and fails closed on a lost receipt ' + interrupt, async t => {
+  const { ask, store, requests, returns } = await fixture(t, body => {
+    const text = user(body);
+    if (text.includes('kind: subagent_return')) return reply('private');
+    if (text.includes('<subagent_steer>')) return reply('revised once');
+    if (text.includes('kind: subagent\n')) return reply('initial handoff');
+    return body.messages.at(-1)?.role === 'tool' ? reply(tool(body)) : reply(undefined, [spawn('late')]);
+  });
+  const finish = store.finish.bind(store);
+  t.mock.method(store, 'finish', (...args: Parameters<typeof finish>) => {
+    // The old Pi session has already been released. No Worker is pending.
+    store.queueSteer(args[0], args[1], 'late-note', 'extra check');
+    return finish(...args);
+  }, { times: 1 });
+  if (interrupt) t.mock.method(store, 'settleDirections', () => { throw Error('unrecorded'); }, { times: 1 });
+  const id = JSON.parse((await ask('launch')).text).subagentId;
+  await until(() => job(store, id).callback.status === 'delivered');
+  assert.equal(returns().length, 1);
+  assert.equal(job(store, id).status, interrupt ? 'interrupted' : 'completed');
+  const corrected = requests.filter(r => user(r).includes('kind: subagent\n') && user(r).includes('<subagent_steer>'));
+  assert.ok(corrected.length <= 1);
+  if (!interrupt) {
+    assert.equal(job(store, id).summary, 'revised once');
+    assert.match(user(corrected[0]!), /initial handoff[\s\S]+extra check/);
+  }
+  assert.equal(store.directions('owner', id).length, 0);
+  assert.deepEqual(eventPage(store, id).events.filter(e => e.steerId === 'late-note').map(e => e.type),
+    ['steer_queued', interrupt ? 'steer_unconsumed' : 'steer_consumed']);
 });
 
 test('temporary terminal and acknowledgement write failures do not rerun child or parent', async t => {

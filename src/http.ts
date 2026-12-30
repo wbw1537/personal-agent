@@ -304,7 +304,10 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     const origin = req.headers.origin;
     if (!host || (req.headers.host !== host && !internalHost)
       || origin !== undefined && (internalPath || !allowedOrigins.has(origin))) return json(res, 403, { error: 'Forbidden' });
-    if (req.method === 'GET' && req.url === '/healthz') return json(res, 200, { status: 'ready' });
+    if (req.method === 'GET' && req.url === '/healthz') {
+      if (run.ready?.() === false) return json(res, 503, { status: 'unavailable' });
+      return json(res, 200, { status: 'ready' });
+    }
     if (req.method === 'POST' && req.url === '/internal/v1/quiesce') {
       if (origin || req.socket.remoteAddress !== '127.0.0.1' || !bearerMatches(req.headers.authorization, bearer)) {
         return json(res, 403, { error: 'Forbidden' });
