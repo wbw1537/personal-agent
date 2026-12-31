@@ -86,6 +86,18 @@ button:disabled { cursor: default; }
 .unlock-button:active:not(:disabled), .send:active:not(:disabled) { transform: scale(.96); }
 .unlock-button:disabled { opacity: .58; }
 .feedback { color: var(--rose); margin: 0; font-size: 13px; line-height: 1.5; }
+.recovery {
+  margin: 16px 0; padding: 14px 16px 4px; background: var(--surface);
+  border: 1px solid var(--outline); border-radius: var(--radius-panel); font-size: 14px;
+}
+.recovery strong { color: var(--amber); }
+.recovery p { color: var(--secondary); margin: 6px 0; }
+.recovery div {
+  padding: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere;
+  line-height: 1.6; max-height: 28dvh; overflow-y: auto; user-select: text;
+}
+.recovery button { color: var(--blue); min-height: var(--touch); margin-right: 20px; }
+.recovery button:disabled { color: var(--tertiary); }
 
 .console {
   position: fixed;

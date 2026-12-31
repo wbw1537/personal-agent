@@ -30,6 +30,13 @@ and Pi's image blocks. Restore the private originals with Agent history
 and the editable copies with the owner's workspace. A permitted foreground
 turn can republish a missing copy by ID using `read_attachment`.
 
+The [owner's interrupted input](agent-design.md#finish-accepted-turns-across-disconnects)
+is a recovery copy in the private automation database. Only the authenticated
+owner Console lists or dismisses it. Keep it out of transcripts, model input,
+Notes, core and working state, Knowledge and background processing. Recovery
+places text in the composer only on request. Normal memory rules apply to
+a newly submitted turn.
+
 ## When to retrieve
 
 In episode mode the [bootstrap](../src/episodes.ts) supplies core and working

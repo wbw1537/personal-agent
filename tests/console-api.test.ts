@@ -768,6 +768,51 @@ test('Console disconnect leaves Pi running, writes history and notifies only the
     assert.deepEqual(notifications, [{ id }]);
   });
 
+test('only the owner can recover abandoned submissions after restart, without executing them', async t => {
+  const dir = await tempDir(t);
+  const id = 'a'.repeat(32);
+  const Origin = 'https://console.test';
+  const headers = { Origin, 'X-Console-Request-Id': id };
+  const initial = new AutomationStore(dir);
+  assert.ok(initial.rememberInput(principal, id, '带图的问题', 1));
+  assert.ok(initial.rememberInput('other', id, 'other private input', 0));
+  assert.equal(initial.forgetInput(principal, id, false), false);
+  assert.deepEqual(initial.interruptedInputs(principal), []);
+  initial.close();
+
+  const store = new AutomationStore(dir);
+  let calls = 0;
+  const run: Runner = async () => { calls++; return { version: 1, text: 'ok' }; };
+  run.console = { defaultPrincipal: principal, bootstrap: {
+    lifecycle: 'episode', timezone: 'Asia/Shanghai', models: [], presets: [],
+    routes: { voice: 'a', text: 'a', trigger: 'a', subagent: 'a' },
+  }, episodes: async () => ({ episodes: [], hasMore: false }) };
+  const base = await listen(t, agentServer(run, token, undefined, {
+    automation: store, allowedOrigins: Origin, consoleAuthMode: 'trusted-lan',
+  }));
+  const history = base + '/v1/console/episodes';
+  const dismiss = base + '/v1/console/interrupted/' + id;
+  const page = await (await fetch(history, { headers })).json();
+  assert.equal(page.interrupted.length, 1);
+  assert.equal(page.interrupted[0].text, '带图的问题');
+  assert.equal(page.interrupted[0].attachments, 1);
+  assert.equal(page.pending, undefined);
+  assert.deepEqual(page.episodes, []);
+  assert.equal((await (await fetch(history, { headers: bearer })).json()).interrupted, undefined);
+  assert.equal((await (await fetch(history + '?before=earlier', { headers })).json()).interrupted, undefined);
+  assert.equal((await postTurn(base, { sessionId: 'web-console' }, headers)).status, 409);
+  assert.equal((await fetch(dismiss, { method: 'DELETE', headers: bearer })).status, 403);
+  assert.equal((await fetch(dismiss, { method: 'DELETE', headers })).status, 200);
+  assert.equal((await (await fetch(history, { headers })).json()).interrupted, undefined);
+  assert.equal(store.interruptedInputs('other').length, 1);
+  assert.equal(calls, 0);
+  assert.equal((await postTurn(base, { sessionId: 'web-console' }, headers)).status, 200);
+  assert.equal(calls, 1);
+  const reopened = new AutomationStore(dir);
+  assert.deepEqual(reopened.interruptedInputs(principal), []);
+  reopened.close();
+});
+
 test('explicit Console stop cancels only the selected job and suppresses completion push', { timeout: 8000 }, async t => {
   let pushes = 0;
   const push = new ConsolePush(undefined, async () => {

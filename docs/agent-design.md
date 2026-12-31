@@ -109,7 +109,7 @@ Neither a surface name nor a principal string grants access to private
 originals. The same owner can send a ZIP from QQ and inspect it in Console.
 
 Keep exact bytes under [server-generated IDs](../src/attachments.ts)
-before Pi normalizes a picture. Preserve the existing `attachments` field
+before preparing a picture for the model. Preserve the existing `attachments` field
 for documents and keep `image_originals` separate so history shows each
 picture once. Authenticate original downloads and check episode ownership
 and branch visibility. Foreground `read_attachment` looks up a visible
@@ -117,6 +117,18 @@ upload on the current branch or a standalone download recorded privately
 for this owner. A 40,000-character log can be read in chunks while the
 question stays in the bubble. Office and PDF text extraction runs in a
 separate process with a timeout and bounded output.
+
+The upload byte limit does not bound decoded pixels. A 5748 × 3824 JPEG
+can exhaust the 512 MiB Agent container during full-resolution decoding
+and resizing. Decode base64 once and share those bytes with original storage
+and [prompt preparation](../src/prompt-images.ts). Use Pi Durable's
+`pi-images` worker to fit one image at a time to the selected model's
+limits. It can downsample JPEG during decoding. Preserve the order and
+put coordinate hints in the turn header so the saved caption stays intact.
+Reject the whole turn before inference if any image fails. Skip Pi's second
+resize only during prompt preparation and restore it before tools run.
+Check the [provider fixture](../tests/chatgpt.test.ts) for cancellation,
+mixed sizes, corrupt input, exact originals and replay of the scaled preview.
 
 The [binary import](../sandbox/agent-sandbox/attachments.mjs) accepts up to
 20 MiB at a time over the authenticated sandbox connection. It excludes
@@ -211,6 +223,23 @@ click must never trigger automatic replay through another backend. Test
 both clients against human takeover and stale screenshots.
 
 ## Finish accepted turns across disconnects
+
+Before admitting an authenticated owner chat to the mailbox, commit the text,
+request ID, time and attachment count in the private automation database.
+Exclude previews, temporary turns and A2UI actions. Remove the entry when
+execution settles. A replacement writer exposes the most recent 20 remaining
+entries on the owner's latest Console page. Dismissing a backup clears only
+that entry. These records are outside Pi history, recall, tool input and
+notifications. A crash may follow a tool side effect or a saved reply.
+Never infer that a missing receipt means it is safe to repeat work.
+
+The Console keeps a per-request, per-owner text backup in tab session storage
+until the service acknowledges the upload. A disconnected tab can still hold
+the media in memory. After reload, ask the owner to reattach it. Present
+unconfirmed text separately, leave newer drafts alone and require explicit
+submission. Test killing the writer after admission, reopening it with the
+same state, losing an upload before admission and stopping a live turn.
+Check that each input appears once in recovery and no POST is replayed.
 
 Mobile tabs can suspend or lose their transport between two model events.
 The mailbox owns accepted work in both JSON and SSE paths. Count stalls

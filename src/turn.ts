@@ -81,7 +81,7 @@ export function internalEnvelope(text: string) {
 }
 
 export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimezone?: string, now = new Date(),
-  routed?: RoutedModel, output = resolveOutput(turn), browser = false, originals?: AttachmentReceipt[]) {
+  routed?: RoutedModel, output = resolveOutput(turn), browser = false, originals?: AttachmentReceipt[], imageNotes?: string[]) {
   const format = (turn.timezone && formatter(turn.timezone)) || (defaultTimezone && formatter(defaultTimezone))
     || formatter('Asia/Shanghai')!;
   const parts = Object.fromEntries(format.formatToParts(now).map(({ type, value }) => [type, value]));
@@ -113,6 +113,7 @@ export function formatTurnEnvelope(turn: Turn, principalId: string, defaultTimez
     ...(trigger ? [`rule_id: ${trigger.ruleId ?? 'none'}`, `quiet_hours: ${trigger.quietHours ? 'active' : 'inactive'}`] : []),
     'input_mode: ' + (turn.inputMode ?? 'text'),
     ...(turn.images ? ['image_count: ' + turn.images.length] : []),
+    ...(imageNotes?.length ? ['image_processing: ' + returnEnvelopeData(imageNotes)] : []),
     ...(turn.files ? ['attachments: ' + refs(turn.files)] : []),
     ...(turn.images && originals ? ['image_originals: ' + refs(originals.slice(turn.files?.length ?? 0))] : []),
     ...(originals ? ['attachment_workspace: ' + JSON.stringify(originals.map(({ id, sandboxPath, sandboxError }) =>

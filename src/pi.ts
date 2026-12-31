@@ -13,6 +13,7 @@ import { maxContextBriefBytes, principalPattern, type CompactRequest, type Compa
 import { compactPersonalTimeline, type CompactionTarget } from './compaction.js';
 import { branchFile, consoleEpisodeReader, timeoutEntry } from './console-episodes.js';
 import { attachmentExcerpt, Attachments } from './attachments.js';
+import { preparePromptImages, promptWithImages } from './prompt-images.js';
 import { consoleAnswer, maxOutputTextChars, textPhase } from './assistant-text.js';
 import { AutomationStore } from './automation.js';
 import { openDurableWork } from './durable-work.js';
@@ -1753,16 +1754,19 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
     });
     let failure: unknown;
     try {
+      let prepared;
       if (first.turn.files || first.turn.images) {
-        if (attachmentAccess(principal, first.turn)) {
-          const originals = await attachments.saveTurn(principal, first.turn, AbortSignal.any([signal, shutdown.signal]));
-          first.envelope = formatTurnEnvelope(first.turn, principal, env.HOMEVIEW_TIMEZONE, undefined,
-            first.model, first.presentation, Boolean(env.HOMEVIEW_BROWSER_SOCKET), originals);
-        } else if (first.turn.files) throw new AgentTurnError('model_error');
+        const preparing = AbortSignal.any([signal, shutdown.signal]);
+        const originals = attachmentAccess(principal, first.turn)
+          ? await attachments.saveTurn(principal, first.turn, preparing) : undefined;
+        if (first.turn.files && !originals) throw new AgentTurnError('model_error');
+        if (first.turn.images) prepared = await preparePromptImages(first.turn.images, first.model.model, preparing);
+        first.envelope = formatTurnEnvelope(first.turn, principal, env.HOMEVIEW_TIMEZONE, undefined,
+          first.model, first.presentation, Boolean(env.HOMEVIEW_BROWSER_SOCKET), originals, prepared?.notes);
       }
       signal.throwIfAborted();
-      await session.prompt(first.envelope, {
-        images: first.turn.images?.map(({ mimeType, data }) => ({ type: 'image', mimeType, data })),
+      if (prepared) await promptWithImages(session, first.envelope, prepared.images, active.abortIfUnobserved);
+      else await session.prompt(first.envelope, {
         expandPromptTemplates: false, preflightResult: active.abortIfUnobserved,
       });
       if (first.outcome && !signal.aborted && !first.assistantFailed && !shutdown.signal.aborted && !first.superseded) {

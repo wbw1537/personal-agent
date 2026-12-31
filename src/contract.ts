@@ -57,21 +57,31 @@ const turnImages = z.array(z.strictObject({
   name: fileName.optional(),
   mimeType: z.enum(imageTypes),
   data: z.string().min(1).max(4 * Math.ceil(maxImageBytes / 3)),
-})).min(1).max(maxImages).refine(images => {
-  let bytes = 0;
-  return images.every(({ mimeType, data }) => {
-    const raw = Buffer.from(data, 'base64');
-    bytes += raw.length;
-    if (bytes > maxImageBytes || raw.toString('base64') !== data) return false;
-    const head = raw.toString('latin1', 0, 12);
-    switch (mimeType) {
-      case 'image/png': return head.startsWith('\x89PNG\r\n\x1a\n');
-      case 'image/jpeg': return head.startsWith('\xff\xd8\xff');
-      case 'image/webp': return head.startsWith('RIFF') && head.endsWith('WEBP');
-      case 'image/gif': return /^GIF8[79]a/.test(head);
+})).min(1).max(maxImages).transform((images, ctx) => {
+  // Keep the validated binary once for both the owner's original and model input.
+  let total = 0;
+  const decoded = [];
+  for (const { data, ...image } of images) {
+    const bytes = Buffer.from(data, 'base64');
+    total += bytes.length;
+    if (total > maxImageBytes || bytes.toString('base64') !== data || !matchesImageType(image.mimeType, bytes)) {
+      ctx.addIssue({ code: 'custom', message: 'Invalid or oversized images' });
+      return z.NEVER;
     }
-  });
-}, 'Invalid or oversized images');
+    decoded.push({ ...image, bytes });
+  }
+  return decoded;
+});
+
+function matchesImageType(mimeType: typeof imageTypes[number], bytes: Buffer) {
+  const head = bytes.toString('latin1', 0, 12);
+  switch (mimeType) {
+    case 'image/png': return head.startsWith('\x89PNG\r\n\x1a\n');
+    case 'image/jpeg': return head.startsWith('\xff\xd8\xff');
+    case 'image/webp': return head.startsWith('RIFF') && head.endsWith('WEBP');
+    case 'image/gif': return /^GIF8[79]a/.test(head);
+  }
+}
 
 export const turnInput = z.strictObject({
   version: z.literal(1), sessionId: z.string().regex(/^[a-z0-9-]{1,80}$/),
@@ -98,7 +108,7 @@ export const turnInput = z.strictObject({
 }).transform((turn, ctx) => {
   if (turn.files) {
     const bytes = turn.files.reduce((n, file) => n + file.size, 0)
-      + (turn.images ?? []).reduce((n, image) => n + Buffer.byteLength(image.data, 'base64'), 0);
+      + (turn.images ?? []).reduce((n, image) => n + image.bytes.length, 0);
     if (turn.request !== 'chat' || turn.interrupt || turn.a2uiAction
       || bytes > maxImageBytes || turn.files.length + (turn.images?.length ?? 0) > maxImages) {
       ctx.addIssue({ code: 'custom', message: 'Invalid attachments' });

@@ -44,6 +44,7 @@ test('image-only and captioned QQ turns use bounded inline images without URLs i
   const image = { mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAC0lEQVR4nGNgQAYAAA4AAamRc7EAAAAASUVORK5CYII=' };
   const raw = { ...qq, text: '', images: [image] };
   const parsed = turnInput.parse(raw);
+  assert.deepEqual(parsed.images, [{ mimeType: image.mimeType, bytes: Buffer.from(image.data, 'base64') }]);
   const envelope = formatTurnEnvelope(parsed, 'owner');
   assert.equal(parsed.text, '[图片]');
   assert.equal(splitTurnEnvelope(envelope).meta.image_count, '1');

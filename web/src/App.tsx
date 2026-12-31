@@ -6,7 +6,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { useA2uiSurfaces } from './a2ui.tsx';
 import { browserLink } from './links.ts';
 import { episodePage, HttpError, json, jsonPost, refreshEpisodePage, request,
-  type A2uiActionMessage, type Auth, type Message, type Proactive } from './api.ts';
+  type A2uiActionMessage, type Auth, type InterruptedInput, type Message, type Proactive } from './api.ts';
+import { forgetSending, readSending, saveSending } from './recovery.ts';
 import { usesPlan, retainThinking, turnSelection, type Bootstrap, type ThinkingLevel } from './models.ts';
 import { Brand, clockFor, Composer, EpisodeSection, ModelPicker, MessageView, Notification } from './presentation.tsx';
 import type { Status } from './sse.ts';
@@ -87,6 +88,9 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
   const [loadError, setLoadError] = useState(false);
   const [historyError, setHistoryError] = useState(false);
   const [live, setLive] = useState<Message[]>([]);
+  const [interrupted, setInterrupted] = useState<InterruptedInput[]>([]);
+  const [unsent, setUnsent] = useState<InterruptedInput[]>([]);
+  const media = useRef(new Map<string, Attachment[]>());
   const [notifications, setNotifications] = useState<Proactive[]>([]);
   const [historyVersion, setHistoryVersion] = useState<string>();
   const [{ text: draft, items, reading }, setComposer] = useState(() => {
@@ -180,6 +184,8 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
       if (signal.aborted) return;
       setBootstrap(config);
       setHistory(latestHistory(page));
+      setInterrupted(page.interrupted ?? []);
+      setUnsent(readSending(config.principalId).filter(row => !page.pending?.includes(row.id)));
       if (page.pending?.length) {
         setRestoring(true);
         setLoading(false);
@@ -188,10 +194,14 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
         await Promise.all(page.pending.map(async id => {
           try {
             await followTurn(id, signal, event => {
+              forgetSending(config.principalId, id);
               if (event.type === 'error') setFeedback(turnFailure(event));
             });
           } catch (error) {
-            if (!signal.aborted) reportError(error, '连接已中断，请核对最后一条消息');
+            if (!signal.aborted) {
+              setUnsent(readSending(config.principalId));
+              reportError(error, '连接已中断，请核对最后一条消息');
+            }
           } finally { streams.current.delete(id); }
         }));
         if (!signal.aborted) {
@@ -245,6 +255,7 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     return refreshEpisodePage(page => {
       if (streams.current.size || submitted !== nextMessage.current) return;
       setHistory(previous => latestHistory(page, previous));
+      setInterrupted(page.interrupted ?? []);
       setLive([]);
       setRefreshHistory(false);
     }, error => reportError(error, '未能刷新对话，请重新加载'));
@@ -310,6 +321,7 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     setLoggingOut(true);
     try {
       await request(authPath, { method: 'DELETE', signal });
+      if (bootstrap) for (const row of readSending(bootstrap.principalId)) forgetSending(bootstrap.principalId, row.id);
       try { sessionStorage.removeItem('console-draft'); } catch { /* Storage disabled. */ }
       if (!signal.aborted) locked();
     } catch (error) {
@@ -346,6 +358,9 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     const sequence = ++nextMessage.current;
     const id = requestId();
     const { signal } = lifetime.current;
+    const timestamp = Date.now();
+    const backup = !a2uiAction && text ? { id, text, attachments: attachments.length, timestamp } : undefined;
+    if (backup) saveSending(bootstrap.principalId, backup);
     function restoreDraft() {
       if (a2uiAction || sequence !== nextMessage.current) return;
       setComposer(current => current.text || current.items.length || current.reading
@@ -357,7 +372,6 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
     setFeedback('');
     follow.current = true;
     setShowLatest(false);
-    const timestamp = Date.now();
     setLive(previous => [...previous,
       { id: 'user-' + sequence, role: 'user', text, timestamp, previews: attachments.filter(isPhoto).map(photo => photo.preview),
         files: attachments.filter(file => 'local' in file).map(({ name, size, local }) => ({ name, size, local })) },
@@ -371,7 +385,13 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
         ...(a2uiAction && { a2uiAction }),
         ...turnSelection(bootstrap, model, thinking),
       });
+      let acknowledged = false;
       await followTurn(id, signal, event => {
+        // The first event follows the server's durable admission, including queueing.
+        if (backup && !acknowledged) {
+          acknowledged = true;
+          forgetSending(bootstrap.principalId, id);
+        }
         switch (event.type) {
           case 'meta':
             update(id, message => ({ ...message, turnId: event.turnId, diagrams: event.diagrams }));
@@ -409,12 +429,18 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
       }
       if (error instanceof HttpError && error.status === 404) {
         setRefreshHistory(true);
-        setFeedback('已尝试从历史记录恢复，请核对最后一条消息');
+        setFeedback('连接已中断，请核对历史记录后再决定是否重发');
       }
-      const unavailable = error instanceof HttpError && (error.reason === 'ChatGPT unavailable'
+      const unavailable = error instanceof HttpError && error.reason !== 'Recovery unavailable' && (error.reason === 'ChatGPT unavailable'
         || (usesPlan(bootstrap, model) && [403, 503].includes(error.status)));
       const rejected = error instanceof HttpError && ([400, 413, 503].includes(error.status) || unavailable);
-      if (rejected) restoreDraft();
+      if (rejected) {
+        forgetSending(bootstrap.principalId, id);
+        restoreDraft();
+      } else if (backup) {
+        if (attachments.length) media.current.set(id, attachments);
+        setUnsent(rows => [backup, ...rows]);
+      }
       const notice = unavailable ? 'ChatGPT 暂不可用，请稍后重试或刷新模型'
         : !rejected ? '无法确认回复，请查看历史记录'
         : error.status === 413 ? '消息过大，请缩小文件或分开发送'
@@ -427,6 +453,18 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
       streams.current.delete(id);
       if (!lifetime.current?.signal.aborted) setActive(streams.current.size > 0);
     }
+  }
+
+  const recoveries = new Map([...unsent, ...interrupted].map(row => [row.id, row]));
+  async function dismiss(row: InterruptedInput) {
+    if (!bootstrap) return;
+    try {
+      await request('/v1/console/interrupted/' + row.id, { method: 'DELETE' });
+      forgetSending(bootstrap.principalId, row.id);
+      media.current.delete(row.id);
+      setUnsent(rows => rows.filter(item => item.id !== row.id));
+      setInterrupted(rows => rows.filter(item => item.id !== row.id));
+    } catch (error) { reportError(error, '未能移除备份，请稍后重试'); }
   }
 
   const transcript = useMemo(() => [
@@ -501,6 +539,17 @@ function Console({ locked, showLogout }: { locked: () => void; showLogout: boole
         {conversation.sections.map(({ episode, entries }) => <EpisodeSection key={episode.episode_id}
           episode={episode} clock={clock}>{entries.map(renderEntry)}</EpisodeSection>)}
         {conversation.tail.map(renderEntry)}
+        {[...recoveries.values()].map(row => <section key={row.id} className="recovery">
+          <strong>消息发送结果未确认 · {clock.episode(row.timestamp)}</strong>
+          <p>请先核对对话和操作结果。系统不会自动重发。</p>
+          <div>{row.text}</div>
+          {row.attachments > 0 && !media.current.has(row.id) && <p>如需重发，请重新添加 {row.attachments} 个附件。</p>}
+          <button type="button" disabled={!!draft || !!items.length || reading} onClick={() => {
+            setComposer({ text: row.text, items: media.current.get(row.id) ?? [], reading: false });
+            setFeedback('已放回输入框，未发送');
+          }}>放回输入框</button>
+          <button type="button" onClick={() => void dismiss(row)}>移除备份</button>
+        </section>)}
         {restoring && !transcript.some(message => message.pending) && <p className="turn-notice" role="status">正在等待服务端回复…</p>}
       </div>
     </main>

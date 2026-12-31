@@ -23,6 +23,10 @@ private memory directory. Include both databases and any SQLite sidecars
 in the same offline snapshot. The existing snapshot command includes them
 automatically. On first start, outstanding application receipts seed the
 scheduler. On restart, the Agent reconciles those receipts with live tasks.
+The same automation database holds owner chat text during execution.
+After a crash or restore, review any interrupted inputs in the Console
+against history before deciding to resend. Earlier versions ignore the
+additional table. Rolling back leaves the backups in place.
 Drain child handoffs, pending corrections and private returns before
 rolling back to an older writer. An incompatible task version stops startup.
 An unrecoverable scheduler failure makes `/healthz` return 503. Check the

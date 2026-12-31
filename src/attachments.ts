@@ -67,8 +67,7 @@ export class Attachments {
   }
 
   saveTurn(principal: string, turn: Turn, signal: AbortSignal) {
-    const images = (turn.images ?? []).map(({ name, mimeType, data }, i) => {
-      const bytes = Buffer.from(data, 'base64');
+    const images = (turn.images ?? []).map(({ name, mimeType, bytes }, i) => {
       const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType.slice(6);
       return { id: randomUUID(), name: name ?? 'image-' + (i + 1) + '.' + ext, size: bytes.length, bytes };
     });

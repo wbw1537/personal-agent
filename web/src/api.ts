@@ -37,8 +37,10 @@ export type Episode = {
   turns: Message[];
 };
 
+export type InterruptedInput = { id: string; text: string; attachments: number; timestamp: number };
 export type EpisodePage = {
   episodes: Episode[];
+  interrupted?: InterruptedInput[];
   pending?: string[];
   historyVersion?: string;
   hasMore: boolean;

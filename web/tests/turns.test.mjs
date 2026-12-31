@@ -1,6 +1,26 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { followTurn, requestId, stopTurn, turnFailure } from '../src/turns.ts';
+import { forgetSending, readSending, saveSending } from '../src/recovery.ts';
+
+test('in-flight text survives a reload independently of the next draft and other owners', t => {
+  const entries = new Map([['console-draft', '新草稿'], ['console-sending:owner:bad', '{']]);
+  globalThis.sessionStorage = {
+    get length() { return entries.size; }, key: i => [...entries.keys()][i],
+    setItem: (key, value) => entries.set(key, value), getItem: key => entries.get(key),
+    removeItem: key => entries.delete(key),
+  };
+  t.after(() => { delete globalThis.sessionStorage; });
+  const row = { id: requestId(), text: '原文', timestamp: Date.now(), attachments: 1 };
+  const queued = { ...row, id: requestId(), text: '补充' };
+  saveSending('owner', row);
+  saveSending('owner', queued);
+  assert.deepEqual(readSending('other'), []);
+  assert.deepEqual(readSending('owner'), [row, queued]);
+  forgetSending('owner', queued.id);
+  assert.deepEqual(readSending('owner'), [row]);
+  assert.equal(entries.get('console-draft'), '新草稿');
+});
 
 function browser(t, fetch) {
   globalThis.document = new EventTarget();

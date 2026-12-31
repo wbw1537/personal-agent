@@ -276,6 +276,7 @@ async function synthesizeSpeech(synthesize: NonNullable<AudioProxy['synthesize']
 
 export class AutomationStore {
   private readonly db: DatabaseSync;
+  private readonly writer = randomUUID();
   readonly workers: WorkerEvents;
   readonly subagents: SubagentStore;
   readonly work: WorkContexts;
@@ -350,6 +351,11 @@ export class AutomationStore {
           created_at_ms INTEGER NOT NULL, text TEXT NOT NULL
         ) STRICT;
         CREATE INDEX IF NOT EXISTS replies_by_episode ON conversation_replies(principal, episode_id, created_at_ms);
+        CREATE TABLE IF NOT EXISTS interrupted_inputs (
+          principal TEXT NOT NULL, id TEXT NOT NULL, writer TEXT NOT NULL,
+          text TEXT NOT NULL, attachments INTEGER NOT NULL, timestamp INTEGER NOT NULL,
+          PRIMARY KEY (principal, id)
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS automation_principals (principal TEXT PRIMARY KEY) STRICT;
       `);
       const columns = (table: string) => new Set(
@@ -443,6 +449,24 @@ export class AutomationStore {
   }
 
   get signal() { return this.shutdown.signal; }
+
+  // Commit before mailbox admission. A new single writer can show abandoned
+  // input to the owner, but must never schedule it or assume no tools ran.
+  rememberInput(principal: string, id: string, text: string, attachments: number) {
+    return this.db.prepare(`INSERT INTO interrupted_inputs (principal,id,writer,text,attachments,timestamp)
+      VALUES (?,?,?,?,?,?) ON CONFLICT(principal,id) DO NOTHING`)
+      .run(principal, id, this.writer, text, attachments, this.now()).changes === 1;
+  }
+
+  interruptedInputs(principal: string) {
+    return this.db.prepare(`SELECT id,text,attachments,timestamp FROM interrupted_inputs
+      WHERE principal=? AND writer<>? ORDER BY timestamp DESC LIMIT 20`).all(principal, this.writer);
+  }
+
+  forgetInput(principal: string, id: string, active: boolean) {
+    return this.db.prepare(`DELETE FROM interrupted_inputs WHERE principal=? AND id=? AND (writer=?)=?`)
+      .run(principal, id, this.writer, Number(active)).changes === 1;
+  }
 
   setSynthesizer(synthesize: AudioProxy['synthesize']) {
     this.synthesize = synthesize;

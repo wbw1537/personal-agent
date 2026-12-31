@@ -366,12 +366,13 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
     const isBrowser = req.method === 'POST' && req.url === '/v1/console/browser';
     const consoleTurn = /^\/v1\/console\/turns\/([a-f0-9]{32})$/.exec(path)?.[1];
     const isConsoleTurn = consoleTurn && (req.method === 'GET' || req.method === 'DELETE');
+    const dismissInput = req.method === 'DELETE' && /^\/v1\/console\/interrupted\/([a-f0-9]{32})$/.exec(path)?.[1];
     const isBootstrap = req.method === 'GET' && path === '/v1/console/bootstrap';
     const file = req.method === 'GET' && /^\/v1\/console\/files\/([a-z0-9-]{1,100})\/([0-9a-f-]{36})$/i.exec(path);
     const picture = req.method === 'GET' && /^\/v1\/console\/images\/([a-z0-9-]{1,100})\/([a-z0-9_-]{1,100})\/(\d)$/i.exec(path);
     const isEpisodes = req.method === 'GET' && path === '/v1/console/episodes';
     const audioPath = isAudioPath(req.url) ? req.url : undefined;
-    if (!isPush && !isConsoleTurn && !isBrowser && !isOutbox && !outboxAudioId && !isCompact
+    if (!isPush && !isConsoleTurn && !dismissInput && !isBrowser && !isOutbox && !outboxAudioId && !isCompact
       && !isTurn && !isConsoleAuth && !isCredential && !isBootstrap && !isEpisodes && !picture && !file
       && !(audioPath && req.method === 'POST')) {
       try {
@@ -460,6 +461,13 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       sessions.setPush(cookie.id, subscription.data);
       return json(res, 200, { enabled: true });
     }
+    if (dismissInput) {
+      if (!defaultPrincipalAuth) return json(res, 403, { error: 'Console required' });
+      try {
+        if (store.forgetInput(defaultPrincipal, dismissInput, false)) events.historyChanged(defaultPrincipal);
+        return json(res, 200, { dismissed: true });
+      } catch { return json(res, 503, { error: 'Recovery unavailable' }); }
+    }
     if (isConsoleTurn) {
       if (!defaultPrincipalAuth) return json(res, 403, { error: 'Console required' });
       const state = turns.status(consoleTurn);
@@ -538,7 +546,9 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       const historyVersion = defaultPrincipalAuth && !before ? events.historyVersion : undefined;
       try {
         const page = await run.console.episodes(defaultPrincipal, Number(rawLimit), before);
-        return json(res, 200, { ...page, historyVersion, ...(pending.length && { pending }) });
+        const interrupted = defaultPrincipalAuth && !before ? store.interruptedInputs(defaultPrincipal) : [];
+        return json(res, 200, { ...page, historyVersion, ...(pending.length && { pending }),
+          ...(interrupted.length && { interrupted }) });
       } catch { return json(res, 500, { error: 'Episode history unavailable' }); }
     }
     if (isOutbox || outboxAudioId) {
@@ -633,9 +643,23 @@ export function agentServer(run: Runner, token: string, audio?: AudioProxy, opti
       if (!defaultPrincipalAuth || turn.sessionId !== 'web-console' || typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) {
         return json(res, 400, { error: 'Invalid Console request' });
       }
-      if (!turns.start(id, controller)) return json(res, 409, { error: 'Duplicate request' });
+      if (turns.status(id)) return json(res, 409, { error: 'Duplicate request' });
     }
+    const inputId = defaultPrincipalAuth && turn.request === 'chat' && !turn.a2uiAction
+      ? id ?? randomUUID().replaceAll('-', '') : undefined;
+    if (inputId) {
+      try {
+        if (!store.rememberInput(defaultPrincipal, inputId, turn.text, (turn.files?.length ?? 0) + (turn.images?.length ?? 0))) {
+          return json(res, 409, { error: 'Duplicate request' });
+        }
+      } catch { return json(res, 503, { error: 'Recovery unavailable' }); }
+    }
+    if (id) turns.start(id, controller);
     const result = await deliverTurn(res, mailbox, turn, controller, stream ? sseTurnTimeoutMs : jsonTurnTimeoutMs, stream, audio);
+    if (inputId) {
+      try { store.forgetInput(defaultPrincipal, inputId, true); }
+      catch { console.warn(JSON.stringify({ event: 'input_cleanup_failed' })); }
+    }
     if (!id && (result.type === 'error' || !result.superseded) && mailbox.principalId(turn) === defaultPrincipal) {
       events.historyChanged(defaultPrincipal);
     }

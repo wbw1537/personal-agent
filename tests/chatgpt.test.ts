@@ -11,7 +11,8 @@ import { AutomationStore } from '../src/automation.js';
 import { chatGPTProvider } from '../src/chatgpt-models.js';
 import { loadModelPool } from '../src/models.js';
 import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
-import { ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent';
+import { preparePromptImages, promptWithImages } from '../src/prompt-images.js';
 import { agentServer } from '../src/http.js';
 
 async function temporary(t: TestContext) {
@@ -414,6 +415,32 @@ function silentStream(signal: AbortSignal) {
   }), { headers: { 'Content-Type': 'text/event-stream' } });
 }
 
+test('cancelled image preparation stops the batch and Pi restores tool resizing even on preflight failure', async () => {
+  const sample = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAC0lEQVR4nGNgQAYAAA4AAamRc7EAAAAASUVORK5CYII=';
+  const image = { mimeType: 'image/png' as const, bytes: Buffer.from(sample, 'base64') };
+  const model = { inputLimits: { images: { resize: { maxWidth: 1 } } } } as Parameters<typeof preparePromptImages>[1];
+  const stop = new AbortController();
+  const pending = preparePromptImages([image, image], model, stop.signal);
+  stop.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  const { images, notes } = await preparePromptImages([image], model, new AbortController().signal);
+  assert.match(notes[0]!, /2x2 to 1x1/);
+  const settingsManager = SettingsManager.inMemory();
+  for (const fail of [true, false]) {
+    let prepared = false;
+    const result = promptWithImages({ settingsManager, async prompt(_, options) {
+      assert.equal(settingsManager.getImageAutoResize(), false);
+      if (fail) throw Error('preflight failed');
+      options!.preflightResult!('started');
+      assert.equal(settingsManager.getImageAutoResize(), true);
+    } }, 'caption', images, () => { prepared = true; });
+    if (fail) await assert.rejects(result, /preflight failed/);
+    else await result;
+    assert.equal(prepared, !fail);
+    assert.equal(settingsManager.getImageAutoResize(), true);
+  }
+});
+
 test('QQ picture and completed tools survive an idle inference and Console follow-up', { timeout: 15_000 }, async t => {
   const root = await temporary(t);
   const dir = join(root, 'chatgpt');
@@ -502,12 +529,20 @@ test('QQ picture and completed tools survive an idle inference and Console follo
   assert.deepEqual(requests[2].input.filter((i: any) => i.role === 'assistant').map((i: any) => i.phase),
     ['commentary', 'commentary', 'final_answer']);
   assert.doesNotMatch(JSON.stringify(requests[2].input), /image_originals:/);
+  // 4000 x 8 grayscale PNG. Only the model and history preview should get the scaled copy.
+  const wide = 'iVBORw0KGgoAAAANSUhEUgAAD6AAAAAICAAAAADIE1+0AAAANklEQVR4nO3BMQEAAADCoPVP7W0HoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADeAH0IAAFKsDegAAAAAElFTkSuQmCC';
   const consolePhoto = await post({ sessionId: 'web-console', originSurfaceId: 'web-console',
-    text: '两张图', images: [{ ...images[0], name: '原图.png' }, ...images] }, true);
+    text: '两张图', images: [{ ...images[0], name: '原图.png', data: wide }, ...images] }, true);
   assert.match(await consolePhoto.text(), /event: done/);
   const latest = requests.at(-1).input.filter((item: any) => item.role === 'user').at(-1);
-  assert.equal(latest.content.filter((part: any) => part.type === 'input_image').length, 2);
+  const sent = latest.content.filter((part: any) => part.type === 'input_image');
+  assert.equal(sent.length, 2);
+  const scaled = sent[0].image_url.split(',')[1];
+  const png = Buffer.from(scaled, 'base64');
+  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [2000, 4]);
+  assert.equal(sent[1].image_url, 'data:image/png;base64,' + data);
   const envelope = latest.content.find((part: any) => part.type === 'input_text').text;
+  assert.match(envelope, /^image_processing: .*Image 1: .*4000x8 to 2000x4/m);
   const originals = JSON.parse(envelope.match(/^image_originals: (.+)$/m)![1]!);
   assert.deepEqual(originals.map((ref: any) => ref.name), ['原图.png', 'image-2.png']);
   assert.doesNotMatch(envelope, /^attachments: /m);
@@ -517,7 +552,7 @@ test('QQ picture and completed tools survive an idle inference and Console follo
   assert.equal(photoTurn?.previews?.length, 2);
   assert.equal(photoTurn?.files, undefined);
   const original = await run.console!.file!('owner', page.episodes[0]!.episode_id, originals[0].id);
-  assert.equal(original!.bytes.toString('base64'), data);
+  assert.equal(original!.bytes.toString('base64'), wide);
   const qqPhoto = page.episodes[0]?.turns.find(turn => turn.imageCount === 1);
   assert.equal(qqPhoto?.previews?.length, 1);
   const get = (path: string, authenticated = true) => local('http://127.0.0.1:' + address.port + path, {
@@ -529,14 +564,14 @@ test('QQ picture and completed tools survive an idle inference and Console follo
     assert.equal(picture.status, 200);
     assert.equal(picture.headers.get('content-type'), 'image/png');
     assert.match(picture.headers.get('cache-control')!, /no-store/);
-    assert.equal(Buffer.from(await picture.arrayBuffer()).toString('base64'), data);
+    assert.equal(Buffer.from(await picture.arrayBuffer()).toString('base64'), path === photoTurn!.previews![0] ? scaled : data);
   }
   assert.equal((await get(qqPhoto!.previews![0]!.replace(/0$/, '1'))).status, 404);
   assert.equal(await run.console!.image!('someone-else', page.episodes[0]!.episode_id, photoTurn!.id, 0), undefined);
   assert.doesNotMatch(JSON.stringify(page), /iVBOR/);
-  const invalid = await post({ text: 'caption', images: [{ mimeType: 'image/png', data: data.slice(0, 24) }] });
+  const invalid = await post({ text: 'caption', images: [...images, { mimeType: 'image/png', data: data.slice(0, 24) }] });
   assert.match(await invalid.text(), /event: error/);
-  assert.equal(requests.length, 4, 'do not submit a caption when Pi dropped an undecodable image');
+  assert.equal(requests.length, 4, 'do not submit a partial turn when one picture cannot decode');
 });
 
 test('Console bounds silent model retries and respects stop and partial output', { timeout: 15_000 }, async t => {
