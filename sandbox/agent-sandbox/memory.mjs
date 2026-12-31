@@ -27,6 +27,7 @@ async function contents(path) {
 async function search(root, query, signal) {
   const needle = query.trim().toLowerCase();
   const hits = [];
+  const later = [];
   let truncated = false;
   let entries = 2048;
   let budget = 8 * 1024 * 1024;
@@ -55,11 +56,25 @@ async function search(root, query, signal) {
         const data = await contents(filename);
         budget -= data.length;
         const text = decode(data);
-        const index = path.toLowerCase().includes(needle) ? 0 : text.toLowerCase().indexOf(needle);
-        if (index >= 0) hits.push({
+        // Keep a primary hit per file ahead of additional, non-overlapping
+        // windows. An empty query is Dreaming's catalogue and stays one per file.
+        const lower = text.toLowerCase();
+        const first = path.toLowerCase().includes(needle) ? 0 : lower.indexOf(needle);
+        if (first < 0) continue;
+        const excerpt = index => ({
           path, line: text.slice(0, index).split('\n').length,
-          text: text.slice(Math.max(0, index - 80), index + 320),
+          text: text.slice(Math.max(0, index - 80), index + 320)
+            .replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, ''),
         });
+        hits.push(excerpt(first));
+        if (needle) {
+          const last = lower.lastIndexOf(needle);
+          if (last >= first + 320) {
+            if (later.length < 20) later.push(excerpt(last));
+            else truncated = true;
+            if (lower.indexOf(needle, first + 320) < last - 80) truncated = true;
+          }
+        }
       } catch {
         signal.throwIfAborted();
         truncated = true;
@@ -67,7 +82,8 @@ async function search(root, query, signal) {
     }
   }
   await visit(root, '', 0);
-  return { hits, truncated };
+  if (hits.length + later.length > 20) truncated = true;
+  return { hits: hits.concat(later.slice(0, 20 - hits.length)), truncated };
 }
 
 async function replace(dir, filename, text, expected, signal) {

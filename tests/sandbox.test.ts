@@ -362,3 +362,13 @@ test('Memory graph uses only Knowledge reads, bounds evidence and respects cance
   controller.abort();
   await assert.rejects(waiting, { name: 'AbortError' });
 });
+
+test('Notes retain late matches without duplicating Dreaming catalogue entries', async t => {
+  const { notes } = await memorySandbox(t);
+  const path = 'decision.md';
+  await notes.write(path, '# 迁移草案\n' + '讨论\n'.repeat(200) + '迁移推迟，等待验证', null, active);
+  const page = await notes.search('迁移', active);
+  assert.deepEqual(page.hits.map(hit => hit.line), [1, 202]);
+  assert.match(page.hits[1]!.text, /等待验证/);
+  assert.equal((await notes.search('', active)).hits.length, 1);
+});

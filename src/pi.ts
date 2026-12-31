@@ -973,7 +973,7 @@ export async function piRunner(env: NodeJS.ProcessEnv, retryDelaysMs: ModelRetry
         const target = pool.recall;
         if (!target) return;
         return current.recall ??= new Recall({
-          store, sources: memorySources(principal), target, exporter, redact, parent: current.telemetry?.root,
+          store, sources: memorySources(principal), target, timezone: defaultTz, exporter, redact, parent: current.telemetry?.root,
           signal: AbortSignal.any([current.signal, shutdown.signal]),
         });
       }) : []),

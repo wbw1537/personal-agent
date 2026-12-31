@@ -128,15 +128,23 @@ const root = await mkdtemp(join(tmpdir(), 'recall-fixture-'));
 try {
   assert.equal(new Set(suite.map(s => s.id)).size, 100);
   const rows: Score[] = [];
-  let failures = 0;
+  if (agent && !process.env.OPENROUTER_APIKEY) throw Error('Missing configured OpenRouter key');
+  let failures = 0, attempted = 0;
   for (const s of suite) {
     if (agent && !s.live || flags.includes('--dev') && s.holdout) continue;
     const only = flags.find(f => f.startsWith('--only='))?.slice(7).split(',');
     if (only && !only.includes(s.id)) continue;
+    if (agent && attempted) await new Promise(resolve => setTimeout(resolve, 6500));
+    attempted++;
     const score = await run(s, root).catch(error => {
       if (!agent || error instanceof assert.AssertionError) throw error;
+      if (error.name === 'ZodError') console.log(JSON.stringify({ issues: error.issues.map(
+        ({ code, path }: { code: string; path: unknown[] }) => ({ code, path })) }));
       const message = String(error.message);
-      console.log(JSON.stringify({ failed: s.id, reason: /^Model HTTP [0-9]+$/.test(message) ? message : error.name }));
+      console.log(JSON.stringify({ failed: s.id, reason: /^Model HTTP [0-9]+$/.test(message) ? message :
+        ['Model transport failed', 'Incomplete model response', 'Recall exceeded search budget', 'Unknown evidence ID',
+          'Invalid recall JSON', 'Invalid recall search plan']
+          .includes(message) ? message : error.name }));
       if (/^Model HTTP (401|403|402)$/.test(message)) throw Error('Model channel unavailable');
       return null;
     });
@@ -150,4 +158,8 @@ try {
   }
   assert.ok(rows.length);
   report(rows);
+  if (attempted > rows.length) {
+    console.log(JSON.stringify({ attempted, failed: attempted - rows.length, completed: rows.length }));
+    process.exitCode = 1;
+  }
 } finally { await rm(root, { recursive: true, force: true }); }

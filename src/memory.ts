@@ -461,6 +461,10 @@ export class MemoryStore {
     // Reserve room for distinct episodes, then backfill with further matches.
     const all = pools.flat().sort((a, b) => b.score - a.score ||
       Number(b.role === 'user') - Number(a.role === 'user') || b.timestamp - a.timestamp);
+    // A summary can match more aliases than the original correction.
+    // Keep at least one direct user hit near the front even in that case.
+    const direct = all.findIndex(hit => hit.role === 'user');
+    if (direct > 1) all.splice(1, 0, ...all.splice(direct, 1));
     const counts = new Map<string, number>();
     const primary: Hit[] = [], extra: Hit[] = [];
     for (const hit of all) {
@@ -483,7 +487,7 @@ export class MemoryStore {
         WHERE principal=? AND episode_id=? AND ${conversationFilter}
           AND (timestamp, rowid) ${before ? '<' : '>'} (?, ?)
         ORDER BY timestamp ${order}, rowid ${order} LIMIT 3`)
-        .all(this.principal, anchor.episode_id, anchor.timestamp!, anchor.rowid!) as Transcript[];
+        .all(this.principal, anchor.episode_id!, anchor.timestamp!, anchor.rowid!) as Transcript[];
     };
     return [...side(true).reverse(), ...side(false)];
   }

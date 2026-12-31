@@ -199,6 +199,31 @@ the conversation scope. The researcher has no arbitrary shell, write or
 notification capabilities. Treat partial results, unavailable sources,
 timeouts and failed searches as uncertainty. Direct reads stay available.
 
+### Retrieve evidence for a question
+
+Recall searches authorized user messages, assistant messages and summaries
+independently. The planner can provide short Chinese terms and bilingual
+aliases. Up to eight distinct space-separated terms are matched per history
+read. Three-character and longer terms use FTS5 trigrams. Short terms use
+literal substring matching. Role pools, matched term count, recency and
+episode diversity determine which excerpts the researcher sees. Public
+`history_search` retains its summary-first behavior and original scopes.
+
+Optional local calendar dates filter message timestamps and summary close
+times (start times for open episodes). The start is inclusive and the end
+exclusive. They indicate when something was recorded. Ask for the original
+evidence before treating a plan as a completed event. The researcher can
+expand a visible message by its numeric evidence index to read up to three
+neighbours on either side in the same conversation and episode. Neighbours
+are context and can fall outside the original date range. No arbitrary entry
+lookup is exposed. Each round interleaves up to eight excerpts per read
+within 12,000 UTF-16 code units for retrieved text and references. A clipped
+read is partial. An empty Notes query still enumerates each path once.
+A literal search can return a second, later excerpt from the same file.
+
+See [the synthetic evaluation](memory-evaluation.md) for reproduction,
+limits of fixed plans, and the optional model comparison.
+
 ### Maintain during idle time
 
 [Runtime](../src/memory-maintenance.ts) runs an hourly sweep in episode
