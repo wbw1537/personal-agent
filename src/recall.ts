@@ -55,23 +55,29 @@ function aroundMatch(text: string, query: string) {
   return start ? '…' + text.slice(start).replace(/^[\uDC00-\uDFFF]/, '') : text;
 }
 
+function messageRef(row: { episode_id?: string | null; entry_id: string | null; role: string; timestamp: number }) {
+  return `episode ${row.episode_id} ${row.role} ${row.timestamp} ${row.entry_id}`;
+}
+
 async function read(action: Search, { store, sources, signal }: Options): Promise<Page> {
   signal.throwIfAborted();
-  if (action.source === 'history' || action.source === 'episode') {
-    // The researcher is a foreground-only reader. Private background transcripts
-    // and local paths from the episode index stay outside its search surface.
-    const page = store.historySearch(action.source === 'episode'
-      ? { episode_id: action.id, after: action.after, limit: 6 }
-      : { query: action.query, limit: 6 }, 'conversation');
+  if (action.source === 'history') {
+    const terms = [...new Set(action.query.split(/\s+/))].slice(0, 8);
+    const page = store.recallCandidates(terms);
+    return { truncated: page.truncated, items: page.hits.map(hit => ({
+      ref: hit.role === 'summary' ? 'episode ' + hit.episode_id + ' summary'
+        : messageRef(hit),
+      text: aroundMatch(hit.text, action.query),
+    })) };
+  }
+  if (action.source === 'episode') {
+    const page = store.historySearch({ episode_id: action.id, after: action.after, limit: 6 }, 'conversation');
     const items = page.episodes.flatMap(({ episode_id, episode, transcripts }) => [
       ...(episode?.summary ? [{ ref: 'episode ' + episode_id + ' summary', text: episode.summary }] : []),
-      ...transcripts.map(row => ({ ref: `episode ${episode_id} ${row.role} ${row.timestamp} ${row.entry_id}`, text: row.text })),
-    ]).map((item, index, items) => page.next_after && index === items.length - 1
-      ? { ...item, ref: item.ref + ' next_after=' + page.next_after } : item);
-    if (action.source === 'history') {
-      for (const item of items) item.text = aroundMatch(item.text, action.query);
-    }
-    return { items, truncated: Boolean(page.next_after) || page.episodes.length === 6 };
+      ...transcripts.map(row => ({ ref: messageRef(row), text: row.text })),
+    ]);
+    if (page.next_after && items.length) items.at(-1)!.ref += ' next_after=' + page.next_after;
+    return { items, truncated: Boolean(page.next_after) };
   }
   if (action.source === 'notes' || action.source === 'note') {
     if (!sources.notes) throw Error('Notes unavailable');

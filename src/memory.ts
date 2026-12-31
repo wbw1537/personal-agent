@@ -18,6 +18,7 @@ export type Episode = {
 export type HistoryMatch = { episode_id: string | null; episode: Episode | null; transcripts: Transcript[] };
 export type HistoryScope = 'main' | 'conversation' | 'isolated';
 
+const conversationFilter = "entry_id NOT LIKE 'subagent:%'";
 const dreamBatchLimit = 6;
 type DreamCheckpoint = { generation: number; reviewedAt: number | null; pending: string | null };
 type DreamSummary = { sequence: number; episode_id: string; closed_at: number; summary: string };
@@ -424,6 +425,69 @@ export class MemoryStore {
     else transaction(this.db, insert);
   }
 
+  // Foreground Recall only. Rank the three pools independently so an
+  // arbitrary number of summaries or assistant suggestions cannot hide a user.
+  recallCandidates(terms: string[], from = -8640000000000000, to = 8640000000000000) {
+    if (!terms.length || terms.length > 8 || from >= to) throw new StateInputError('Invalid recall search.');
+    const summary = matchScore(terms, 'episodes_fts', 'summary');
+    const text = matchScore(terms, 'transcripts_fts', 'text');
+    type Hit = { episode_id: string | null; entry_id: string | null; role: 'summary' | Transcript['role'];
+      timestamp: number; score: number; text: string };
+    const summaries = this.db.prepare(`
+      SELECT episode_id, NULL entry_id, 'summary' role, COALESCE(closed_at, started_at) AS timestamp,
+        summary AS text, ${summary.score} AS score
+      FROM episodes WHERE principal=? AND timestamp>=? AND timestamp<? AND score>0
+      ORDER BY score DESC, timestamp DESC, rowid DESC LIMIT 9
+    `).all(...summary.args, this.principal, from, to) as Hit[];
+    const messages = this.db.prepare(`
+      WITH matches AS (
+        SELECT rowid, role, episode_id, entry_id, timestamp, ${text.score} AS score
+        FROM transcripts WHERE principal=? AND ${conversationFilter} AND timestamp>=? AND timestamp<?
+      ), ranked AS (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY role, COALESCE(episode_id,entry_id)
+          ORDER BY score DESC, timestamp DESC, rowid DESC) AS position
+        FROM matches WHERE score>0
+      ), pools AS (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY role ORDER BY position, score DESC, timestamp DESC, rowid DESC) AS n
+        FROM ranked
+      )
+      SELECT p.episode_id, p.entry_id, p.role, p.timestamp, p.score, t.text
+      FROM pools p JOIN transcripts t ON t.rowid=p.rowid WHERE n<=9 ORDER BY n, p.role DESC
+    `).all(...text.args, this.principal, from, to) as Hit[];
+
+    const users = messages.filter(m => m.role === 'user');
+    const assistants = messages.filter(m => m.role === 'assistant');
+    const pools = [users, summaries, assistants];
+    // Reserve room for distinct episodes, then backfill with further matches.
+    const all = pools.flat().sort((a, b) => b.score - a.score ||
+      Number(b.role === 'user') - Number(a.role === 'user') || b.timestamp - a.timestamp);
+    const counts = new Map<string, number>();
+    const primary: Hit[] = [], extra: Hit[] = [];
+    for (const hit of all) {
+      const key = hit.episode_id ?? hit.entry_id!;
+      const count = counts.get(key) ?? 0;
+      counts.set(key, count + 1);
+      (count < 2 ? primary : extra).push(hit);
+    }
+    return { hits: [...primary, ...extra].slice(0, 8), truncated: all.length > 8 };
+  }
+
+  // Never look up an anchor or its neighbours outside the requesting principal's conversation.
+  recallContext(entry: string) {
+    const anchor = this.db.prepare(`SELECT rowid, timestamp, episode_id FROM transcripts
+      WHERE principal=? AND entry_id=? AND ${conversationFilter}`).get(this.principal, entry);
+    if (!anchor?.episode_id) return [];
+    const side = (before: boolean) => {
+      const order = before ? 'DESC' : 'ASC';
+      return this.db.prepare(`SELECT entry_id, episode_id, role, timestamp, text FROM transcripts
+        WHERE principal=? AND episode_id=? AND ${conversationFilter}
+          AND (timestamp, rowid) ${before ? '<' : '>'} (?, ?)
+        ORDER BY timestamp ${order}, rowid ${order} LIMIT 3`)
+        .all(this.principal, anchor.episode_id, anchor.timestamp!, anchor.rowid!) as Transcript[];
+    };
+    return [...side(true).reverse(), ...side(false)];
+  }
+
   historySearch(options: { query?: string; episode_id?: string; limit?: number; after?: string } = {},
     access: HistoryScope = 'main'):
     { episodes: HistoryMatch[]; next_after?: string } {
@@ -431,7 +495,7 @@ export class MemoryStore {
     // A parent may have quoted a result in its own answer, recent tail or
     // summary. An isolated child may search user requests only.
     const isolated = access === 'isolated';
-    const scope = isolated ? "AND role='user'" : access === 'conversation' ? "AND entry_id NOT LIKE 'subagent:%'" : '';
+    const scope = isolated ? "AND role='user'" : access === 'conversation' ? 'AND ' + conversationFilter : '';
     const visibleEpisode = (episode?: Episode) => !episode ? null : isolated
       ? { ...episode, summary: '', recent_tail: '', jsonl_path: null } : episode;
     const limit = Math.min(20, Math.max(1, options.limit ?? (options.episode_id ? 20 : 8)));
