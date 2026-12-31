@@ -14,7 +14,9 @@
     "check:web": "npm --prefix web run check",
     "test": "tsx --test tests/*.test.ts",
     "build:fixture": "node scripts/build-fixture.mjs",
-    "postinstall": "node scripts/prepare-a2ui.mjs"
+    "postinstall": "node scripts/prepare-a2ui.mjs",
+    "eval:memory": "tsx tests/memory-eval/runner.ts",
+    "eval:memory:agent": "tsx tests/memory-eval/runner.ts --agent"
   },
   "dependencies": {
     "@a2ui/web_core": "0.18.0",
